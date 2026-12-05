@@ -18,7 +18,7 @@ Tarih: 2026-12-05. Başarı yalnızca aşağıda gerçekten çalıştırılan se
 | Frontend TypeScript production build | PASS | `npm run build` başarılı; Vite chunk-size uyarısı var |
 | JSON config doğrulama | PASS | Gateway ve PLC simulator mapping JSON |
 
-Son test komutları: `.venv/bin/pytest -q` (8 passed), `npm run build` (başarılı), `.venv/bin/python -m compileall -q backend gateway simulator tests`.
+Son test komutları: `.venv/bin/pytest -q` (8 passed), `npm run build` (başarılı), `.venv/bin/python -m compileall -q backend gateway simulator tests`. GitHub Actions CI run `47505527438` Linux/Python 3.11/Node 22 üzerinde pytest, `npm ci` ve production build adımlarını PASS tamamladı. Runner, actions Node 20 runtime deprecation uyarısı verdi; test başarısını etkilemedi.
 
 ## Bu oturumda canlı manuel uçtan uca test — PASS (HTTP demo transport)
 
