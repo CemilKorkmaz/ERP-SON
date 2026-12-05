@@ -1,0 +1,76 @@
+services:
+  postgres:
+    image: postgres:16.6-alpine
+    environment:
+      POSTGRES_DB: industrial_erp
+      POSTGRES_USER: erp
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-demo-change-me}
+    volumes: ["postgres_data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U erp -d industrial_erp"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [private]
+  mqtt:
+    image: eclipse-mosquitto:2.0.20
+    ports: ["127.0.0.1:${MQTT_PORT:-1883}:1883"]
+    volumes:
+      - ./infrastructure/mqtt/mosquitto-demo.conf:/mosquitto/config/mosquitto.conf:ro
+      - mqtt_data:/mosquitto/data
+    networks: [private]
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    environment:
+      DATABASE_URL: postgresql+psycopg://erp:${POSTGRES_PASSWORD:-local-demo-change-me}@postgres:5432/industrial_erp
+      GATEWAY_TOKEN: ${GATEWAY_TOKEN:-demo-gateway-token}
+      MQTT_HOST: mqtt
+      MQTT_PORT: 1883
+      MQTT_ACK_LISTENER_ENABLED: "true"
+      DEMO_VIEWER_TOKEN: ${DEMO_VIEWER_TOKEN:-demo-viewer-token}
+      DEMO_OPERATOR_TOKEN: ${DEMO_OPERATOR_TOKEN:-demo-operator-token}
+      DEMO_ADMIN_TOKEN: ${DEMO_ADMIN_TOKEN:-demo-admin-token}
+    ports: ["127.0.0.1:${API_PORT:-8000}:8000"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      mqtt: {condition: service_started}
+    networks: [private]
+  ingestion:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["python", "worker.py"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://erp:${POSTGRES_PASSWORD:-local-demo-change-me}@postgres:5432/industrial_erp
+      MQTT_HOST: mqtt
+      MQTT_PORT: 1883
+      AUTHORIZED_GATEWAYS: '{"demo-tenant/demo-factory/demo-gateway":"demo-gateway-token"}'
+    depends_on: [backend, mqtt]
+    networks: [private]
+  simulator:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["uvicorn", "simulator.app:app", "--host", "0.0.0.0", "--port", "8001"]
+    environment:
+      PYTHONPATH: /workspace
+      OPCUA_ENDPOINT: opc.tcp://0.0.0.0:4840/freeopcua/server/
+      SIM_CONTROL_ENABLED: ${SIM_CONTROL_ENABLED:-true}
+    volumes: ["./simulator:/workspace/simulator:ro"]
+    ports: ["127.0.0.1:${SIMULATOR_API_PORT:-8001}:8001", "127.0.0.1:${OPCUA_PORT:-4840}:4840"]
+    networks: [private]
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    ports: ["${FRONTEND_PORT:-5173}:8080"]
+    depends_on: [backend]
+    networks: [private]
+networks:
+  private:
+    driver: bridge
+volumes:
+  postgres_data:
+  mqtt_data:

@@ -1,0 +1,127 @@
+{
+  "tenant_id": "demo-tenant",
+  "factory_id": "demo-factory",
+  "gateway_id": "demo-gateway",
+  "source": "simulation",
+  "endpoint": "opc.tcp://127.0.0.1:4840/freeopcua/server/",
+  "transport": "mqtt",
+  "mqtt_host": "127.0.0.1",
+  "mqtt_port": 1883,
+  "topic_prefix": "v1/demo-tenant/demo-factory/demo-gateway",
+  "poll_interval_seconds": 2,
+  "timeout_seconds": 5,
+  "sqlite_path": "gateway-data/gateway.sqlite3",
+  "machines": [
+    {
+      "machine_id": "furnace-melt-01",
+      "tags": [
+        {
+          "name": "temperature_actual",
+          "node_id": "ns=2;s=furnace-melt-01.temperature_actual"
+        },
+        {
+          "name": "temperature_target",
+          "node_id": "ns=2;s=furnace-melt-01.temperature_target"
+        },
+        {
+          "name": "burner_active",
+          "node_id": "ns=2;s=furnace-melt-01.burner_active"
+        },
+        {
+          "name": "gas_total_nm3",
+          "node_id": "ns=2;s=furnace-melt-01.gas_total_nm3"
+        },
+        {
+          "name": "energy_total_kwh",
+          "node_id": "ns=2;s=furnace-melt-01.energy_total_kwh"
+        },
+        {
+          "name": "machine_state",
+          "node_id": "ns=2;s=furnace-melt-01.machine_state"
+        },
+        {
+          "name": "alarm_active",
+          "node_id": "ns=2;s=furnace-melt-01.alarm_active"
+        },
+        {
+          "name": "sensor_quality",
+          "node_id": "ns=2;s=furnace-melt-01.sensor_quality"
+        }
+      ]
+    },
+    {
+      "machine_id": "furnace-hold-01",
+      "tags": [
+        {
+          "name": "temperature_actual",
+          "node_id": "ns=2;s=furnace-hold-01.temperature_actual"
+        },
+        {
+          "name": "temperature_target",
+          "node_id": "ns=2;s=furnace-hold-01.temperature_target"
+        },
+        {
+          "name": "burner_active",
+          "node_id": "ns=2;s=furnace-hold-01.burner_active"
+        },
+        {
+          "name": "gas_total_nm3",
+          "node_id": "ns=2;s=furnace-hold-01.gas_total_nm3"
+        },
+        {
+          "name": "energy_total_kwh",
+          "node_id": "ns=2;s=furnace-hold-01.energy_total_kwh"
+        },
+        {
+          "name": "machine_state",
+          "node_id": "ns=2;s=furnace-hold-01.machine_state"
+        },
+        {
+          "name": "alarm_active",
+          "node_id": "ns=2;s=furnace-hold-01.alarm_active"
+        },
+        {
+          "name": "sensor_quality",
+          "node_id": "ns=2;s=furnace-hold-01.sensor_quality"
+        }
+      ]
+    },
+    {
+      "machine_id": "furnace-homo-01",
+      "tags": [
+        {
+          "name": "temperature_actual",
+          "node_id": "ns=2;s=furnace-homo-01.temperature_actual"
+        },
+        {
+          "name": "temperature_target",
+          "node_id": "ns=2;s=furnace-homo-01.temperature_target"
+        },
+        {
+          "name": "burner_active",
+          "node_id": "ns=2;s=furnace-homo-01.burner_active"
+        },
+        {
+          "name": "gas_total_nm3",
+          "node_id": "ns=2;s=furnace-homo-01.gas_total_nm3"
+        },
+        {
+          "name": "energy_total_kwh",
+          "node_id": "ns=2;s=furnace-homo-01.energy_total_kwh"
+        },
+        {
+          "name": "machine_state",
+          "node_id": "ns=2;s=furnace-homo-01.machine_state"
+        },
+        {
+          "name": "alarm_active",
+          "node_id": "ns=2;s=furnace-homo-01.alarm_active"
+        },
+        {
+          "name": "sensor_quality",
+          "node_id": "ns=2;s=furnace-homo-01.sensor_quality"
+        }
+      ]
+    }
+  ]
+}

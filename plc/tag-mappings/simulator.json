@@ -1,0 +1,20 @@
+{
+  "mapping_name": "demo-three-furnace-opcua",
+  "mapping_version": 1,
+  "source": "simulation",
+  "namespace_uri": "urn:industrial-erp:factory-simulator",
+  "endpoint": "opc.tcp://127.0.0.1:4840/freeopcua/server/",
+  "notice": "Simulation-only mapping. Namespace index and NodeIds are not for real Siemens PLCs.",
+  "machines": [
+    {"machine_id":"furnace-melt-01","display_name":"Eritme Fırını 01","tags":[
+      {"name":"temperature_actual","node_id":"ns=2;s=furnace-melt-01.temperature_actual","data_type":"float","unit":"degC","read_only":true},
+      {"name":"temperature_target","node_id":"ns=2;s=furnace-melt-01.temperature_target","data_type":"float","unit":"degC","read_only":true},
+      {"name":"burner_active","node_id":"ns=2;s=furnace-melt-01.burner_active","data_type":"boolean","unit":null,"read_only":true},
+      {"name":"gas_total_nm3","node_id":"ns=2;s=furnace-melt-01.gas_total_nm3","data_type":"float","unit":"Nm3","read_only":true},
+      {"name":"energy_total_kwh","node_id":"ns=2;s=furnace-melt-01.energy_total_kwh","data_type":"float","unit":"kWh","read_only":true},
+      {"name":"machine_state","node_id":"ns=2;s=furnace-melt-01.machine_state","data_type":"string","unit":null,"read_only":true},
+      {"name":"alarm_active","node_id":"ns=2;s=furnace-melt-01.alarm_active","data_type":"boolean","unit":null,"read_only":true},
+      {"name":"sensor_quality","node_id":"ns=2;s=furnace-melt-01.sensor_quality","data_type":"string","unit":null,"read_only":true}]}
+  ],
+  "other_machines": ["furnace-hold-01", "furnace-homo-01"]
+}
