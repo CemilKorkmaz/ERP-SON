@@ -1,6 +1,6 @@
 # ERP-SON AI / engineering handoff — Phase 2.2
 
-**Branch:** `arena/4f3d5417-erp-son` only. Implementation pushed as `ad2d305`; exact-SHA GitHub CI run `47650814286` passed. This report now records that result; verify CI for its documentation-only follow-up commit too.
+**Branch:** `arena/4f3d5417-erp-son` only. Implementation `ad2d305` passed exact-SHA CI run `47650814286`; documentation-only follow-up `81398a6c87738efb5c5d15450f2af61595b40b42` passed CI run `47650906619`. This status update changes documentation only; check its push-triggered CI in Actions.
 
 ## Hard constraints
 
@@ -20,7 +20,7 @@ Use only Supabase ref `dycumykhciwzplyiqftz`, re-confirm before every remote mut
 
 ## Required continuation
 
-1. Implementation commit `ad2d305` is pushed and its exact-SHA CI passed. This handoff/report update is documentation-only; confirm its follow-up exact-SHA CI after push.
+1. Implementation and the first documentation-only follow-up were pushed and their exact-SHA CI runs passed. This handoff status update is also documentation-only; verify the resulting head SHA's CI in Actions.
 2. Owner configures secure ignored `.env.cloud.local`: exact DB host/username from Supabase Connect, TLS CA/verify-full runtime DSN, separate fixture DSN/role, service-role and unique test passwords. Never request values in chat.
 3. Reconfirm ref after connector recovery; read Auth config and inspect optional-null fields.
 4. Run read-only DB preflight then fixtures/Auth scripts. If blocked by grants, revise role design rather than bypassing security.

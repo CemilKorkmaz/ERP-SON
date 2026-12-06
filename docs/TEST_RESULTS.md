@@ -21,7 +21,7 @@
 - `(cd frontend && npm run build)` → TypeScript + Vite build passed. Bundle: 576.51 kB minified JS, 165.56 kB gzip; Vite warns the chunk is above 500 kB.
 - `git diff --check` → passed.
 - `.env.cloud.local` and generated cloud Gateway config both confirmed ignored by Git.
-- GitHub CI run `47650814286` passed on implementation commit `ad2d3052ea736451b500acc581582252ae5f0967`: Python dependency install, pytest, frontend `npm ci`, and production build all passed. A documentation-only result-recording commit follows; its exact-SHA CI must also pass before final delivery.
+- GitHub CI run `47650814286` passed on implementation commit `ad2d3052ea736451b500acc581582252ae5f0967`: Python dependency install, pytest, frontend `npm ci`, and production build all passed. Documentation-only follow-up `81398a6c87738efb5c5d15450f2af61595b40b42` also passed CI run `47650906619`; no application source changed in that commit.
 
 These local checks do not prove Supabase connectivity, Auth, MQTT, Windows, or cloud E2E. The preflight remains blocked before connection because the runtime DSN is absent.
 
