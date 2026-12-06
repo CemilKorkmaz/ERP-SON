@@ -65,6 +65,7 @@ services:
       MQTT_PASSWORD: ${MQTT_PASSWORD:-}
       MQTT_TLS_CA: ${MQTT_TLS_CA:-}
       AUTHORIZED_GATEWAYS: ${AUTHORIZED_GATEWAYS:-}
+      MQTT_ACK_SECRETS: ${MQTT_ACK_SECRETS:-}
     depends_on: [backend, mqtt]
     networks: [private]
   simulator:

@@ -16,8 +16,10 @@ from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 
 from .database import Base, SessionLocal, engine
 from .auth import UserContext, current_user, user_from_token, websocket_user
@@ -182,6 +184,10 @@ async def authorize_gateway(payload: TelemetryIn, token: str | None) -> bool:
                         and tenant and tenant.is_active and factory and factory.tenant_id == payload.tenant_id and factory.is_active)
     return await asyncio.to_thread(lookup)
 
+def require_aal2(user: UserContext) -> None:
+    if APP_ENV not in {"local", "demo", "test"} and user.assurance_level != "aal2":
+        raise HTTPException(403, "AAL2 multi-factor authentication is required for privileged actions")
+
 def _utc_iso(value: datetime | None) -> str | None:
     if value is None: return None
     if value.tzinfo is None: value = value.replace(tzinfo=timezone.utc)  # SQLite drops tzinfo on storage.
@@ -217,19 +223,43 @@ def _update_alarm_lifecycle(db, payload: TelemetryIn) -> None:
             current.status = "ended"; current.ended_at = payload.timestamp; current.last_seen_at = payload.timestamp
 
 def persist_sync(payload: TelemetryIn) -> bool:
-    """Insert telemetry + idempotency receipt atomically; refresh latest snapshot only for newer samples."""
+    """Atomically persist telemetry, a payload-bound idempotency receipt, latest snapshot and alarms."""
     message_id = str(payload.message_id)
+    payload_text=json.dumps(payload.model_dump(mode="json"),sort_keys=True,separators=(",",":"),allow_nan=False)
+    payload_hash=hashlib.sha256(payload_text.encode("utf-8")).hexdigest()
+    values_text=json.dumps(payload.values,sort_keys=True,allow_nan=False,separators=(",",":"))
+    if len(values_text.encode("utf-8")) > 65536:
+        raise ValueError("Telemetry values exceed 64 KiB limit")
+    values=json.loads(values_text)
     with SessionLocal() as db:
-        if db.get(TelemetryIngestionReceipt, message_id): return False
         try:
-            values = json.loads(json.dumps(payload.values, allow_nan=False))
+            tenant=db.get(Tenant,payload.tenant_id)
+            factory=db.get(Factory,payload.factory_id)
+            gateway=db.get(Gateway,payload.gateway_id)
+            machine=db.get(Machine,payload.machine_id)
+            if not (tenant and tenant.is_active and factory and factory.is_active
+                    and factory.tenant_id==tenant.id and gateway and gateway.revoked_at is None
+                    and gateway.tenant_id==tenant.id and gateway.factory_id==factory.id
+                    and machine and machine.is_active and machine.tenant_id==tenant.id
+                    and machine.factory_id==factory.id and machine.gateway_id==gateway.id):
+                raise ValueError("Gateway, tenant, factory and assigned machine are not active or do not match")
+            if APP_ENV == "production" and payload.source == "simulation":
+                raise ValueError("Simulation telemetry is disabled in production")
+            receipt=db.get(TelemetryIngestionReceipt,message_id)
+            if receipt:
+                same_identity=(receipt.tenant_id,receipt.factory_id,receipt.gateway_id)==(
+                    payload.tenant_id,payload.factory_id,payload.gateway_id)
+                if not same_identity or receipt.payload_hash!=payload_hash:
+                    raise ValueError("Message ID was previously accepted with a different identity or payload")
+                return False
             row = Telemetry(message_id=message_id, tenant_id=payload.tenant_id, factory_id=payload.factory_id,
                 gateway_id=payload.gateway_id, machine_id=payload.machine_id, timestamp=payload.timestamp,
                 gateway_received_at=payload.gateway_received_at or datetime.now(timezone.utc), source=payload.source,
                 quality=payload.quality, values_json=values)
             db.add(row)
             db.add(TelemetryIngestionReceipt(message_id=message_id, tenant_id=payload.tenant_id,
-                factory_id=payload.factory_id, gateway_id=payload.gateway_id, disposition="inserted"))
+                factory_id=payload.factory_id, gateway_id=payload.gateway_id, payload_hash=payload_hash,
+                disposition="inserted"))
             snapshot = db.get(MachineLatestValue, (payload.tenant_id, payload.machine_id))
             latest_applied = snapshot is None
             if snapshot is None:
@@ -244,10 +274,16 @@ def persist_sync(payload: TelemetryIn) -> bool:
             if latest_applied: _update_alarm_lifecycle(db, payload)
             db.commit()
             return True
+        except IntegrityError:
+            db.rollback()
+            # A concurrent exact duplicate may win the unique receipt; only that is ACKable.
+            existing=db.get(TelemetryIngestionReceipt,message_id)
+            if existing and existing.payload_hash==payload_hash and (existing.tenant_id,existing.factory_id,existing.gateway_id)==(
+                    payload.tenant_id,payload.factory_id,payload.gateway_id):
+                return False
+            raise
         except Exception:
             db.rollback()
-            # A concurrent duplicate may win the unique receipt; do not ACK other DB errors.
-            if db.get(TelemetryIngestionReceipt, message_id): return False
             raise
 
 async def persist(payload: TelemetryIn) -> bool:
@@ -291,6 +327,20 @@ class MachineCreate(BaseModel):
     gateway_id: str | None = None
     plc_device_id: str | None = None
 
+class UserInvite(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    display_name: str = Field(min_length=1, max_length=200)
+    role_id: str = Field(min_length=1, max_length=36)
+    factory_ids: list[str] = Field(min_length=1, max_length=20)
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+        normalized=value.strip().lower()
+        if "@" not in normalized or any(ch.isspace() for ch in normalized):
+            raise ValueError("A valid email address is required")
+        return normalized
+
 @app.get("/api/tenants")
 def list_tenants(user: UserContext = Depends(current_user)) -> list[dict[str, Any]]:
     with SessionLocal() as db:
@@ -304,6 +354,7 @@ def list_tenants(user: UserContext = Depends(current_user)) -> list[dict[str, An
 @app.post("/api/tenants", status_code=201)
 def create_tenant(body: TenantCreate, user: UserContext = Depends(current_user)) -> dict[str, Any]:
     if not user.platform_admin: raise HTTPException(403, "Platform Super Admin permission required")
+    require_aal2(user)
     with SessionLocal() as db:
         tenant = Tenant(name=body.name, slug=body.slug)
         db.add(tenant); db.flush()
@@ -325,6 +376,7 @@ def list_factories(user: UserContext = Depends(current_user)) -> list[dict[str, 
 @app.post("/api/factories", status_code=201)
 def create_factory(body: FactoryCreate, user: UserContext = Depends(current_user)) -> dict[str, Any]:
     if not user.can(body.tenant_id, "factory:manage"): raise HTTPException(403, "Factory management permission required")
+    require_aal2(user)
     with SessionLocal() as db:
         if not db.get(Tenant, body.tenant_id): raise HTTPException(404, "Tenant not found")
         factory = Factory(tenant_id=body.tenant_id, name=body.name, timezone=body.timezone)
@@ -333,6 +385,80 @@ def create_factory(body: FactoryCreate, user: UserContext = Depends(current_user
                         resource_type="factory", resource_id=factory.id))
         db.commit()
         return {"id": factory.id, "tenant_id": factory.tenant_id, "name": factory.name, "timezone": factory.timezone}
+
+@app.post("/api/tenants/{tenant_id}/users/invite", status_code=202)
+async def invite_tenant_user(tenant_id: str, body: UserInvite, user: UserContext = Depends(current_user)) -> dict[str, Any]:
+    if not user.can(tenant_id, "user:invite"):
+        raise HTTPException(403, "User invitation permission required")
+    require_aal2(user)
+    supabase_url=os.getenv("SUPABASE_URL", "").rstrip("/")
+    admin_key=os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+    if not supabase_url or not admin_key:
+        raise HTTPException(503, "Supabase Auth Admin API is not configured")
+    with SessionLocal() as db:
+        tenant=db.get(Tenant,tenant_id)
+        role=db.scalar(select(Role).where(Role.id==body.role_id,Role.tenant_id==tenant_id))
+        if not tenant or not tenant.is_active or not role:
+            raise HTTPException(404,"Tenant or tenant role not found")
+        if not user.platform_admin and role.code in {"tenant_admin","owner","company_admin"}:
+            raise HTTPException(403,"Only a platform administrator may invite tenant administrators")
+        if db.scalar(select(Profile.id).where(Profile.email.ilike(body.email))):
+            raise HTTPException(409,"A profile with this email already exists")
+        factories=db.scalars(select(Factory).where(Factory.tenant_id==tenant_id,
+            Factory.id.in_(set(body.factory_ids)),Factory.is_active.is_(True))).all()
+        if {factory.id for factory in factories} != set(body.factory_ids):
+            raise HTTPException(404,"One or more factories are not active in this tenant")
+    redirect=os.getenv("SUPABASE_AUTH_INVITE_REDIRECT_URL", "").strip()
+    params={"redirect_to":redirect} if redirect else None
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response=await client.post(f"{supabase_url}/auth/v1/invite",params=params,
+                headers={"apikey":admin_key,"Authorization":f"Bearer {admin_key}","Content-Type":"application/json"},
+                json={"email":body.email,"data":{"display_name":body.display_name}})
+    except httpx.HTTPError as exc:
+        raise HTTPException(502,"Supabase invitation service unavailable") from exc
+    if response.status_code >= 400:
+        if response.status_code == 422: raise HTTPException(409,"Supabase rejected this invitation; the user may already exist")
+        raise HTTPException(502,"Supabase could not create the invitation")
+    try: auth_user=response.json(); subject=str(UUID(auth_user["id"]))
+    except Exception as exc: raise HTTPException(502,"Supabase invitation returned an invalid user identity") from exc
+    try:
+        with SessionLocal() as db:
+            # Recheck authorization and targets after the external Auth request; an unprovisioned
+            # invited user still cannot access ERP data if this DB transaction fails.
+            tenant=db.get(Tenant,tenant_id)
+            role=db.scalar(select(Role).where(Role.id==body.role_id,Role.tenant_id==tenant_id))
+            factories=db.scalars(select(Factory).where(Factory.tenant_id==tenant_id,
+                Factory.id.in_(set(body.factory_ids)),Factory.is_active.is_(True))).all()
+            if not tenant or not tenant.is_active or not role or {f.id for f in factories}!=set(body.factory_ids):
+                raise RuntimeError("Tenant or invitation target changed during Auth invite")
+            profile=db.get(Profile,subject)
+            if profile is None:
+                db.add(Profile(id=subject,email=body.email,display_name=body.display_name,is_active=True))
+            db.add(TenantMembership(tenant_id=tenant_id,user_id=subject,role_id=role.id,status="invited",invited_by=user.subject))
+            for factory in factories:
+                db.add(FactoryAccess(tenant_id=tenant_id,factory_id=factory.id,user_id=subject,role_id=role.id))
+            db.add(AuditLog(user_id=user.subject,tenant_id=tenant_id,action="user.invited",
+                resource_type="profile",resource_id=subject,details_json={"email":body.email,"role":role.code,
+                "factory_ids":sorted(body.factory_ids)}))
+            db.commit()
+    except Exception as exc:
+        raise HTTPException(500,"Auth invitation was sent but ERP membership provisioning failed; user access remains denied") from exc
+    return {"user_id":subject,"tenant_id":tenant_id,"email":body.email,"status":"invited",
+            "factory_ids":sorted(body.factory_ids)}
+
+@app.post("/api/me/tenants/{tenant_id}/accept", status_code=200)
+def accept_invited_membership(tenant_id: str, user: UserContext = Depends(current_user)) -> dict[str,str]:
+    if tenant_id not in user.pending_tenants:
+        raise HTTPException(404,"Pending membership not found")
+    with SessionLocal() as db:
+        membership=db.get(TenantMembership,(tenant_id,user.subject))
+        if not membership or membership.status!="invited": raise HTTPException(404,"Pending membership not found")
+        membership.status="active"
+        db.add(AuditLog(user_id=user.subject,tenant_id=tenant_id,action="membership.accepted",
+            resource_type="tenant_membership",resource_id=user.subject))
+        db.commit()
+    return {"tenant_id":tenant_id,"status":"active"}
 
 @app.get("/api/machines")
 def machines(user: UserContext = Depends(current_user)) -> list[dict[str, Any]]:
@@ -353,6 +479,7 @@ def machines(user: UserContext = Depends(current_user)) -> list[dict[str, Any]]:
 def create_machine(body: MachineCreate, user: UserContext = Depends(current_user)) -> dict[str, Any]:
     if not user.can_access_factory(body.tenant_id, body.factory_id) or not user.can(body.tenant_id, "machine:manage"):
         raise HTTPException(403, "Machine management permission required for this factory")
+    require_aal2(user)
     with SessionLocal() as db:
         machine = Machine(tenant_id=body.tenant_id, factory_id=body.factory_id, name=body.name,
             machine_type=body.machine_type, serial_number=body.serial_number, manufacturer=body.manufacturer,

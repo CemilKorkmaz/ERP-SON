@@ -16,6 +16,8 @@ class UserContext:
     tenant_roles: dict[str, frozenset[str]]
     factory_ids: dict[str, frozenset[str]] = field(default_factory=dict)
     platform_admin: bool = False
+    assurance_level: str = "aal1"
+    pending_tenants: frozenset[str] = frozenset()
     @property
     def tenant_ids(self) -> set[str]: return set(self.tenant_roles)
     def can_access_tenant(self, tenant_id: str) -> bool:
@@ -105,16 +107,21 @@ async def _cloud_context(token: str) -> UserContext:
                 .join(Tenant, Tenant.id == TenantMembership.tenant_id)
                 .where(TenantMembership.user_id == subject)).all()
             roles: dict[str, set[str]] = {}
+            pending: set[str] = set()
             for tenant_id, code, status, active in rows:
-                if status == "active" and active: roles.setdefault(tenant_id, set()).add(code)
+                if not active: continue
+                if status == "active": roles.setdefault(tenant_id, set()).add(code)
+                elif status == "invited": pending.add(tenant_id)
             access_rows = db.execute(select(FactoryAccess.tenant_id, FactoryAccess.factory_id)
                 .where(FactoryAccess.user_id == subject)).all()
             allowed: dict[str, set[str]] = {}
             for tenant_id, factory_id in access_rows: allowed.setdefault(tenant_id, set()).add(factory_id)
             return UserContext(subject, claims.get("email"), {k: frozenset(v) for k,v in roles.items()},
-                               {k: frozenset(v) for k,v in allowed.items()}, profile.is_platform_admin)
+                               {k: frozenset(v) for k,v in allowed.items()}, profile.is_platform_admin,
+                               str(claims.get("aal", "aal1")), frozenset(pending))
     context = await asyncio.to_thread(load_memberships)
-    if not context.platform_admin and not context.tenant_roles: raise HTTPException(403, "No active tenant membership")
+    if not context.platform_admin and not context.tenant_roles and not context.pending_tenants:
+        raise HTTPException(403, "No active or pending tenant membership")
     return context
 
 async def user_from_token(token: str) -> UserContext:

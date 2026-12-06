@@ -1,6 +1,6 @@
 """OPC UA polling plus durable SQLite store-and-forward delivery."""
 from __future__ import annotations
-import json, os, sqlite3, time, uuid, threading
+import hashlib, hmac, json, os, sqlite3, time, uuid, threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -37,19 +37,37 @@ class StoreAndForward:
             self.db.execute("UPDATE outbound SET attempts=attempts+1,last_error=? WHERE message_id=?", (error[:500], message_id)); self.db.commit()
     def count(self) -> int:
         with self.lock: return int(self.db.execute("SELECT count(*) FROM outbound").fetchone()[0])
+    def contains(self, message_id: str) -> bool:
+        with self.lock:
+            return self.db.execute("SELECT 1 FROM outbound WHERE message_id=?", (message_id,)).fetchone() is not None
     def close(self):
         with self.lock: self.db.close()
 
+def _ack_signature(secret: str, body: dict[str, Any]) -> str:
+    fields = (body.get("tenant_id"), body.get("factory_id"), body.get("gateway_id"),
+              body.get("message_id"), body.get("accepted"), body.get("duplicate"))
+    canonical = "\n".join(str(value).lower() if isinstance(value, bool) else str(value or "") for value in fields)
+    return hmac.new(secret.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+
 class MqttDelivery:
-    """QoS 1 publisher; application ACK (after backend DB commit) removes queue rows."""
+    """QoS 1 publisher; signed backend ACK after DB commit removes only pending rows."""
     def __init__(self, store: StoreAndForward, config: dict[str, Any]):
         import paho.mqtt.client as mqtt
         self.store, self.config = store, config
         self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=config.get("gateway_id", "factory-gateway"))
         if config.get("username"): self.client.username_pw_set(config["username"], config.get("password"))
         if config.get("tls_ca_file"): self.client.tls_set(ca_certs=config["tls_ca_file"])
-        self.ack_topic = config["topic_prefix"].rstrip("/") + "/ingestion-ack"
-        self.telemetry_topic = config["topic_prefix"].rstrip("/") + "/telemetry"
+        self.topic_prefix = config["topic_prefix"].rstrip("/")
+        topic_parts = self.topic_prefix.split("/")
+        if len(topic_parts) != 4 or topic_parts[0] != "v1":
+            raise ValueError("topic_prefix must be v1/{tenant}/{factory}/{gateway}")
+        self.ack_topic = self.topic_prefix + "/ingestion-ack"
+        self.telemetry_topic = self.topic_prefix + "/telemetry"
+        self.ack_secret = config.get("ack_secret") or os.getenv("MQTT_ACK_SECRET")
+        if not self.ack_secret:
+            if os.getenv("APP_ENV", "local").lower() not in {"local", "demo", "test"}:
+                raise RuntimeError("MQTT_ACK_SECRET is required for production ACK verification")
+            self.ack_secret = "local-demo-only-mqtt-ack-key-change-before-deployment"
         self.client.on_message = self._on_message
         self.client.connect(config.get("mqtt_host", "127.0.0.1"), int(config.get("mqtt_port", 1883)), 30)
         self.client.loop_start()
@@ -58,9 +76,15 @@ class MqttDelivery:
         try:
             if message.topic != self.ack_topic: return
             body = json.loads(message.payload)
-            if body.get("accepted") and body.get("message_id"):
-                self.store.acknowledged(str(body["message_id"]))
-        except (ValueError, KeyError): pass
+            tenant, factory, gateway = self.topic_prefix.split("/")[1:]
+            if (body.get("tenant_id"), body.get("factory_id"), body.get("gateway_id")) != (tenant, factory, gateway): return
+            message_id = str(body.get("message_id") or "")
+            if body.get("accepted") is not True or not message_id or not self.store.contains(message_id): return
+            received = str(body.get("signature") or "")
+            expected = _ack_signature(self.ack_secret, body)
+            if not hmac.compare_digest(received, expected): return
+            self.store.acknowledged(message_id)
+        except (ValueError, KeyError, TypeError): pass
     def flush_once(self) -> int:
         sent = 0
         for message_id, payload in self.store.pending(100):

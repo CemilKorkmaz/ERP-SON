@@ -354,6 +354,7 @@ def upgrade():
     sa.Column('is_active', sa.Boolean(), nullable=False),
     sa.ForeignKeyConstraint(['tenant_id', 'machine_id'], ['machines.tenant_id', 'machines.id'], ondelete='CASCADE'),
     sa.PrimaryKeyConstraint('id'),
+    sa.UniqueConstraint('tenant_id', 'id', name='uq_tags_tenant_id'),
     sa.UniqueConstraint('tenant_id', 'machine_id', 'name', name='uq_tags_machine_name')
     )
     op.create_table('telemetry',

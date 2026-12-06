@@ -109,7 +109,7 @@ class PlcDevice(Base):
     protocol: Mapped[str] = mapped_column(String(32), default="opcua", nullable=False)
     endpoint: Mapped[str] = mapped_column(String(500), nullable=False)
     is_read_only: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    __table_args__ = (ForeignKeyConstraint(["tenant_id", "factory_id"], ["factories.tenant_id", "factories.id"], ondelete="CASCADE"), ForeignKeyConstraint(["tenant_id", "gateway_id"], ["gateways.tenant_id", "gateways.id"], ondelete="CASCADE"), UniqueConstraint("tenant_id", "factory_id", "id", name="uq_plc_tenant_factory_id"), UniqueConstraint("tenant_id", "id", name="uq_plc_tenant_id"))
+    __table_args__ = (ForeignKeyConstraint(["tenant_id", "factory_id"], ["factories.tenant_id", "factories.id"], ondelete="CASCADE"), ForeignKeyConstraint(["tenant_id", "factory_id", "gateway_id"], ["gateways.tenant_id", "gateways.factory_id", "gateways.id"], ondelete="CASCADE", name="fk_plc_gateway_factory"), UniqueConstraint("tenant_id", "factory_id", "id", name="uq_plc_tenant_factory_id"), UniqueConstraint("tenant_id", "id", name="uq_plc_tenant_id"), Index("ix_plc_devices_gateway", "tenant_id", "factory_id", "gateway_id"))
 
 class Machine(Base):
     __tablename__ = "machines"
@@ -143,7 +143,7 @@ class Tag(Base):
     offset: Mapped[float] = mapped_column(Numeric(12, 6), default=0, nullable=False)
     history_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    __table_args__ = (ForeignKeyConstraint(["tenant_id", "machine_id"], ["machines.tenant_id", "machines.id"], ondelete="CASCADE"), UniqueConstraint("tenant_id", "machine_id", "name", name="uq_tags_machine_name"))
+    __table_args__ = (ForeignKeyConstraint(["tenant_id", "machine_id"], ["machines.tenant_id", "machines.id"], ondelete="CASCADE"), UniqueConstraint("tenant_id", "id", name="uq_tags_tenant_id"), UniqueConstraint("tenant_id", "machine_id", "name", name="uq_tags_machine_name"))
 
 class TagMapping(Base):
     __tablename__ = "tag_mappings"
@@ -178,6 +178,7 @@ class TelemetryIngestionReceipt(Base):
     tenant_id: Mapped[str] = mapped_column(String(36), nullable=False)
     factory_id: Mapped[str] = mapped_column(String(36), nullable=False)
     gateway_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     accepted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     disposition: Mapped[str] = mapped_column(String(24), default="inserted", nullable=False)
     __table_args__ = (ForeignKeyConstraint(["tenant_id", "factory_id", "gateway_id"], ["gateways.tenant_id", "gateways.factory_id", "gateways.id"], ondelete="CASCADE"),)
@@ -240,10 +241,10 @@ class AlarmAcknowledgement(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     tenant_id: Mapped[str] = mapped_column(String(36), nullable=False)
     alarm_event_id: Mapped[str] = mapped_column(String(36), nullable=False)
-    user_id: Mapped[str] = mapped_column(ForeignKey("profiles.id", ondelete="RESTRICT"), nullable=False)
+    user_id: Mapped[str] = mapped_column(String(36), nullable=False)
     acknowledged_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     note: Mapped[str | None] = mapped_column(Text)
-    __table_args__ = (ForeignKeyConstraint(["tenant_id", "alarm_event_id"], ["alarm_events.tenant_id", "alarm_events.id"], ondelete="CASCADE"),)
+    __table_args__ = (ForeignKeyConstraint(["tenant_id", "alarm_event_id"], ["alarm_events.tenant_id", "alarm_events.id"], ondelete="CASCADE"), ForeignKeyConstraint(["tenant_id", "user_id"], ["tenant_memberships.tenant_id", "tenant_memberships.user_id"], ondelete="RESTRICT", name="fk_alarm_ack_membership"), Index("ix_alarm_ack_user", "tenant_id", "user_id", "acknowledged_at"))
 
 class ProductionOrder(Base):
     __tablename__ = "production_orders"
@@ -261,7 +262,7 @@ class ProductionOrder(Base):
     actual_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     actual_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_by: Mapped[str | None] = mapped_column(ForeignKey("profiles.id", ondelete="SET NULL"))
-    __table_args__ = (ForeignKeyConstraint(["tenant_id", "factory_id"], ["factories.tenant_id", "factories.id"], ondelete="CASCADE"), ForeignKeyConstraint(["tenant_id", "factory_id", "machine_id"], ["machines.tenant_id", "machines.factory_id", "machines.id"], ondelete="RESTRICT"), UniqueConstraint("tenant_id", "id", name="uq_orders_tenant_id"), UniqueConstraint("tenant_id", "order_number", name="uq_orders_tenant_number"), Index("ix_orders_factory_status", "tenant_id", "factory_id", "status"))
+    __table_args__ = (ForeignKeyConstraint(["tenant_id", "factory_id"], ["factories.tenant_id", "factories.id"], ondelete="CASCADE"), ForeignKeyConstraint(["tenant_id", "factory_id", "machine_id"], ["machines.tenant_id", "machines.factory_id", "machines.id"], ondelete="RESTRICT"), UniqueConstraint("tenant_id", "factory_id", "id", name="uq_orders_tenant_factory_id"), UniqueConstraint("tenant_id", "id", name="uq_orders_tenant_id"), UniqueConstraint("tenant_id", "order_number", name="uq_orders_tenant_number"), Index("ix_orders_factory_status", "tenant_id", "factory_id", "status"))
 
 class ProductionBatch(Base):
     __tablename__ = "production_batches"
@@ -276,7 +277,7 @@ class ProductionBatch(Base):
     target_quantity: Mapped[float | None] = mapped_column(Numeric(16, 4))
     actual_quantity: Mapped[float | None] = mapped_column(Numeric(16, 4))
     metadata_json: Mapped[dict] = mapped_column(JSON_VALUE, default=dict, nullable=False)
-    __table_args__ = (ForeignKeyConstraint(["tenant_id", "factory_id", "machine_id"], ["machines.tenant_id", "machines.factory_id", "machines.id"], ondelete="CASCADE"), ForeignKeyConstraint(["tenant_id", "production_order_id"], ["production_orders.tenant_id", "production_orders.id"], ondelete="RESTRICT"), UniqueConstraint("tenant_id", "batch_number", name="uq_batches_tenant_number"))
+    __table_args__ = (ForeignKeyConstraint(["tenant_id", "factory_id", "machine_id"], ["machines.tenant_id", "machines.factory_id", "machines.id"], ondelete="CASCADE"), ForeignKeyConstraint(["tenant_id", "factory_id", "production_order_id"], ["production_orders.tenant_id", "production_orders.factory_id", "production_orders.id"], ondelete="RESTRICT", name="fk_batch_production_order_factory"), UniqueConstraint("tenant_id", "batch_number", name="uq_batches_tenant_number"), Index("ix_batches_factory_order", "tenant_id", "factory_id", "production_order_id"))
 
 class EnergyReading(Base):
     __tablename__ = "energy_readings"
@@ -306,30 +307,31 @@ class MaintenanceOrder(Base):
     planned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    __table_args__ = (ForeignKeyConstraint(["tenant_id", "factory_id", "machine_id"], ["machines.tenant_id", "machines.factory_id", "machines.id"], ondelete="CASCADE"), Index("ix_maintenance_tenant_status", "tenant_id", "factory_id", "status"))
+    __table_args__ = (ForeignKeyConstraint(["tenant_id", "factory_id", "machine_id"], ["machines.tenant_id", "machines.factory_id", "machines.id"], ondelete="CASCADE"), UniqueConstraint("tenant_id", "id", name="uq_maintenance_orders_tenant_id"), Index("ix_maintenance_tenant_status", "tenant_id", "factory_id", "status"))
 
 class MaintenanceRecord(Base):
     __tablename__ = "maintenance_records"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     tenant_id: Mapped[str] = mapped_column(String(36), nullable=False)
-    maintenance_order_id: Mapped[str] = mapped_column(ForeignKey("maintenance_orders.id", ondelete="CASCADE"), nullable=False)
+    maintenance_order_id: Mapped[str] = mapped_column(String(36), nullable=False)
     user_id: Mapped[str | None] = mapped_column(ForeignKey("profiles.id", ondelete="SET NULL"))
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     note: Mapped[str | None] = mapped_column(Text)
     storage_path: Mapped[str | None] = mapped_column(String(500))
+    __table_args__ = (ForeignKeyConstraint(["tenant_id", "maintenance_order_id"], ["maintenance_orders.tenant_id", "maintenance_orders.id"], ondelete="CASCADE", name="fk_maintenance_record_order_tenant"), Index("ix_maintenance_records_order", "tenant_id", "maintenance_order_id"))
 
 class Notification(Base):
     __tablename__ = "notifications"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     tenant_id: Mapped[str] = mapped_column(String(36), nullable=False)
-    user_id: Mapped[str] = mapped_column(ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False)
+    user_id: Mapped[str] = mapped_column(String(36), nullable=False)
     kind: Mapped[str] = mapped_column(String(80), nullable=False)
     title: Mapped[str] = mapped_column(String(240), nullable=False)
     body: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     payload_json: Mapped[dict] = mapped_column(JSON_VALUE, default=dict, nullable=False)
-    __table_args__ = (Index("ix_notifications_user_created", "tenant_id", "user_id", "created_at"),)
+    __table_args__ = (ForeignKeyConstraint(["tenant_id", "user_id"], ["tenant_memberships.tenant_id", "tenant_memberships.user_id"], ondelete="CASCADE", name="fk_notification_tenant_member"), Index("ix_notifications_user_created", "tenant_id", "user_id", "created_at"))
 
 class AuditLog(Base):
     __tablename__ = "audit_logs"
