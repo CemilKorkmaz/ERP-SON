@@ -19,7 +19,7 @@ preflight_exit=2
 
 This is not a PostgreSQL server error: no DSN was supplied and no connection attempt occurred. Environment-variable presence checks found `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `VITE_SUPABASE_URL`, publishable key, MQTT host/user/password/TLS CA, gateway allowlist and ACK secrets all **UNSET**. No `.env` or `.env.cloud.local` file was present. No secret value was printed or requested.
 
-Independent code work was completed: a read-only DB safety preflight, idempotent synthetic fixture seeder, guarded synthetic Auth user provisioner, local cloud-test supervisor/scripts, manual GitHub cloud-preflight workflow, cloud UI removal of fake demo fallback, and rejection of the HTTP gateway's demo token fallback outside local/demo/test. These changes were exercised locally and are pending final commit/push in the current work session.
+Independent code work was completed: a read-only DB safety preflight, idempotent synthetic fixture seeder, guarded synthetic Auth user provisioner, local cloud-test supervisor/scripts, manual GitHub cloud-preflight workflow, cloud UI removal of fake demo fallback, and rejection of the HTTP gateway's demo token fallback outside local/demo/test. The implementation was committed and pushed to the current branch as `ad2d305`; GitHub CI run `47650814286` passed on exact SHA `ad2d3052ea736451b500acc581582252ae5f0967`. The later report/CI status recording is documentation-only.
 
 ## A. Phase 2.1 vs Phase 2.2
 
@@ -34,7 +34,7 @@ Independent code work was completed: a read-only DB safety preflight, idempotent
 | Dashboard | Demo fallback could appear when cloud endpoint empty | Cloud mode now renders empty API state instead of synthetic demo machines | TypeScript/Vite build passes | No real Supabase Auth login/API-backed view/WebSocket test |
 | MQTT | Unit/mocked code only | MQTT was intentionally not started before HTTP cloud gate passed | No broker was launched | Real broker, TLS, ACL, app ACK and outage testing pending |
 | Offline | Unmeasured | No outage test run | No metrics | 600-second test and message ID set comparison pending |
-| Delivery | `2d041c1` was last confirmed start SHA | Source/docs changes in progress; this report must be committed/pushed | Not yet confirmed for the Phase 2.2 changes | Recheck exact latest commit, push, and its CI separately |
+| Delivery | `2d041c1` was last confirmed start SHA | Implementation commit `ad2d305` pushed to the current branch | GitHub CI run `47650814286` passed for exact implementation SHA `ad2d3052ea736451b500acc581582252ae5f0967` | The report/CI status-recording documentation change also receives its own push-triggered CI check |
 
 ## B. Source changes in this Phase 2.2 work
 
