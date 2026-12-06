@@ -1,48 +1,40 @@
-# Test sonuçları
+# Test sonuçları ve kanıt sınırları
 
-Tarih: 2026-12-05. Başarı yalnızca aşağıda gerçekten çalıştırılan senaryolar içindir.
+Tarih: 2026-12-05. Faz 2 yerel çalışma dalı sonuçlarıdır; bulut veya saha doğrulaması değildir.
 
-## Otomatik testler — PASS
-
-| Test | Sonuç | Kapsam |
+## Faz 2 doğrulama
+| Kontrol | Sonuç | Kanıt / sınır |
 |---|---|---|
-| API health / Gateway HTTP ingestion | PASS | Gerçek FastAPI TestClient ve SQLite transaction |
-| Message-ID idempotency | PASS | Aynı telemetry iki kere POST edildi, unique row tek kaldı |
-| Gateway identity allowlist | PASS | Aynı token ile farklı tenant identity 401 aldı |
-| User auth ve tenant scoped read | PASS | Bearer olmadan 401, demo tenant telemetry scoped response |
-| Naive (timezone'sız) telemetry timestamp | PASS | API 422 reddi |
-| WebSocket live telemetry | PASS | Ingest commit sonrası TestClient WebSocket'te event alındı |
-| SQLite Gateway queue restart / app ACK | PASS | Store kapatılıp açıldı, kayıtta kaldı; yalnızca ack ile silindi |
-| Simulator thermal model → Gateway OPC UA poll | PASS | Test gerçek asyncua Server başlattı; Gateway node read edip kaynak/kalite/timestamp ile SQLite'a yazdı |
-| Python compileall | PASS | backend/gateway/simulator/tests |
-| Frontend TypeScript production build | PASS | `npm run build` başarılı; Vite chunk-size uyarısı var |
-| JSON config doğrulama | PASS | Gateway ve PLC simulator mapping JSON |
+| Backend pytest | PASS — 17 passed, 1 warning | `.venv/bin/pytest -q`; mevcut testler + `tests/test_phase2_auth_and_scoping.py`. Uyarı: Starlette'de AnyIO `BlockingPortal` deprecation. |
+| MQTT uygulama ACK koruması | PASS (birim testi) | Yalnız doğru ACK topic'indeki `accepted` mesajının queue delete çağırdığı test edildi; broker/network E2E değildir. |
+| Tenant ayrımı | PASS (yerel demo) | İki demo tenant'ında token kapsamı ve başka tenant makine geçmişine 404 testi. |
+| Telemetri idempotency/latest/alarm | PASS (SQLite test DB) | Tekil message receipt, out-of-order timestamp, alarm open/close, alarm ack'in PLC reset yapmaması testleri. |
+| JWT kontrolleri | PASS (birim testi) | Oluşturulmuş RSA test anahtarı ile RS256 issuer/audience ve üyelik kapsamı; yanlış audience reddi. Gerçek Supabase JWKS ağı değil. |
+| Schema create | PASS | `Base.metadata.create_all` in-memory SQLite; 29 tablo, son model sürümü. |
+| Alembic SQLite upgrade | PASS | `DATABASE_URL=sqlite:////tmp/erp_phase2_test2.db .venv/bin/alembic upgrade head`. |
+| PostgreSQL migration SQL | PASS (offline üretim) | `DATABASE_URL=postgresql+psycopg://erp:placeholder@localhost:5432/industrial_erp .venv/bin/alembic upgrade head --sql`; 461 satır. Canlı PostgreSQL'e bağlanmadı. |
+| Legacy SQLite migration | PASS (synthetic fixture) | Phase 1-style telemetry row is retained in `legacy_telemetry_archive`; fresh tenant-safe telemetry table is created. No automatic legacy-row relinking/import is claimed. |
+| Alembic model/schema parity | PASS (SQLite) | Fresh SQLite migration sonrası `alembic check`: “No new upgrade operations detected.” |
+| Alembic downgrade | PASS (SQLite disposable DB) | `alembic downgrade base`; yalnız boş test DB'sinde denendi, production rollback runbook'u değildir. |
+| Frontend build | PASS | `cd frontend && npm run build`; TypeScript ve Vite başarılı. Minified JS 576.36 kB chunk uyarısı sürüyor. |
+| Docker Compose | NOT RUN | `docker compose config --quiet` denemesi başarısız: bu ortamda `docker` komutu kurulu değil. |
+| Supabase proje kontrolü | PASS (salt-okunur), deploy/migration NOT RUN | Kullanıcı ERP-SON projesini doğruladı; ref `dycumykhciwzplyiqftz`. Health/Auth/schema/migration list sorgulandı; `public` ERP tablosu ve migration geçmişi boş. Uzak değişiklik yapılmadı. |
+| MQTT broker → PostgreSQL → uygulama ACK | Faz 2 sonrası NOT VERIFIED | Gateway queue/QoS/application ACK tasarımı repo içinde mevcut; bu fazda uçtan uca Compose çalıştırma yok. |
+| Gerçek PLC / Windows kurulum | NOT RUN | Donanım ve Windows runner mevcut doğrulaması yok. |
 
-Son test komutları: `.venv/bin/pytest -q` (8 passed), `npm run build` (başarılı), `.venv/bin/python -m compileall -q backend gateway simulator tests`. GitHub Actions CI run `47505527438` Linux/Python 3.11/Node 22 üzerinde pytest, `npm ci` ve production build adımlarını PASS tamamladı. Runner, actions Node 20 runtime deprecation uyarısı verdi; test başarısını etkilemedi.
+## Önceki Phase 1 kanıtı (ayrı tutun)
+- 8 test geçti; frontend build geçti (daha eski kod).
+- API kesintisinde gateway SQLite kuyruğunda 9 kayıt kaldı; API geri gelince ACK sonrası kuyruk 0 oldu.
+- Simülatör kötü kalite olayı API'ye `BAD` kalite olarak ulaştı.
+- GitHub Actions run `47505527438` Phase 1 kodunda başarılıydı; Phase 2 kodunu kapsamaz.
 
-## Bu oturumda canlı manuel uçtan uca test — PASS (HTTP demo transport)
+## Tekrarlama
+```bash
+.venv/bin/pytest -q
+cd frontend && npm ci && npm run build
+cd ..
+DATABASE_URL=sqlite:////tmp/erp_phase2.db .venv/bin/alembic upgrade head
+DATABASE_URL=postgresql+psycopg://erp:placeholder@localhost:5432/industrial_erp .venv/bin/alembic upgrade head --sql > /tmp/phase2-postgres.sql
+```
 
-- Simulator OPC UA Server (port 4840), FastAPI, Gateway OPC UA poller + kalıcı SQLite, Vite frontend proxy birlikte başlatıldı.
-- UI endpoint HTTP 200 döndü; `/api/machines` üç sim makinesini gösterdi; `/api/telemetry/history` gerçek DB kayıtları, `timestamp`, `gateway_received_at`, `received_at` ile döndü.
-- Simulator API'den test yüksek-sıcaklık alarmı tetiklendi; Gateway okudu, backend kaydetti ve alarm endpoint'i gösterdi. `sensor_failure` senaryosunda `BAD` kalite alanı OPC UA node'undan Gateway ve API machine snapshot'ına taşındı.
-- Gateway queue backend erişilebilirken uygulama ACK sonrası sıfırlandı.
-- Backend durdurulduğunda Gateway sampling/queue sürdü; 3 saniyede 9 telemetri satırı SQLite'ta bekledi. Backend yeniden başlayınca kayıtlar otomatik aktarıldı ve kuyruk sıfıra indi.
-
-Bu gözlem kısa lokal senaryodur; uzun süreli dayanıklılık veya disk doluluğu testi değildir.
-
-## Henüz doğrulanmadı / test edilemedi
-
-| Senaryo | Durum | Neden |
-|---|---|---|
-| MQTT broker → MQTT worker → DB ACK → Gateway queue E2E | NOT TESTED | Bu ortamda Mosquitto/Docker broker yok. Kod/Compose yolu mevcut; gerçek broker ile smoke test gerekli. |
-| PostgreSQL Compose integration ve restore | NOT TESTED | Docker runtime yok; yerel SQLite ile test edildi. |
-| Gerçek Siemens S7-1200/TIA OPC UA | NOT TESTED | CPU, lisans, sertifika ve saha PLC yok; kodun OPC UA security/trust ayarları da henüz yok. |
-| Windows PowerShell start/EXE/Windows service | NOT TESTED | Windows build/runner bu oturumda çalıştırılmadı. |
-| macOS Apple Silicon | NOT TESTED | macOS cihaz yok. |
-| Tenantlar arası kapsamlı saldırı/RLS/RBAC | NOT TESTED | Production identity ve tenant registry/RLS henüz yok; yalnızca configured demo-tenant read, gateway allowlist ve WebSocket tenant scoping test edildi. |
-| OPC UA drop/reconnect; bir PLC giderken diğer PLC | NOT TESTED | Poller reconnect path var, dedicated multi-PLC isolation test yok. |
-| 3/10/50 makine, yüzlerce kullanıcı, yüksek frekans, uzun süre | NOT TESTED | Performans/soak benchmark yapılmadı. |
-| Browser görsel regression / gerçek mobil cihaz | NOT TESTED | Otomatik browser/test farm yok; responsive CSS build edildi ama cihazlarda ölçülmedi. |
-| MQTT QoS1 duplicate + worker commit ack | NOT TESTED | Gerçek broker olmadığından protocol-level integration yapılmadı; HTTP idempotency/queue ack test edildi. |
-
-MQTT broker bulunmaması ve gerçek donanım eksikliği başarı gibi raporlanmamıştır.
+`docker compose up` ve gerçek Postgres/MQTT E2E testleri Docker bulunan izole geliştirme ortamında ayrıca yapılmalıdır; yukarıdaki offline SQL üretimi gerçek DB migration'ı değildir.

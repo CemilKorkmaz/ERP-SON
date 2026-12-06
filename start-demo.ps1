@@ -8,6 +8,10 @@ if (-not (Test-Path '.venv')) { python -m venv .venv }
 $py = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
 $pip = Join-Path $PSScriptRoot '.venv\Scripts\pip.exe'
 & $pip install -q -r backend/requirements.txt
+$env:APP_ENV = 'local'
+if (-not $env:DATABASE_URL) { $env:DATABASE_URL = 'sqlite:///./industrial_erp.db' }
+$alembic = Join-Path $PSScriptRoot '.venv\Scripts\alembic.exe'
+& $alembic upgrade head
 if (-not (Test-Path 'frontend\node_modules')) { Push-Location frontend; npm install; Pop-Location }
 New-Item -ItemType Directory -Force .demo-logs, .demo-pids, gateway-data | Out-Null
 $config = Get-Content gateway/config.example.json -Raw | ConvertFrom-Json

@@ -1,23 +1,23 @@
-# Güvenlik durumu ve gereksinimler
+# Güvenlik ve deployment sınırları
 
-Bu repository ilk güven sınırlarını kurar ancak üretim güvenliği tamamlanmamıştır.
+## Mevcut uygulama kontrolleri
+- Supabase access token imzası JWKS üzerinden `ES256`/`RS256`, `kid`, issuer, audience, expiry/iat ve subject ile doğrulanır. HS256 kabul edilmez.
+- Aktif kullanıcı profili/tenant üyeliği/tenant aktifliği/fabrika erişimi PostgreSQL/SQLite uygulama tablolarından alınır. JWT custom claim'leriyle tenant yetkisi belirlenmez.
+- API machine/history/alarm/factory liste ve ACK uçlarında tenant/factory filtresi uygular; başka tenant machine history gizli 404 döndürür. WebSocket publish aynı erişim context'ini kullanır.
+- Gateway credential hash olarak saklanır; HTTP ingestion `X-Gateway-Token` constant-time compare ile kontrol edilir. Yerel demo credential'ları sabit örnektir, gerçek güvenlik değildir.
+- Telemetry `message_id` receipt ile idempotenttir; duplicate kalıcı kayıt yapmadan ACK edilebilir. Queue yalnız uygulama kabul ACK'sinden sonra silinir.
+- API'de fiziksel PLC write/control ucu yoktur. Alarm onayı yalnız DB kaydıdır ve `machine_alarm_reset:false` döner.
 
-## Mevcut kod kontrolleri
+## Üretimde zorunlu operasyonlar
+1. `APP_ENV=production` kullanın; demo token ve demo seed'i kapalı tutun.
+2. Sunucu sırlarını secret manager'dan verin: Postgres/DATABASE_URL, Supabase server URL/JWT issuer, gateway credentials, MQTT broker credentials. Repository/EXE/frontend/docs içine koymayın.
+3. HTTPS, MQTT TLS, broker anonymous access kapalı, gateway başına broker user ve dar topic ACL uygulayın. Demo Mosquitto conf üretim için uygun değildir.
+4. Supabase signup kapalı/invite-only ve MFA enforcement kararını dedicated ERP projesinde verin. Şu anda proje scope'u onaysız; Auth setting değiştirilmedi.
+5. Tenant membership, role ve factory access yönetimini güvenli, audit edilen admin akışıyla provision edin. Cloud JWT geçerli olsa bile profile/membership bulunmazsa API reddeder.
+6. PostgreSQL direct connection RLS'yi kendiliğinden enforce etmez. Backend authorization korunmalı; Supabase Data API/PostgREST/anon client erişimi kullanılacaksa RLS policy'leri ayrıca yazılıp saldırı testine tabi tutulmalı.
+7. Migration öncesi yedek, restore provası, retention, audit saklama ve rollback planı oluşturun. Canlı DB migration testi yoktur.
+8. Gateway PLC Node ID'leri sahaya özgü ve kullanıcı tarafından onaylı olmalı; read-only firewall/ACL ve ağ segmentasyonu kurun. PLC'yi internete açmayın.
+9. Simulator endpoints yalnız izole local/dev/demo ortamında. Üretim ingress/port mapping'den çıkarın ve üretim PLC'ye yönlendirmeyin.
 
-- Gateway bearer token'ı demo identity allowlist ile tenant/factory/gateway üçlüsüne bağlanır.
-- Read endpoints viewer/operator/admin demo bearer token ister ve demo tenant'a scope eder.
-- Telemetry Pydantic schema doğrulaması, kaynak enum'u, UUID, max-length, JSON NaN engeli ve unique message_id var.
-- Gateway SQLite WAL + synchronous FULL queue; backend commit sonrası application ack; MQTT QoS1 QoS broker teslimini veri commit'i saymaz.
-- Fiziksel PLC output/write/control API yoktur. Simulator control API simüle edilen state içindir.
-
-## Tamamlanmadan gerçek kullanım yok
-
-- Demo bearer token'ları parolalı kullanıcı/session değildir; Argon2id/OIDC, MFA, expiry, rotation, CSRF koruması yoktur.
-- `DEMO_USERS` sabit demo tenantı kullanır. Kalıcı organization/factory/machine grants, RBAC matrix, PostgreSQL RLS, cross-tenant tam izolasyon ve admin audit yoktur.
-- HTTP API TLS'yi kendi başına sonlandırmaz; reverse proxy/HSTS/CORS policy/rate limiting/abuse control yoktur.
-- Demo broker anonymous; prod broker için TLS, device identity, per-topic ACL ve credential revocation şart.
-- OPC UA client demo'da cert validation ve user auth yapılandırmaz. Gerçek PLC'ye bağlanmak uygun değildir.
-- Secrets `.env`/secret manager ile enjekte edilmeli, kaynakta gerçek secret bulunmamalı.
-- Backup/restore, dependency scanning/SBOM, penetration test ve IEC/NIST uygunluk değerlendirmesi yok.
-
-NIST SP 800-82 / IEC 62443 OT güvenlik tasarımına referanstır, bu ürünün sertifikalı ya da uyumlu olduğuna dair iddia değildir. PLC'yi public internet'e açmayın; OT/IT segmentasyonunu uzmanla doğrulayın. Güvenlik sistemleri ve lokal PLC otomasyonu ERP'den bağımsız kalmalıdır.
+## Açık test boşlukları
+Yeni Supabase projesinin metadata/schema/Auth ayarları salt-okunur sorgulandı; `public` ERP tablosu yok. Gerçek token/login, RLS, broker ACL/TLS, production secret rotation, brute-force/rate limiting, DB backup/restore, MQTT/Postgres E2E, real PLC read-only validation yapılmadı. Yerel 17 test bu kontrollerin yerine geçmez.

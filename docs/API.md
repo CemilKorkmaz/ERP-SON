@@ -1,25 +1,28 @@
-# API özet sözleşmesi
+# API özeti (Phase 2)
 
-OpenAPI UI: `/docs`.
+Base: FastAPI, `backend/app/main.py`. Swagger yerelde `/docs`. Uçlar demo/yerel test içindir; production access token ancak Supabase config ve DB provisioning tamamlanınca kullanılabilir.
 
-## Health
+## Kimlik doğrulama
+- Kullanıcı REST: `Authorization: Bearer <Supabase access token>`; yerel/demo modda `.env.example` demo bearer token'ları.
+- Gateway REST: `X-Gateway-Token: <gateway secret>`; token hash'i gateway registry ile eşleşmelidir (local demo allowlist).
+- WebSocket: `/api/ws/telemetry?token=<access token>`; URL query token erişim loglarında sızabilir, prod reverse proxy logging scrub/short-lived session token kararı gerekir. Tercihen secure cookie/subprotocol tasarımı.
 
-`GET /health` → `{"status":"ok","database":"connected"}`; endpoint runs a `SELECT 1` probe and returns HTTP 503 when DB is unreachable.
+## Uçlar
+- `GET /health` — DB bağlantı `SELECT 1`.
+- `POST /api/telemetry/ingest` — gateway payload doğrulama ve durable insert/duplicate ACK.
+- `GET /api/tenants` — yalnız erişilebilir tenant'lar; `POST` yalnız platform admin.
+- `GET /api/factories` — tenant/factory scope; `POST` factory management izni.
+- `GET /api/machines` — erişilebilir tenant/factory'lerin son telemetry snapshot'ı.
+- `POST /api/machines` — machine management + factory access.
+- `GET /api/telemetry/history?machine_id=...&limit=300` — machine access; limit 1–5000, yetkisiz/nonexistent machine aynı 404.
+- `GET /api/alarms` — erişilen fabrika alarmları.
+- `POST /api/alarms/{alarm_id}/acknowledge` — role permission ile yazılım ACK + audit; PLC reset etmez.
+- `WS /api/ws/telemetry?token=...` — yetkili tenant/fabrika live updates.
 
-## Telemetry ingestion
+## Telemetry v1 payload
+`schema_version:1`, UUID `message_id`, `tenant_id`, `factory_id`, `gateway_id`, `machine_id`, timezone-aware `timestamp`, optional `gateway_received_at`, `source` (`simulation|opcua|unknown`), `quality` (`GOOD|UNCERTAIN|BAD`), JSON object `values`. Extra root keys yasaktır. Uygulama-level `accepted/message_id/duplicate` ACK DB kalıcılığını belirtir.
 
-`POST /api/telemetry/ingest` requires `X-Gateway-Token`. Body schema includes `schema_version=1`, `message_id` UUID, `tenant_id`, `factory_id`, `gateway_id`, `machine_id`, timezone-aware UTC source `timestamp`, optional `gateway_received_at`, source (`simulation|opcua|unknown`), `values` object, quality (`GOOD|UNCERTAIN|BAD`). Identity must exist in configured `AUTHORIZED_GATEWAYS` with matching token. Success: `accepted`, `duplicate`, `message_id`. Duplicate UUID is idempotent and returns accepted duplicate response.
+## MQTT
+Broker topic şeması `v1/{tenant}/{factory}/{gateway}/telemetry`, ACK `.../ingestion-ack`, QoS 1. Broker ACL demo Compose'da anonymous; bu bir production örneği değildir. MQTT path'i şu an gerçek E2E doğrulanmadı.
 
-MQTT topic `v1/{tenant_id}/{factory_id}/{gateway_id}/telemetry`; worker enforces allowlist and identity equality. It publishes same app response to `/ingestion-ack` only after DB persist/duplicate detection succeeds. Malformed/unauthorized records are logged and not ACKed.
-
-## User reads
-
-`Authorization: Bearer <demo token>` required: `GET /api/machines`, `/api/telemetry/history?machine_id=...&limit=...`, `/api/alarms`. Demo users are scoped to `demo-tenant`; unconfigured identities get 401. This is a demo authorization model, not production user/session handling.
-
-## WebSocket
-
-`/api/ws/telemetry?token=<demo bearer>` transmits `{"type":"telemetry","data":...}` for newly committed records. REST history/latest read is the reconnect snapshot. WebSocket clients are scoped to the tenant in their demo token; messages for other tenants are not broadcast to them. The demo token model is not production identity/session management.
-
-## Simulator control (simulator API port 8001)
-
-`GET /api/simulator/machines`, `POST /api/simulator/machines/{id}/scenario`, `POST /api/simulator/machines/{id}/events`. These endpoints live on isolated simulator service, are not remote machine commands, and must not be exposed in production. `SIM_CONTROL_ENABLED=false` is intended to disable the OPC UA simulator lifecycle; deploy simulator service only in demo/test.
+Bu API listesi üretim readiness iddiası değildir. Yetki modeline yeni uç eklendiğinde tenant/factory testleri ekleyin.

@@ -1,43 +1,30 @@
-# İlerleme raporu
+# Phase 2 ilerleme durumu
 
-Tarih: 2026-12-05. Bu rapor mevcut kaynak koduna ve gerçekten çalıştırılan testlere dayanmaktadır; ticari tamamlanmışlık iddiası değildir.
+Güncelleme: 2026-12-05. Bu belge yalnızca bu depo/çalışma dalında gerçekten bulunan ve çalıştırılmış işleri bildirir.
 
-## Tamamlanan ilk dilim
+## Gerçekleşen
+- SQLAlchemy tabanlı 29 tablo çekirdek şeması: tenant/üyelik/rol/fabrika erişimi, makine/PLC/tag eşlemesi, gateway, telemetri, son değer, alarm/acknowledgement, üretim/bakım iskeletleri, bildirim/audit ve gateway sağlık tabloları.
+- PostgreSQL ve SQLite seçimi `DATABASE_URL` ile; Alembic başlangıç revizyonu `backend/alembic/versions/fbaabff3dbfd_initial_core_schema.py`.
+- Supabase asimetrik ES256/RS256 JWT imza, issuer/audience/expiry kontrolleri ve DB'den yüklenen üyelik/fabrika kapsamı için backend doğrulayıcı.
+- REST listeleme ve geçmiş uçları tenant/fabrika kapsamına alındı; alarm yaşam döngüsü, onay ve audit kaydı yazımı eklendi. Onay, PLC alarmını sıfırlamaz.
+- Telemetri idempotency receipt, tek transaction içinde kalıcı kayıt + en son değer güncellemesi; eski kaynak zaman damgalı verinin güncel snapshot'ı ezmesi engelleniyor.
+- Yerel demo için ayrı iki tenant ve demo token'ları; kapsam izolasyonu test edildi.
+- Supabase JS giriş ekranı, parola yenileme ve TOTP MFA challenge akışı eklendi. Frontend yalnızca public/publishable anahtarı kullanır.
+- Compose'a Alembic migration servisi eklendi; SQLite ve PostgreSQL SQL üretimi test edildi.
 
-- [x] Repository başlangıçta boş bir GitHub Actions workflow'u dışında boştu; uygulama iskeleti bu branch'te oluşturuldu.
-- [x] Deterministik üç fırın simulator model, OPC UA server endpoint ve senaryo/arıza REST endpoint'leri.
-- [x] Gateway OPC UA polling, source/time/quality payload, persistent SQLite queue, MQTT QoS1 publisher + app-level ack, HTTP demo transport.
-- [x] FastAPI telemetry write/read/history/alarms/health, message-ID dedupe, role token ile tenant kapsamlı read API; WebSocket telemetry.
-- [x] Vite/React responsive Türkçe dashboard; sim data label, alarm/quality/staleness için temel gösterimler.
-- [x] Docker Compose PostgreSQL/Mosquitto/API/ingestion/simulator/frontend; Windows ve macOS demo scriptleri.
-- [x] API idempotency, gateway identity binding, auth/scope testleri.
+## Şimdilik tamamlanmış sayılmayanlar
+- Kullanıcı tarafından yeni `ERP-SON` Supabase projesi ERP için ayrıldığı doğrulandı (ref `dycumykhciwzplyiqftz`, ap-northeast-1, PostgreSQL 17.12). Sağlık/Auth/schema yeniden salt-okunur kontrol edildi; hiçbir migration, Auth, secret veya veri değişikliği yapılmadı.
+- Yeni Supabase projesi servis olarak ACTIVE_HEALTHY görünse de `public` şemasında uygulama tabloları ve migration geçmişi yok. Gerçek hosted DB/Auth login, RLS politikaları, davet API'si ve kullanıcı/tenant provision yönetimi test edilmedi. Auth self-signup açık (`disable_signup:false`); email auto-confirm kapalı. Profil/üyelik/fabrika provision ve invite-only kararı bekliyor.
+- MQTT worker'ın canlı broker/PostgreSQL E2E'si bu faz değişikliklerinden sonra çalıştırılmadı; yalnız mevcut gateway/queue testleri ve API birim testi kanıtları var. Broker demo ayarı anonim erişimlidir ve yalnız localhost/demo içindir.
+- MES, stok, ERP entegrasyonu, bakım iş akışı, enerji, üretim emri yönetim ekranları tamamlanmış ürün değildir; bazıları sadece veri modeli düzeyinde.
+- Gerçek PLC/Siemens, gerçek fabrika ağı, Windows EXE/installer veya saha kurulum kanıtı yoktur.
 
-## Geliştirilmekte / eksik
+## Son test kanıtı
+- `.venv/bin/pytest -q`: **17 passed**, bir Starlette/AnyIO deprecation warning.
+- `frontend/npm run build`: **başarılı**, TypeScript + Vite; 576.36 kB minified JS parçası için uyarı.
+- SQLite Alembic `upgrade head`: başarılı; 29 tablo için `Base.metadata.create_all` smoke test de başarılı.
+- PostgreSQL dialect `alembic upgrade head --sql`: başarılı, 461 satır SQL üretildi; gerçek PostgreSQL bağlantısı değil.
+- `docker compose config --quiet`: çalıştırılamadı, ortamda Docker CLI yok.
+- GitHub CI bu yerel Phase 2 değişiklikleri için henüz çalıştırılmadı.
 
-- [ ] Alembic migration — SQLAlchemy create_all şu an şema hazırlıyor.
-- [ ] Üretim kimlik sağlayıcısı, parola hash/MFA/session, tam RBAC/access management ve tenant RLS.
-- [ ] OPC UA sertifika/policy validation, node browse/subscription, site-specific tag mapping validation.
-- [ ] Gateway retry/backoff stratejisi, disk capacity/retention, service/UI/installer/Windows EXE.
-- [ ] Tam MQTT broker ACL ve TLS prod config + certificate lifecycle.
-- [ ] Üretim alarm lifecycle/acknowledgement, alarm rules/hysteresis, historian aggregation/retention.
-- [ ] MES/ERP (orders, batches, recipes, energy, maintenance, inventory, shifts, OEE, reports) henüz yok.
-- [ ] Dashboard login, çoklu fabrika ekranı, kapsamlı grafik tarih aralığı, export/i18n/theme/PWA.
-- [ ] Backup/restore automation, audit logs, rate limiting, high availability/load testing.
-
-## Bilinen sınırlar / teknik borç
-
-- Demo token'ları ve local MQTT anonymous config sadece lokal izolasyonlu kullanım içindir; kimlik altyapısı üretime uygun değildir.
-- `Telemetry` tablosu anahtar ve indeksleri tanımlıdır; migration, referential integrity/schema modelleme ve PostgreSQL entegrasyon testi yoktur.
-- Alarm listesi gelen son telemetrideki `alarm_active`/`fault` sinyalinden hesaplanır; ayrı alarm kaydı ve acknowledgement üretmez.
-- Gateway OPC UA sampling polling kullanır, OPC UA subscription ve sertifika politikasını yapılandırmaz; parse/quality dönüşümü temel düzeydedir.
-- Gateway cloud queue retry sınırsız olabilir; max disk/7 günlük kapasite garantisi, disk alarmı, mesaj batching ve offline drain load testi yoktur.
-- Simülatör endpoint'leri operasyon kontrolü değildir; ısıl sayılar demo varsayımlarıdır, gerçek reçete/ölçüm değildir.
-- `start-demo` scriptleri ilk defa paket kurulumu için internet erişimi gerektirir; paket download Windows/macOS ortamında ayrıca doğrulanmadı.
-
-## Test durumu
-
-Test sonuçları `docs/TEST_RESULTS.md` içindedir. Yalnızca gerçekten çalıştırılan testler başarılı/başarısız olarak işaretlenir. Gerçek PLC, Windows EXE, MQTT broker E2E, Docker/Postgres, prod TLS ve yük testi henüz bu ortamda doğrulanmadı.
-
-## Harici gereksinimler / gerçek donanım
-
-Saha pilotu için uygun S7-1200 CPU/firmware/OPC UA lisansı ve tag haritası; yetkili otomasyon mühendisi; sertifika trust; OT segmentasyon/firewall/DMZ incelemesi; gerçek ölçüm/sayaç doğrulaması gerekir. Gerçek PLC'ye yazma desteklenmez. Gateway service installer için Windows build ve hedef makinede test gerekir.
+Önceki Phase 1 CI: run `47505527438` başarılıydı; Phase 2 değişikliklerini kapsamaz.

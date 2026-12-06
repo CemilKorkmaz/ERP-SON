@@ -1,18 +1,33 @@
-# Pilot bulut dağıtım notları
+# Bulut dağıtımı — hazırlık / doğrulanmamış
 
-`docker-compose.yml` bir geliştirme/pilot iskeletidir; varsayılan şifre ve anonymous MQTT ile internete açılmamalıdır. Gerçek dağıtım öncesi aşağıdakiler tamamlanmalı:
+Bu depo cloud-ready production deployment iddiasında değildir. Kullanıcı yeni ve ERP'ye ayrılmış `ERP-SON` Supabase projesini doğruladı (ref `dycumykhciwzplyiqftz`, region `ap-northeast-1`, PostgreSQL 17.12). Bu projede yapılan son kontroller salt-okunurdu: servis health, Auth config, migration listesi ve public/auth tablo isimleri sorgulandı. Uzak schema/Auth/secret/data değişikliği yapılmadı. GitHub repository bağlantısının Supabase Dashboard tarafındaki durumunu mevcut connector aracıyla doğrulayamıyorum.
 
-- Secret manager/.env deployment secrets; demo credentials rotate; API yalnızca TLS reverse proxy arkasında.
-- MQTT listener TLS, client certificate/password auth, per-gateway ACL (`v1/<tenant>/<factory>/<gateway>/telemetry` publish; yalnızca kendi `ingestion-ack` subscribe); anonymous listener yok.
-- API OIDC/MFA, rate limit, authorization policies, audit logging, tenant-scoped DB queries/RLS.
-- PostgreSQL migration, backup encryption, off-host backup, recovery exercise, retention plan, monitoring/alerts.
-- Network policies: PostgreSQL/private bridge'de kalır, public port açılmaz; OPC UA sadece site LAN/OT segmentinde kalır.
-- Image scan, pinned base image update process, TLS cert renewals, health checks, logging/rotation, resource limits.
+## Gerekli sunucu ortamı
+- `APP_ENV=production`
+- `DATABASE_URL=postgresql+psycopg://...` (secret manager, TLS policy/egress).
+- `SUPABASE_URL` veya `SUPABASE_JWT_ISSUER=https://<project>.supabase.co/auth/v1`; `SUPABASE_JWT_AUDIENCE=authenticated`.
+- `MQTT_HOST`, TLS-enabled broker, private `MQTT_USERNAME/PASSWORD`, CA path, broker per-gateway topic ACL.
+- Gateway token credentials secure provisioning/rotation; production secret değerleri `.env`/Git'e commit edilmez.
 
-## Compose ile yerel pilot test
+Frontend build sırasında yalnız `VITE_APP_ENV=cloud`, `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY` verilir. Secret/service-role/database key frontend bundle'a kesinlikle verilmez.
 
-`.env.example` kopyalayıp yerel demo parolalarını yalnızca izole ortamda kullanın: `docker compose up --build`. Compose host portlarını API/OPC/simulator için loopback'e bağlar; UI 5173'te görünür. Compose DB kalıcı volume'dadır; henüz migration/backup job yok.
+## DB migration
+Önce izole boş test database ve backup/restore ile deneyin:
+```bash
+export DATABASE_URL='postgresql+psycopg://...'
+alembic upgrade head
+alembic current
+```
+Compose demo'da `migrate` one-shot servis `alembic upgrade head` çalıştırır. Bu komut canlı database'de bu çalışmada çalıştırılmadı; Docker Compose da Docker CLI yokluğundan doğrulanmadı. Production migration için approval, maintenance window, schema diff review, backup, rollback/recovery runbook şart.
 
-Compose simulator container içinde OPC UA'da, browser'a Simulator API proxy `/simulator/api/...` şeklinde gider. Gateway host kurulumunda `gateway/config.example.json` adresleri `localhost` olmalıdır; Docker içinde çalışan gateway olsaydı servis DNS'i `mqtt` ve `simulator` olmalıydı. Compose içinde Gateway process yoktur; Gateway host'ta ayrıca başlatılır. Demo anonymous broker sadece lokal geliştirme içindir.
+## Son salt-okunur proje kontrolü
+- Proje `ACTIVE_HEALTHY`; Auth, DB, Pooler, Realtime, REST ve Storage üst seviye health healthy raporladı.
+- Realtime metadata içinde `db_connected:false` ve `replication_connected:false` görüldü; Realtime gerçek kullanım öncesi ayrıca incelenmeli.
+- PostgreSQL `public` şemasında uygulama tablosu yok; Supabase migration history boş; DB branches listesi boş.
+- Auth'ta `disable_signup:false` (self-signup açık), `mailer_autoconfirm:false` (auto-confirm kapalı), email auth açık. TOTP enroll/verify desteği açık; bu tek başına kullanıcı bazlı MFA zorunluluğunu kanıtlamaz. Site URL localhost:3000 ve redirect allowlist boş görünüyor; gerçek UI callback URL'leri kurulmalı.
 
-DNS/domain, HTTPS reverse proxy, certificate authority, bulut/VPS hesabı ve dış ağ kurulumu kullanıcı/saha yetkilileri tarafından sağlanmalıdır. Hiçbir canlı deployment bu repository çalışması kapsamında yapılmamıştır.
+## Supabase tarafı: bekleyen iş
+Auth user `auth.users.id` ile `profiles.id` provision edilmeli; ardından tenant membership, role, factory access. Yönetim/invite API'si henüz yok. Invite-only signup, email verification, MFA policy, JWT audience/issuer gerçek project ayarlarında onayla. RLS gerekli ise direct/PostgREST erişimleri için ayrı SQL policy yazıp positive/negative tenant testleri yap. Backend authorization'ı kaldırma: direct PostgreSQL bağlantısı RLS'yi otomatik etkinleştirmez.
+
+## Demo Compose uyarısı
+`docker-compose.yml`, local demo parola varsayılanı ve anonymous Mosquitto demo config kullanır; yalnız developer loopback ağı. İnternete, plant network'e veya customer tenant'larına sunmayın. Compose health/security/scale/load test yok; Docker CLI bulunmayan ortamda çalıştırılmadı.

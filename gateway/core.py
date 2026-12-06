@@ -56,9 +56,10 @@ class MqttDelivery:
         self.client.subscribe(self.ack_topic, qos=1)
     def _on_message(self, _client, _userdata, message):
         try:
+            if message.topic != self.ack_topic: return
             body = json.loads(message.payload)
             if body.get("accepted") and body.get("message_id"):
-                self.store.acknowledged(body["message_id"])
+                self.store.acknowledged(str(body["message_id"]))
         except (ValueError, KeyError): pass
     def flush_once(self) -> int:
         sent = 0

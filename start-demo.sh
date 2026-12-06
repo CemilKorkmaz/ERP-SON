@@ -8,6 +8,9 @@ node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)
 if [ ! -d .venv ]; then python3 -m venv .venv; fi
 . .venv/bin/activate
 python -m pip install -q -r backend/requirements.txt
+export APP_ENV=local
+export DATABASE_URL="${DATABASE_URL:-sqlite:///./industrial_erp.db}"
+.venv/bin/alembic upgrade head
 if [ ! -d frontend/node_modules ]; then (cd frontend && npm install); fi
 mkdir -p .demo-logs .demo-pids gateway-data
 python - <<'PY'

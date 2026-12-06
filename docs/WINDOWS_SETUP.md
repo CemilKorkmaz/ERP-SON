@@ -9,7 +9,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\start-demo.ps1
 ```
 
-UI `http://localhost:5173`, API docs `http://localhost:8000/docs`, Simulator API `http://localhost:8001/docs`, OPC UA `opc.tcp://localhost:4840/freeopcua/server/`. Viewer token: `demo-viewer-token`. Bu demo, makine/gateway telemetrisi için HTTP app-ACK path kullanır; Gateway OPC UA okur ve SQLite queue'da saklar.
+UI `http://localhost:5173`, API docs `http://localhost:8000/docs`, Simulator API `http://localhost:8001/docs`, OPC UA `opc.tcp://localhost:4840/freeopcua/server/`. Viewer token: `demo-viewer-token` (yerel demo only). Startup Alembic migration'ını çalıştırır. Phase 1 telemetry DB mevcutsa eski satırlar `legacy_telemetry_archive` içinde korunur; uygulama yeni tenant-scoped telemetry tablosunu kullanır. Önce DB yedeği alın. Demo HTTP app-ACK path kullanır; gateway OPC UA okur ve SQLite queue'da saklar.
 
 Durdurma: yeni PowerShell penceresinde `./stop-demo.ps1`. Loglar `.demo-logs\` altında. SQLite gateway kuyruğu `gateway-data\gateway.sqlite3`; demo DB `industrial_erp.db`.
 

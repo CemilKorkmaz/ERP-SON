@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import os
 import asyncio
+import hashlib
+import hmac
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -15,33 +17,14 @@ from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import DateTime, Integer, String, Text, create_engine, select, text
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from sqlalchemy import select, text
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./industrial_erp.db")
-_CONNECT_ARGS = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
-engine = create_engine(DATABASE_URL, connect_args=_CONNECT_ARGS, pool_pre_ping=True)
-SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
-
-class Base(DeclarativeBase):
-    pass
-
-class Telemetry(Base):
-    __tablename__ = "telemetry"
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    message_id: Mapped[str] = mapped_column(String(36), unique=True, index=True)
-    tenant_id: Mapped[str] = mapped_column(String(100), index=True)
-    factory_id: Mapped[str] = mapped_column(String(100), index=True)
-    gateway_id: Mapped[str] = mapped_column(String(100), index=True)
-    machine_id: Mapped[str] = mapped_column(String(100), index=True)
-    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
-    gateway_received_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
-    source: Mapped[str] = mapped_column(String(24), default="unknown")
-    quality: Mapped[str] = mapped_column(String(24), default="GOOD")
-    values_json: Mapped[str] = mapped_column(Text)
-
-Base.metadata.create_all(engine)
+from .database import Base, SessionLocal, engine
+from .auth import UserContext, current_user, user_from_token, websocket_user
+from .models import (AlarmAcknowledgement, AlarmEvent, AuditLog, Factory, FactoryAccess,
+                     Gateway, Machine, MachineLatestValue, Permission, Profile, Role,
+                     Telemetry, TelemetryIngestionReceipt, Tenant, TenantMembership, utcnow,
+                     GatewayHealth, ProductionLine, PlcDevice, Tag, TagMapping, MaintenanceOrder, ProductionOrder)
 
 class TelemetryIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -66,16 +49,16 @@ class TelemetryIn(BaseModel):
 
 class Hub:
     def __init__(self) -> None:
-        self.clients: dict[WebSocket, str] = {}
-    async def connect(self, ws: WebSocket, tenant_id: str) -> None:
-        await ws.accept(); self.clients[ws] = tenant_id
+        self.clients: dict[WebSocket, UserContext] = {}
+    async def connect(self, ws: WebSocket, user: UserContext) -> None:
+        await ws.accept(); self.clients[ws] = user
     def disconnect(self, ws: WebSocket) -> None:
         self.clients.pop(ws, None)
     async def publish(self, payload: dict[str, Any]) -> None:
         dead = []
-        tenant_id = payload.get("data", {}).get("tenant_id")
-        for client, allowed_tenant in tuple(self.clients.items()):
-            if tenant_id != allowed_tenant: continue
+        data = payload.get("data", {})
+        for client, user in tuple(self.clients.items()):
+            if not user.can_access_factory(data.get("tenant_id", ""), data.get("factory_id", "")): continue
             try: await client.send_json(payload)
             except Exception: dead.append(client)
         for client in dead: self.disconnect(client)
@@ -117,8 +100,56 @@ class MqttAckListener:
 
 mqtt_ack_listener = MqttAckListener()
 
+def ensure_local_demo_seed() -> None:
+    """Seed two isolated demo tenants and the simulator registry only in local mode."""
+    if APP_ENV not in {"local", "demo", "test"}: return
+    tenants = [
+        ("demo-tenant", "Alüminyum Demo A.Ş.", "demo-factory", "İstanbul Demo Tesisi", "demo-gateway", "demo-plc-device",
+         [("furnace-melt-01","Eritme Fırını 01","aluminum_melting_furnace"),("furnace-hold-01","Bekletme Fırını 01","holding_furnace"),("furnace-homo-01","Homojenizasyon Fırını 01","homogenization_furnace")]),
+        ("other-demo-tenant", "İkinci Demo Müşteri Ltd.", "other-demo-factory", "İkinci Demo Tesisi", "other-demo-gateway", "other-demo-plc",
+         [("other-furnace-01","İkinci Müşteri Demo Fırını","aluminum_melting_furnace")]),
+    ]
+    with SessionLocal() as db:
+        for tenant_id, tenant_name, factory_id, factory_name, gateway_id, plc_id, machine_rows in tenants:
+            tenant=db.get(Tenant,tenant_id)
+            if not tenant: db.add(Tenant(id=tenant_id,name=tenant_name,slug=tenant_id))
+            if not db.get(Factory,factory_id): db.add(Factory(id=factory_id,tenant_id=tenant_id,name=factory_name,timezone="Europe/Istanbul"))
+            db.flush()
+            if not db.get(Gateway,gateway_id):
+                db.add(Gateway(id=gateway_id,tenant_id=tenant_id,factory_id=factory_id,name="Local Demo Gateway",
+                    credential_hash=hashlib.sha256(GATEWAY_TOKEN.encode()).hexdigest(),software_version="0.1.0"))
+            if not db.get(PlcDevice,plc_id):
+                db.add(PlcDevice(id=plc_id,tenant_id=tenant_id,factory_id=factory_id,gateway_id=gateway_id,
+                    name="OPC UA Simulator PLC",protocol="opcua",endpoint="opc.tcp://127.0.0.1:4840/freeopcua/server/",is_read_only=True))
+            db.flush()
+            for machine_id,name,machine_type in machine_rows:
+                if not db.get(Machine,machine_id):
+                    db.add(Machine(id=machine_id,tenant_id=tenant_id,factory_id=factory_id,gateway_id=gateway_id,
+                        plc_device_id=plc_id,name=name,machine_type=machine_type,is_active=True))
+            for code,title in (("tenant_admin","Müşteri Yöneticisi"),("viewer","İzleyici"),("operator","Operatör"),("automation_engineer","Otomasyon Mühendisi")):
+                if not db.scalar(select(Role).where(Role.tenant_id==tenant_id,Role.code==code)):
+                    db.add(Role(tenant_id=tenant_id,code=code,name=title,is_system=True))
+        db.flush()
+        demo_accounts = [
+            ("demo-user-viewer", "demo-tenant", "demo-factory", "viewer", "Demo İzleyici"),
+            ("demo-user-operator", "demo-tenant", "demo-factory", "operator", "Demo Operatör"),
+            ("demo-user-admin", "demo-tenant", "demo-factory", "tenant_admin", "Demo Yönetici"),
+            ("other-demo-user", "other-demo-tenant", "other-demo-factory", "viewer", "İkinci Demo İzleyici"),
+        ]
+        for user_id, tenant_id, factory_id, role_code, display_name in demo_accounts:
+            if not db.get(Profile, user_id):
+                db.add(Profile(id=user_id, display_name=display_name, is_active=True))
+            role=db.scalar(select(Role).where(Role.tenant_id==tenant_id,Role.code==role_code))
+            if not db.get(TenantMembership,(tenant_id,user_id)):
+                db.add(TenantMembership(tenant_id=tenant_id,user_id=user_id,role_id=role.id,status="active"))
+                db.flush()
+            if not db.get(FactoryAccess,(tenant_id,factory_id,user_id)):
+                db.add(FactoryAccess(tenant_id=tenant_id,factory_id=factory_id,user_id=user_id,role_id=role.id))
+        db.commit()
+
 @asynccontextmanager
 async def lifespan(_app):
+    ensure_local_demo_seed()
     mqtt_ack_listener.start()
     try: yield
     finally: mqtt_ack_listener.stop()
@@ -126,28 +157,30 @@ async def lifespan(_app):
 app = FastAPI(title="Industrial ERP Telemetry API", version="0.1.0",
               description="Monitoring API; physical PLC writes are intentionally unsupported.", lifespan=lifespan)
 
-# Demo credentials are local-only. Production deployments must replace this with an IdP/OIDC integration.
-DEMO_USERS = {
-    os.getenv("DEMO_VIEWER_TOKEN", "demo-viewer-token"): ("viewer", "demo-tenant"),
-    os.getenv("DEMO_OPERATOR_TOKEN", "demo-operator-token"): ("operator", "demo-tenant"),
-    os.getenv("DEMO_ADMIN_TOKEN", "demo-admin-token"): ("admin", "demo-tenant"),
-}
+APP_ENV = os.getenv("APP_ENV", "local").lower()
 GATEWAY_TOKEN = os.getenv("GATEWAY_TOKEN", "demo-gateway-token")
 try:
     _gateway_allowlist = json.dumps({"demo-tenant/demo-factory/demo-gateway": GATEWAY_TOKEN})
-    AUTHORIZED_GATEWAYS = json.loads(os.getenv("AUTHORIZED_GATEWAYS", _gateway_allowlist))
+    AUTHORIZED_GATEWAYS = json.loads(os.getenv("AUTHORIZED_GATEWAYS", _gateway_allowlist)) if APP_ENV in {"local", "demo", "test"} else {}
 except json.JSONDecodeError as exc:
     raise RuntimeError("AUTHORIZED_GATEWAYS must be a JSON object") from exc
 
-async def current_user(authorization: str | None = Header(default=None)) -> tuple[str, str]:
-    token = authorization.removeprefix("Bearer ") if authorization else ""
-    user = DEMO_USERS.get(token)
-    if not user: raise HTTPException(401, "Geçersiz veya eksik oturum")
-    return user
-
-def require_tenant(user: tuple[str, str], tenant_id: str) -> None:
-    if user[0] != "admin" and user[1] != tenant_id:
-        raise HTTPException(404, "Kayıt bulunamadı")
+async def authorize_gateway(payload: TelemetryIn, token: str | None) -> bool:
+    if not token: return False
+    identity = f"{payload.tenant_id}/{payload.factory_id}/{payload.gateway_id}"
+    if APP_ENV in {"local", "demo", "test"}:
+        return hmac.compare_digest(str(AUTHORIZED_GATEWAYS.get(identity, "")), token)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    def lookup() -> bool:
+        with SessionLocal() as db:
+            row = db.scalar(select(Gateway).where(Gateway.id == payload.gateway_id,
+                Gateway.tenant_id == payload.tenant_id, Gateway.factory_id == payload.factory_id,
+                Gateway.revoked_at.is_(None)))
+            tenant = db.get(Tenant, payload.tenant_id)
+            factory = db.get(Factory, payload.factory_id)
+            return bool(row and row.credential_hash and hmac.compare_digest(row.credential_hash, token_hash)
+                        and tenant and tenant.is_active and factory and factory.tenant_id == payload.tenant_id and factory.is_active)
+    return await asyncio.to_thread(lookup)
 
 def _utc_iso(value: datetime | None) -> str | None:
     if value is None: return None
@@ -159,26 +192,66 @@ def _serialize(row: Telemetry) -> dict[str, Any]:
             "gateway_id": row.gateway_id, "machine_id": row.machine_id,
             "timestamp": _utc_iso(row.timestamp), "gateway_received_at": _utc_iso(row.gateway_received_at),
             "received_at": _utc_iso(row.received_at),
-            "source": row.source, "quality": row.quality, "values": json.loads(row.values_json)}
+            "source": row.source, "quality": row.quality, "values": row.values_json}
 
-async def persist(payload: TelemetryIn) -> bool:
-    """Return True only on durable insert; duplicate message IDs are idempotent."""
+def _aware(value: datetime | None) -> datetime | None:
+    if value is None: return None
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+def _update_alarm_lifecycle(db, payload: TelemetryIn) -> None:
+    """Persist alarm edges and coalesce repeated active samples into one lifecycle row."""
+    flags = {key: bool(value) for key, value in payload.values.items()
+             if key == "alarm_active" or key == "fault" or key.endswith("_alarm")}
+    for alarm_code, active in flags.items():
+        current = db.scalar(select(AlarmEvent).where(AlarmEvent.tenant_id == payload.tenant_id,
+            AlarmEvent.factory_id == payload.factory_id, AlarmEvent.machine_id == payload.machine_id,
+            AlarmEvent.alarm_code == alarm_code, AlarmEvent.status == "active"))
+        if active and current:
+            current.last_seen_at = payload.timestamp
+        elif active:
+            db.add(AlarmEvent(tenant_id=payload.tenant_id, factory_id=payload.factory_id,
+                machine_id=payload.machine_id, alarm_code=alarm_code, title=alarm_code.replace("_", " ").title(),
+                source=payload.source, severity="warning", status="active", started_at=payload.timestamp,
+                last_seen_at=payload.timestamp))
+        elif current:
+            current.status = "ended"; current.ended_at = payload.timestamp; current.last_seen_at = payload.timestamp
+
+def persist_sync(payload: TelemetryIn) -> bool:
+    """Insert telemetry + idempotency receipt atomically; refresh latest snapshot only for newer samples."""
+    message_id = str(payload.message_id)
     with SessionLocal() as db:
-        existing = db.scalar(select(Telemetry.id).where(Telemetry.message_id == str(payload.message_id)))
-        if existing: return False
-        row = Telemetry(message_id=str(payload.message_id), tenant_id=payload.tenant_id,
-            factory_id=payload.factory_id, gateway_id=payload.gateway_id, machine_id=payload.machine_id,
-            timestamp=payload.timestamp, gateway_received_at=payload.gateway_received_at or datetime.now(timezone.utc),
-            source=payload.source, quality=payload.quality,
-            values_json=json.dumps(payload.values, allow_nan=False))
-        db.add(row)
-        try: db.commit()
+        if db.get(TelemetryIngestionReceipt, message_id): return False
+        try:
+            values = json.loads(json.dumps(payload.values, allow_nan=False))
+            row = Telemetry(message_id=message_id, tenant_id=payload.tenant_id, factory_id=payload.factory_id,
+                gateway_id=payload.gateway_id, machine_id=payload.machine_id, timestamp=payload.timestamp,
+                gateway_received_at=payload.gateway_received_at or datetime.now(timezone.utc), source=payload.source,
+                quality=payload.quality, values_json=values)
+            db.add(row)
+            db.add(TelemetryIngestionReceipt(message_id=message_id, tenant_id=payload.tenant_id,
+                factory_id=payload.factory_id, gateway_id=payload.gateway_id, disposition="inserted"))
+            snapshot = db.get(MachineLatestValue, (payload.tenant_id, payload.machine_id))
+            latest_applied = snapshot is None
+            if snapshot is None:
+                db.add(MachineLatestValue(tenant_id=payload.tenant_id, machine_id=payload.machine_id,
+                    factory_id=payload.factory_id, gateway_id=payload.gateway_id, timestamp=payload.timestamp,
+                    message_id=message_id, quality=payload.quality, source=payload.source, values_json=values))
+            elif (_aware(payload.timestamp) or datetime.min.replace(tzinfo=timezone.utc)) > (_aware(snapshot.timestamp) or datetime.min.replace(tzinfo=timezone.utc)):
+                latest_applied = True
+                snapshot.factory_id=payload.factory_id; snapshot.gateway_id=payload.gateway_id
+                snapshot.timestamp=payload.timestamp; snapshot.message_id=message_id
+                snapshot.quality=payload.quality; snapshot.source=payload.source; snapshot.values_json=values
+            if latest_applied: _update_alarm_lifecycle(db, payload)
+            db.commit()
+            return True
         except Exception:
             db.rollback()
-            # Handles the concurrent duplicate race via the unique constraint.
-            if db.scalar(select(Telemetry.id).where(Telemetry.message_id == str(payload.message_id))): return False
+            # A concurrent duplicate may win the unique receipt; do not ACK other DB errors.
+            if db.get(TelemetryIngestionReceipt, message_id): return False
             raise
-        return True
+
+async def persist(payload: TelemetryIn) -> bool:
+    return await asyncio.to_thread(persist_sync, payload)
 
 async def ingest(payload: TelemetryIn) -> dict[str, Any]:
     created = await persist(payload)
@@ -194,49 +267,144 @@ def health() -> dict[str, str]:
 
 @app.post("/api/telemetry/ingest")
 async def ingest_rest(payload: TelemetryIn, x_gateway_token: str | None = Header(default=None)) -> dict[str, Any]:
-    identity = f"{payload.tenant_id}/{payload.factory_id}/{payload.gateway_id}"
-    if not x_gateway_token or AUTHORIZED_GATEWAYS.get(identity) != x_gateway_token:
+    if not await authorize_gateway(payload, x_gateway_token):
         raise HTTPException(401, "Gateway kimlik doğrulaması başarısız")
     return await ingest(payload)
 
-@app.get("/api/machines")
-def machines(user: tuple[str, str] = Depends(current_user)) -> list[dict[str, Any]]:
+class TenantCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=200)
+    slug: str = Field(min_length=2, max_length=80, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+class FactoryCreate(BaseModel):
+    tenant_id: str
+    name: str = Field(min_length=2, max_length=200)
+    timezone: str = Field(default="Europe/Istanbul", max_length=64)
+
+class MachineCreate(BaseModel):
+    tenant_id: str
+    factory_id: str
+    name: str = Field(min_length=2, max_length=200)
+    machine_type: str = Field(min_length=2, max_length=80)
+    serial_number: str | None = None
+    manufacturer: str | None = None
+    production_line_id: str | None = None
+    gateway_id: str | None = None
+    plc_device_id: str | None = None
+
+@app.get("/api/tenants")
+def list_tenants(user: UserContext = Depends(current_user)) -> list[dict[str, Any]]:
     with SessionLocal() as db:
-        rows = db.scalars(select(Telemetry).where(Telemetry.tenant_id == user[1]).order_by(Telemetry.timestamp.desc())).all()
-    latest: dict[str, Telemetry] = {}
-    for row in rows: latest.setdefault(row.machine_id, row)
-    return [{"machine_id": r.machine_id, "factory_id": r.factory_id, "gateway_id": r.gateway_id,
-             "timestamp": _utc_iso(r.timestamp), "source": r.source, "quality": r.quality,
-             "values": json.loads(r.values_json)} for r in latest.values()]
+        query = select(Tenant)
+        if not user.platform_admin:
+            if not user.tenant_ids: return []
+            query = query.where(Tenant.id.in_(user.tenant_ids))
+        return [{"id": t.id, "name": t.name, "slug": t.slug, "is_active": t.is_active}
+                for t in db.scalars(query.order_by(Tenant.name)).all()]
+
+@app.post("/api/tenants", status_code=201)
+def create_tenant(body: TenantCreate, user: UserContext = Depends(current_user)) -> dict[str, Any]:
+    if not user.platform_admin: raise HTTPException(403, "Platform Super Admin permission required")
+    with SessionLocal() as db:
+        tenant = Tenant(name=body.name, slug=body.slug)
+        db.add(tenant); db.flush()
+        db.add(AuditLog(user_id=user.subject, tenant_id=tenant.id, action="tenant.created",
+                        resource_type="tenant", resource_id=tenant.id, details_json={"slug": body.slug}))
+        db.commit()
+        return {"id": tenant.id, "name": tenant.name, "slug": tenant.slug}
+
+@app.get("/api/factories")
+def list_factories(user: UserContext = Depends(current_user)) -> list[dict[str, Any]]:
+    if not user.platform_admin and not user.tenant_ids: return []
+    with SessionLocal() as db:
+        query = select(Factory)
+        if not user.platform_admin: query = query.where(Factory.tenant_id.in_(user.tenant_ids))
+        rows = db.scalars(query.order_by(Factory.name)).all()
+        return [{"id": f.id, "tenant_id": f.tenant_id, "name": f.name, "timezone": f.timezone,
+                 "is_active": f.is_active} for f in rows if user.can_access_factory(f.tenant_id, f.id)]
+
+@app.post("/api/factories", status_code=201)
+def create_factory(body: FactoryCreate, user: UserContext = Depends(current_user)) -> dict[str, Any]:
+    if not user.can(body.tenant_id, "factory:manage"): raise HTTPException(403, "Factory management permission required")
+    with SessionLocal() as db:
+        if not db.get(Tenant, body.tenant_id): raise HTTPException(404, "Tenant not found")
+        factory = Factory(tenant_id=body.tenant_id, name=body.name, timezone=body.timezone)
+        db.add(factory); db.flush()
+        db.add(AuditLog(user_id=user.subject, tenant_id=body.tenant_id, action="factory.created",
+                        resource_type="factory", resource_id=factory.id))
+        db.commit()
+        return {"id": factory.id, "tenant_id": factory.tenant_id, "name": factory.name, "timezone": factory.timezone}
+
+@app.get("/api/machines")
+def machines(user: UserContext = Depends(current_user)) -> list[dict[str, Any]]:
+    if not user.tenant_ids and not user.platform_admin: return []
+    with SessionLocal() as db:
+        query = select(MachineLatestValue)
+        if not user.platform_admin: query = query.where(MachineLatestValue.tenant_id.in_(user.tenant_ids))
+        rows = db.scalars(query.order_by(MachineLatestValue.timestamp.desc())).all()
+        result=[]
+        for r in rows:
+            if not user.can_access_factory(r.tenant_id, r.factory_id): continue
+            result.append({"machine_id":r.machine_id,"factory_id":r.factory_id,"tenant_id":r.tenant_id,
+                "gateway_id":r.gateway_id,"timestamp":_utc_iso(r.timestamp),"source":r.source,
+                "quality":r.quality,"values":r.values_json})
+        return result
+
+@app.post("/api/machines", status_code=201)
+def create_machine(body: MachineCreate, user: UserContext = Depends(current_user)) -> dict[str, Any]:
+    if not user.can_access_factory(body.tenant_id, body.factory_id) or not user.can(body.tenant_id, "machine:manage"):
+        raise HTTPException(403, "Machine management permission required for this factory")
+    with SessionLocal() as db:
+        machine = Machine(tenant_id=body.tenant_id, factory_id=body.factory_id, name=body.name,
+            machine_type=body.machine_type, serial_number=body.serial_number, manufacturer=body.manufacturer,
+            production_line_id=body.production_line_id, gateway_id=body.gateway_id, plc_device_id=body.plc_device_id)
+        db.add(machine); db.flush()
+        db.add(AuditLog(user_id=user.subject, tenant_id=body.tenant_id, action="machine.created",
+                        resource_type="machine", resource_id=machine.id, details_json={"factory_id":body.factory_id}))
+        db.commit()
+        return {"id":machine.id,"tenant_id":machine.tenant_id,"factory_id":machine.factory_id,
+                "name":machine.name,"machine_type":machine.machine_type,"is_active":machine.is_active}
 
 @app.get("/api/telemetry/history")
 def history(machine_id: str = Query(min_length=1), limit: int = Query(300, ge=1, le=5000),
-           user: tuple[str, str] = Depends(current_user)) -> list[dict[str, Any]]:
+           user: UserContext = Depends(current_user)) -> list[dict[str, Any]]:
     with SessionLocal() as db:
-        rows = db.scalars(select(Telemetry).where(Telemetry.tenant_id == user[1], Telemetry.machine_id == machine_id)
-                          .order_by(Telemetry.timestamp.desc()).limit(limit)).all()
-    return [_serialize(r) for r in reversed(rows)]
+        machine = db.get(Machine, machine_id)
+        if not machine or not user.can_access_factory(machine.tenant_id, machine.factory_id):
+            raise HTTPException(404, "Machine not found")
+        rows = db.scalars(select(Telemetry).where(Telemetry.tenant_id == machine.tenant_id,
+                Telemetry.machine_id == machine_id).order_by(Telemetry.timestamp.desc()).limit(limit)).all()
+        return [_serialize(r) for r in reversed(rows)]
 
 @app.get("/api/alarms")
-def alarms(user: tuple[str, str] = Depends(current_user)) -> list[dict[str, Any]]:
+def alarms(user: UserContext = Depends(current_user)) -> list[dict[str, Any]]:
+    if not user.tenant_ids and not user.platform_admin: return []
     with SessionLocal() as db:
-        rows = db.scalars(select(Telemetry).where(Telemetry.tenant_id == user[1]).order_by(Telemetry.timestamp.desc()).limit(500)).all()
-    latest: dict[str, Telemetry] = {}
-    for row in rows: latest.setdefault(row.machine_id, row)
-    results = []
-    for r in latest.values():
-        v = json.loads(r.values_json)
-        if v.get("alarm_active") or v.get("fault"):
-            results.append({"machine_id": r.machine_id, "timestamp": _utc_iso(r.timestamp), "source": r.source,
-                            "severity": "warning", "values": v})
-    return results
+        query=select(AlarmEvent)
+        if not user.platform_admin: query=query.where(AlarmEvent.tenant_id.in_(user.tenant_ids))
+        rows=db.scalars(query.order_by(AlarmEvent.started_at.desc()).limit(500)).all()
+        return [{"id":a.id,"tenant_id":a.tenant_id,"factory_id":a.factory_id,"machine_id":a.machine_id,
+            "alarm_code":a.alarm_code,"title":a.title,"source":a.source,"severity":a.severity,
+            "status":a.status,"timestamp":_utc_iso(a.started_at),"ended_at":_utc_iso(a.ended_at),
+            "occurrence_count":a.occurrence_count} for a in rows if user.can_access_factory(a.tenant_id,a.factory_id)]
+
+@app.post("/api/alarms/{alarm_id}/acknowledge", status_code=201)
+def acknowledge_alarm(alarm_id: str, note: str | None = None, user: UserContext = Depends(current_user)) -> dict[str, Any]:
+    with SessionLocal() as db:
+        alarm=db.get(AlarmEvent,alarm_id)
+        if not alarm or not user.can_access_factory(alarm.tenant_id,alarm.factory_id): raise HTTPException(404,"Alarm not found")
+        if not user.can(alarm.tenant_id,"alarm:ack"): raise HTTPException(403,"Alarm acknowledgement permission required")
+        ack=AlarmAcknowledgement(tenant_id=alarm.tenant_id,alarm_event_id=alarm.id,user_id=user.subject,note=note)
+        db.add(ack); db.add(AuditLog(tenant_id=alarm.tenant_id,user_id=user.subject,action="alarm.acknowledged",resource_type="alarm",resource_id=alarm.id))
+        db.commit()
+        return {"id":ack.id,"alarm_id":alarm.id,"acknowledged_at":_utc_iso(ack.acknowledged_at),"note":ack.note,
+                "machine_alarm_reset":False}
 
 @app.websocket("/api/ws/telemetry")
 async def telemetry_ws(ws: WebSocket, token: str = Query(default="")) -> None:
-    # Read-only live stream; tenant-scoped token validation matches REST demo auth.
-    if token not in DEMO_USERS:
+    try: user=await websocket_user(ws,token)
+    except HTTPException:
         await ws.close(code=1008); return
-    await hub.connect(ws, DEMO_USERS[token][1])
+    await hub.connect(ws,user)
     try:
-        while True: await ws.receive_text()  # client ping / connection lifetime
+        while True: await ws.receive_text()
     except WebSocketDisconnect: hub.disconnect(ws)

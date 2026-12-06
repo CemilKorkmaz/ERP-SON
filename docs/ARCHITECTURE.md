@@ -1,37 +1,29 @@
-# Mimari ve ilk dikey dilim
+# Mimari — Phase 2 kapsamı
 
-```text
-Sanal/gerçek OPC UA server (read-only)
-       ↓ OPC UA polling (tag listesi config)
-Factory Gateway ── SQLite WAL/FULL queue ── MQTT QoS1 → MQTT broker
-      │                                               ↓
-      └── HTTP demo taşıması (commit ACK)        ingestion worker
-                                                      ↓ DB commit
-                                      PostgreSQL (Compose) / SQLite (demo)
-                                                      ↓
-                                    REST snapshot + WebSocket live stream
-                                                      ↓
-                                          React/Vite ERP paneli
-```
+## Veri ve uygulama akışı
 
-## Modül sınırları
+1. PLC ile gateway arasındaki tek veri toplama yönü OPC UA read'dir. Node ID'ler konfigüre edilir; gerçek PLC adresleri/etiketleri veya tarifler varsayılmaz.
+2. Gateway ölçümleri yerel SQLite WAL/full-sync kuyruğuna yazar. HTTP veya MQTT QoS 1 ile iletir; kuyruktan yalnız uygulama ACK'si (backend DB commit sonrası) geldiğinde siler. Aynı message ID yeniden gelirse receipt/unique key ile idempotent kabul edilir.
+3. API `DATABASE_URL` üzerinden SQLite/PostgreSQL kullanır. SQLAlchemy modelleri `backend/app/models.py`, migration `backend/alembic` altındadır. Phase 1 SQLite `telemetry` tablosu varsa ilk migration onu kayıp olmadan `legacy_telemetry_archive` adıyla saklar; eski satırlar yeni tenant-composite FK'li canlı tablonun içine otomatik taşınmaz ve ayrı veri eşleme kararı gerektirir. Compose `migrate` servisi `alembic upgrade head` çalıştırır.
+4. MQTT worker `v1/{tenant}/{factory}/{gateway}/telemetry` abone olur; geçerli ve kalıcı DB commit sonrası `.../ingestion-ack` yayınlar. QoS 1 tekrarları beklenir; message ID tekrarı duplicate ACK ile onaylanır. Gerçek broker/DB E2E doğrulaması henüz yoktur.
+5. API canlı WebSocket'i yalnız ilgili tenant/fabrika kapsamındaki doğrulanmış kullanıcıya yayınlar; MQTT ACK listener, DB'de mevcut kayıtla eşleşen ACK'leri yayınlar.
+6. React dashboard yerel/demo modda demo token kullanır; cloud modda Supabase session (publishable key) ile giriş, MFA challenge ve bearer token sağlar.
 
-- `simulator/server.py`: deterministik thermal model; `simulator/app.py` OPC UA'yı ve sadece test içi kontrol REST API'sini aynı process lifecycle içinde yönetir.
-- `gateway/core.py`: asenkron OPC UA poller, durable SQLite outbound queue ve MQTT QoS1/HTTP aktarımı. Gateway UI/service installer bu ilk dilimde yoktur.
-- `backend/app/main.py`: FastAPI API, telemetry SQLAlchemy modeli, schema validation, gateway allowlist, message-id unique constraint/idempotent insert, WebSocket yayınları.
-- `backend/worker.py`: MQTT telemetry subscriber; topic/payload eşleşmesi ve konfigüre allowlist kontrolünden sonra DB commit; ancak ardından ingestion ACK. API sürecindeki ack subscriber, commit ACK'i kendi tenant-scoped WebSocket istemcilerine yayar.
-- `frontend/`: React + TypeScript operasyon paneli; REST son değerleri yeniler, WebSocket güncellemeyi tetikler; simülasyon verileri açıkça etiketlenir.
+## Güvenlik sınırları
+- Tenant, rol ve fabrika erişim kararları backend `UserContext` üzerinden; frontend filtrelemesi güvenlik sınırı değildir.
+- Supabase JWT yalnız ES256/RS256, JWKS `kid`, issuer, audience, expiry/iat/sub doğrulaması sonrası kabul edilir. Uygulama profili, aktif tenant üyeliği ve fabrika erişimi DB'den yüklenir. JWT'nin imzası tek başına müşteri yetkisi değildir.
+- PostgreSQL bağlantısı otomatik olarak RLS zorlamaz. Bu tasarımda API backend authorization gereklidir; Supabase hosted PostgreSQL'de RLS politikaları ayrıca tasarlanıp test edilmelidir.
+- Gateway credential veritabanında SHA-256 hash olarak tutulur; HTTP ingestion token sabit süreli değildir ve operasyonel rotasyon/secret manager kurulumu gerekir. MQTT broker topic ACL/TLS ve gateway başına kimlik doğrulama üretimde zorunludur.
+- PLC output/write/control API bulunmaz. Alarm ACK yalnız yazılım kaydıdır, fiziksel alarmı resetlemez.
+- Simülatör senaryo kontrolü sadece local/demo ortamına ait olmalıdır; gerçek PLC'ye yönlendirilmemeli ve üretim ağına/İnternet'e açılmamalıdır.
 
-SQLite yerel demo için. Compose PostgreSQL 16 kullanır; TimescaleDB henüz etkinleştirilmemiştir. UTC kabul edilir, tarayıcı zaman dilimi formatlaması lokal locale'e dayanır; fabrika timezone ayar modeli henüz yoktur.
+## Veri modeli özeti
+29 çekirdek tablo; tenant, profile, role/permission/membership/factory access, factory/production line, gateway, PLC device, machine, tag/tag mapping, telemetry/receipt/latest snapshot, status history, alarm rule/event/ack, enerji, production order/batch, maintenance order/record, notification, audit, gateway health. Birçok ilişki composite tenant/factory FK ile çapraz tenant/fabrika referansını engeller. Cascade davranışı bağımlı operasyon/telemetri kayıtlarında veri saklama gereksinimine göre tekrar gözden geçirilmelidir; production retention/backups henüz tasarlanmadı.
 
-## Güven sınırları
+## Çalıştırma topolojileri
+- Yerel demo: SQLite API + Vite + OPC UA simulator; `start-demo.sh`/`start-demo.ps1` korunur.
+- Compose demo: Postgres, Mosquitto demo, API, ingestion worker, simulator, frontend. Demo parola/token ve anonim broker üretime uygun değildir. Migration servisi API öncesinde başlar.
+- Bulut: `APP_ENV=production`, Supabase URL/JWT issuer/audience, PostgreSQL `DATABASE_URL`, broker TLS/ACL ve yönetilen secret injection gerekir. Kullanıcı ERP-SON Supabase projesinin amacını doğruladı; ancak proje bu kod dalına bağlanmadı ve schema/Auth/secret değişikliği yapılmadı.
 
-Gerçek PLC salt okunur olmalıdır. Bu projede OPC UA username/password/sertifika parametreleri konfigürasyonda uygulanmış hale gelmedi; asyncua bağlantısı demo anonymous endpoint'e gider. Gerçek cihazla kullanılmadan OPC UA güvenlik politikası/certificate trust, server role ve TIA yapılandırması eklenecek ve sahada doğrulanacaktır. Demo broker anonymous'tur fakat host loopback'e bağlanmıştır. İnternet-facing deployment için bu compose dosyası değiştirilmeden kullanılmamalıdır.
-
-## Veri akışı ve teslim garantisi
-
-Gateway mesajı önce SQLite'a yazıp commit eder. MQTT QoS 1 broker teslimi queue silmek için yeterli değildir. Worker `persist()` transaction commit'i ve unique `message_id` kontrolünden sonra `/ingestion-ack` mesajı verir. Gateway ancak bu app ACK geldiğinde sıradaki kaydı siler. Gateway restart sonrası bekleyen kayıt SQLite'da kalır. HTTP yerel demo yolu da backend `accepted/message_id` cevabından sonra siler. Retry/backoff sadeleştirilmiştir; şu an kuyruk döngüsü saniyede bir tekrar dener. Disk kapasite alarmı/retention uygulaması eklenmemiştir.
-
-## Ölçekleme notları
-
-Makine, tenant, gateway, factory id'leri veri içinde taşınır; demo allowlist credential identity'ye bağlanır. Telemetry tablo tenant/factory/machine/time indekslidir. Kurumsal erişim matrisi, tenant ilişkisel FK'leri, RLS, time partitioning/retention, batch insert, aggregation, backpressure ve benchmark sonraki aşamadır. Gerçek ölçülmeden kapasite iddiası yoktur.
+## Açık mimari riskleri
+Gerçek PostgreSQL/Compose entegrasyonu çalıştırılmadı; MQTT worker şu anda topic/gateway allowlist ile konfigüre edilir ve broker ACL'ye güvenir. Cloud tenant kullanıcı provision/invite/admin API'si tamamlanmamıştır. Simülatör API'si ve gerçek üretim ortamı izolasyonunu deploy config seviyesinde ayrıca kanıtlamak gerekir.

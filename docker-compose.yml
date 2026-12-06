@@ -19,22 +19,36 @@ services:
       - ./infrastructure/mqtt/mosquitto-demo.conf:/mosquitto/config/mosquitto.conf:ro
       - mqtt_data:/mosquitto/data
     networks: [private]
+  migrate:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://erp:${POSTGRES_PASSWORD:-local-demo-change-me}@postgres:5432/industrial_erp
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [private]
   backend:
     build:
       context: .
       dockerfile: backend/Dockerfile
     environment:
       DATABASE_URL: postgresql+psycopg://erp:${POSTGRES_PASSWORD:-local-demo-change-me}@postgres:5432/industrial_erp
+      APP_ENV: ${APP_ENV:-demo}
       GATEWAY_TOKEN: ${GATEWAY_TOKEN:-demo-gateway-token}
       MQTT_HOST: mqtt
       MQTT_PORT: 1883
       MQTT_ACK_LISTENER_ENABLED: "true"
+      MQTT_USERNAME: ${MQTT_USERNAME:-}
+      MQTT_PASSWORD: ${MQTT_PASSWORD:-}
+      MQTT_TLS_CA: ${MQTT_TLS_CA:-}
       DEMO_VIEWER_TOKEN: ${DEMO_VIEWER_TOKEN:-demo-viewer-token}
       DEMO_OPERATOR_TOKEN: ${DEMO_OPERATOR_TOKEN:-demo-operator-token}
       DEMO_ADMIN_TOKEN: ${DEMO_ADMIN_TOKEN:-demo-admin-token}
     ports: ["127.0.0.1:${API_PORT:-8000}:8000"]
     depends_on:
-      postgres: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
       mqtt: {condition: service_started}
     networks: [private]
   ingestion:
@@ -43,10 +57,14 @@ services:
       dockerfile: backend/Dockerfile
     command: ["python", "worker.py"]
     environment:
+      APP_ENV: ${APP_ENV:-demo}
       DATABASE_URL: postgresql+psycopg://erp:${POSTGRES_PASSWORD:-local-demo-change-me}@postgres:5432/industrial_erp
       MQTT_HOST: mqtt
       MQTT_PORT: 1883
-      AUTHORIZED_GATEWAYS: '{"demo-tenant/demo-factory/demo-gateway":"demo-gateway-token"}'
+      MQTT_USERNAME: ${MQTT_USERNAME:-}
+      MQTT_PASSWORD: ${MQTT_PASSWORD:-}
+      MQTT_TLS_CA: ${MQTT_TLS_CA:-}
+      AUTHORIZED_GATEWAYS: ${AUTHORIZED_GATEWAYS:-}
     depends_on: [backend, mqtt]
     networks: [private]
   simulator:
