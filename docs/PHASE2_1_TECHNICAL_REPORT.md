@@ -175,9 +175,9 @@ Gateway desktop work is intentionally not declared complete. User requested it a
 
 - Repository: `https://github.com/CemilKorkmaz/ERP-SON`.
 - Branch: `arena/4f3d5417-erp-son`; base `e697852c3fb40c68457af3b9245e8c114c30e407`.
-- Başlıca commit'ler: `a62b36f` (Phase 2 database/auth/tenant base), `d90ae09` (Phase 2.1 code), `f703a91`, `7b9751b`, `c7de719`, `e7bc036`, `b96cd4f`, `9de82ae` (documentation/status).
-- Raporun commit öncesi başlangıç kontrolünde worktree clean ve HEAD/origin `b96cd4f` idi. Doküman teslim commit'i `9de82ae` push edildi; raporun GitHub state capture'ında HEAD/origin `9de82ae`, worktree clean. `main` branch'e push/merge yok.
-- CI: `47647200841` success for `7b9751b`; `47647250831` success for `c7de719`; `47647290415` success for `e7bc036`; `47647348710` success for `b96cd4f`. Son görülen `9de82ae` push için ayrı CI run henüz görünmüyordu.
+- Başlıca commit'ler: `a62b36f` (Phase 2 database/auth/tenant base), `d90ae09` (Phase 2.1 code), `f703a91`, `7b9751b`, `c7de719`, `e7bc036`, `b96cd4f`, `9de82ae`, `418940f` (documentation/status).
+- `418940f` docs status checkpoint'i branch'e push edildi; local/origin aynı SHA, worktree clean. `main` branch'e push/merge yok.
+- CI success: `47647200841` for `7b9751b`; `47647250831` for `c7de719`; `47647290415` for `e7bc036`; `47647348710` for `b96cd4f`; `47649065547` for `9de82ae`; `47649093130` for `418940f`.
 - `gh pr list --head arena/4f3d5417-erp-son` son kontrolünde boş. PR, release, downloadable artifact veya deployment yok.
 
 ## K. Kullanıcı test talimatları

@@ -38,6 +38,6 @@ The earlier transactional synthetic RLS role/claim test passed and rolled back. 
 
 ## GitHub checks at report capture
 
-The docs checkpoint `9de82ae` was pushed to `origin/arena/4f3d5417-erp-son`; local and remote heads matched and worktree was clean. `gh pr list --head arena/4f3d5417-erp-son` returned empty. CI run `47647348710` passed for prior docs-only commit `b96cd4f`; separate CI for `9de82ae` was not visible at capture time. Prior Phase 2.1 implementation CI runs passed for `7b9751b`, `c7de719`, and `e7bc036` (see technical report for run IDs). No PR/release/deployment is claimed.
+The docs checkpoints `9de82ae` and `418940f` were pushed to `origin/arena/4f3d5417-erp-son`; latest local/remote heads matched at `418940f` and worktree was clean. `gh pr list --head arena/4f3d5417-erp-son` returned empty. CI passed for `7b9751b` (run `47647200841`), `c7de719` (`47647250831`), `e7bc036` (`47647290415`), `b96cd4f` (`47647348710`), `9de82ae` (`47649065547`) and `418940f` (`47649093130`). No PR/release/deployment is claimed.
 
 Detailed test commands, output boundaries, acceptance criteria and handoff are in `docs/PHASE2_1_TECHNICAL_REPORT.md`.

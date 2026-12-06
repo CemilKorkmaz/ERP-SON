@@ -11,7 +11,7 @@ Complete Phase 2 before Phase 3 by making integrations measurable, not by adding
 
 ## Current evidence summary
 
-- Phase 2/2.1 code and updated documentation are committed/pushed to this feature branch. Main commits: `a62b36f`, `d90ae09`, `f703a91`, `7b9751b`, `c7de719`, `e7bc036`, `b96cd4f`, `9de82ae`. At report capture, `9de82ae` was both local and origin HEAD with clean worktree. CI run `47647348710` passed for docs-only `b96cd4f`; no separate run for `9de82ae` was visible.
+- Phase 2/2.1 code and updated documentation are committed/pushed to this feature branch. Main commits: `a62b36f`, `d90ae09`, `f703a91`, `7b9751b`, `c7de719`, `e7bc036`, `b96cd4f`, `9de82ae`, `418940f`. The last verified local/origin HEAD was `418940f` with clean worktree. CI run `47649093130` passed for `418940f`; run `47649065547` passed for docs-only `9de82ae`.
 - Existing confirmed Supabase project: `ERP-SON`, `dycumykhciwzplyiqftz`, `ap-northeast-1`, PostgreSQL 17.12, `ACTIVE_HEALTHY`. Latest connector list/get/read-only queries re-confirmed exact ref. No remote mutation was made in latest continuation.
 - Remote migrations: `phase2_core_schema_repaired`, `phase2_rls_grants`, `phase2_1_integrity_receipt_binding`; Alembic `91485b87d171`. Read-only catalog: 29 app tables, 50 FKs, 73 indexes, 29 RLS tables, 12 policies, 12 authenticated SELECT grants, 0 anon table grants; app rows/telemetry estimated zero.
 - Signup disabled, email enabled, auto-confirm disabled, TOTP enrollment/verification enabled. Site URL is `http://localhost:3000`, redirect allowlist empty; local Vite is `http://localhost:5173`, recovery path `/reset-password`. No user was invited; no Auth/JWT/MFA round trip.
