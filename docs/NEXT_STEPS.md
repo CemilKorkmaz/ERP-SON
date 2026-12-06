@@ -6,7 +6,7 @@ Updated 2026-12-05 (UTC). Continue on `arena/4f3d5417-erp-son` only.
 
 1. Review complete committed diff, migration snapshots, invitation/AAL2 code, MQTT ACK changes, and verify no real secret is present.
 2. Run pytest, compileall, SQLite Alembic upgrade/check, PostgreSQL offline SQL generation, and `git diff --check` again after the final edits.
-3. Push the local implementation/docs commits only to `origin/arena/4f3d5417-erp-son`. Check actual remote result, CI status, and PR state; do not state anything succeeded unless tool output confirms it.
+3. Verify the latest push and inspect CI/PR state. At last check no PR existed and the latest CI success covered prior Phase 2 SHA `a62b36f`; check again after GitHub dispatch settles.
 
 ## Database/auth rollout — exact project and non-destructive plan
 
