@@ -1,43 +1,27 @@
-# Test results and verification evidence
+# Phase 2.2 test results
 
-**Updated:** 2026-12-05 UTC
-**Branch:** `arena/4f3d5417-erp-son`
+**Date:** 2026-12-05 UTC. Cloud tests are opt-in and are not allowed to touch Supabase in ordinary pytest.
 
-## Regression checks rerun in this continuation
+## Phase 2.2 checks run
 
-| Command | Result | Interpretation |
-|---|---|---|
-| `.venv/bin/pytest -q` | **21 passed**, 1 warning, 4.53s | Unit/local suite passed. Starlette test client emitted upstream `anyio.abc.BlockingPortal` deprecation warning. No live Auth, broker, Windows or PLC proof. |
-| `python -m compileall -q backend gateway tests` | **PASS** | Python syntax/bytecode compilation only. |
-| Fresh temporary SQLite `alembic upgrade head` + `alembic check` | **PASS**; `No new upgrade operations detected.` | SQLite migration/parity, not PostgreSQL. |
-| `npm run build` (`frontend/`) | **PASS with warning** | Vite 6.0.5, 2,065 modules; JS 576.36 kB minified / 165.52 kB gzip, CSS 16.49 kB; exceeds 500 kB chunk warning. No bundle optimization attempted. |
-| Secret regex scan, tracked env inventory | **No pattern match** | Only tracked env file is `.env.example`. This is a targeted grep, not a comprehensive secret scanner. |
-| Alembic/Supabase SQL destructive-token grep | **No match** | No `DROP TABLE/SCHEMA/DATABASE`, `TRUNCATE`, `DELETE FROM` strings in migrations/snapshots. |
+| Test | Command / environment | Result | Scope |
+|---|---|---|---|
+| Fixture script idempotency | `pytest -q tests/test_phase22_fixtures.py` on disposable SQLite | PASS; deterministic fixture inserts once, second run creates 0 new rows | No remote rows; local test only |
+| Cloud safety guards | `pytest -q tests/test_phase22_cloud_safety.py` | PASS for exact-project guard, no cloud preflight without opt-in, no service role for Auth Admin, cloud Gateway refuses demo token | No live calls |
+| Cloud PostgreSQL preflight | invoked with exact project ref/URL but no `DATABASE_URL` | BLOCKED before connection: `DATABASE_URL is unset...` (exit 2) | No DB connection was attempted |
+| Live Auth user provisioning | Not run | BLOCKED: service-role key absent; Supabase connector exposes no user Admin create API | No account created |
+| Auth config write | Supabase connector after re-listing exact project | Update response success for local Site URL and exact allowlist; follow-up read 502 | Config write reported by API, no independent readback |
+| Real HTTP telemetry | Not run | No DSN/fixtures/user; no local services started | No remote telemetry/receipt/snapshot |
+| MQTT/offline/Windows | Not run | No real broker/outage/device | No counts or E2E claim |
 
-## Remote state read-only verified
+## Final local regression/build checkpoint in this work session
 
-After `list_projects` confirmed `dycumykhciwzplyiqftz`, connector read-only queries observed PostgreSQL 17.12, revision `91485b87d171`, 29 app tables, 50 FKs, 73 public indexes, RLS on 29/29 app tables, 12 policies, 12 authenticated SELECT table grants, no anon table grants, and zero estimated live app rows. Remote migration names are `phase2_core_schema_repaired`, `phase2_rls_grants`, `phase2_1_integrity_receipt_binding`. Auth metadata has signup disabled; site URL remains localhost:3000 and redirect allowlist empty. No remote change was made in this continuation.
+- `source .venv/bin/activate && pytest -q` → **27 passed, 1 skipped** in 4.58s. The skipped test is the explicitly opt-in remote SQLAlchemy preflight; no DB credentials were present. One Starlette/AnyIO deprecation warning.
+- `python -m compileall -q backend gateway scripts tests` → passed.
+- `(cd frontend && npm run build)` → TypeScript + Vite build passed. Bundle: 576.51 kB minified JS, 165.56 kB gzip; Vite warns the chunk is above 500 kB.
+- `git diff --check` → passed.
+- `.env.cloud.local` and generated cloud Gateway config both confirmed ignored by Git.
 
-The earlier transactional synthetic RLS role/claim test passed and rolled back. It used PostgreSQL role `authenticated` with a simulated subject claim; **not** a real signed token, PostgREST session or API integration.
+These local checks do not prove Supabase connectivity, Auth, MQTT, Windows, or cloud E2E. The preflight remains blocked before connection because the runtime DSN is absent.
 
-## Verification matrix
-
-| Capability | Evidence | State |
-|---|---|---|
-| JWT RS256/ES256 | Local mock key/auth unit tests | Local-only; not project JWKS/token |
-| Auth invite/accept/password/login/reset/refresh/logout | Code and frontend UI | Live flow not run; no user invited |
-| TOTP/AAL2 | Auth configuration metadata and code guards | No enrollment/challenge or signed AAL2 backend test |
-| Tenant API/WebSocket/RLS | Local tests plus synthetic DB role/claim RLS transaction | Real JWT/API/PostgREST and revocation tests pending |
-| HTTP gateway to Supabase DB | No correlated remote rows; telemetry tables empty | Not run |
-| MQTT TLS/auth/ACL/QoS/application ACK | Unit tests only; no real broker available; Docker absent | Not run |
-| Offline/outage/duplicate/10-minute | No measurements | Not run; counts and latency N/A |
-| Alarm persistence in PostgreSQL | Local tests only | Not run remotely |
-| Windows/EXE/service/installer/PLC | No Windows/PLC execution | Not run |
-| Compose stack | `docker` and `docker-compose` absent | Blocked in this environment |
-| Live PostgreSQL migrations | Previously applied through Supabase connector; now read-only verified | Remote schema migration succeeded; API connection and PostgreSQL app integration not tested |
-
-## GitHub checks at report capture
-
-The docs checkpoints `9de82ae` and `418940f` were pushed to `origin/arena/4f3d5417-erp-son`; latest local/remote heads matched at `418940f` and worktree was clean. `gh pr list --head arena/4f3d5417-erp-son` returned empty. CI passed for `7b9751b` (run `47647200841`), `c7de719` (`47647250831`), `e7bc036` (`47647290415`), `b96cd4f` (`47647348710`), `9de82ae` (`47649065547`) and `418940f` (`47649093130`). No PR/release/deployment is claimed.
-
-Detailed test commands, output boundaries, acceptance criteria and handoff are in `docs/PHASE2_1_TECHNICAL_REPORT.md`.
+Cloud preflight test is in `tests/integration/test_supabase_runtime_preflight.py`, marked `cloud_db` and module-skipped unless `ERPSON_CLOUD_TEST_ENABLE=1`. Manual CI workflow is `.github/workflows/phase22-cloud-preflight.yml`; it stays skipped until explicitly enabled and secret-managed DSN/host are configured.

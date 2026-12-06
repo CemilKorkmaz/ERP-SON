@@ -1,52 +1,32 @@
-# Phase 2.1 progress — verified status
+# ERP-SON Phase 2.2 progress
 
-**Updated:** 2026-12-05 UTC
-**Repository/branch:** `CemilKorkmaz/ERP-SON` / `arena/4f3d5417-erp-son`
+**Date:** 2026-12-05 UTC. **Branch:** `arena/4f3d5417-erp-son`.
 
-This is not a production-readiness declaration. Evidence levels are kept distinct.
+## Actual outcome
 
-## Implemented and pushed
+Phase 2.2 cloud telemetry is **not yet working**. The local SQLAlchemy preflight was invoked after exact project URL/ref checks but stopped before any network connection because `DATABASE_URL` was unset. No Auth users, synthetic fixture rows, telemetry rows or live API sessions were created.
 
-- Alembic schema revisions for PostgreSQL RLS/grants and tenant/factory/receipt integrity; canonical history remains `backend/alembic`.
-- Receipt payload identity, duplicate conflict rules, commit-transaction telemetry/latest/alarm persistence, strict MQTT topic identity and signed application ACK code.
-- Supabase invite/accept and asymmetric JWT/JWKS/AAL2 code path.
-- Frontend Supabase login/reset/MFA UI path; no real Auth session proof.
-- Read-only PLC boundary preserved.
-- Main code commit: `d90ae09`; subsequent documentation/status commits are on the same feature branch.
+## New implementation prepared
 
-## Fresh checks in this continuation
+- Read-only TLS/project/role/revision preflight for a true PostgreSQL SQLAlchemy DSN.
+- Explicitly gated/idempotent synthetic tenant/factory/gateway/PLC/machine/tag/mapping seed script using a separate fixture DSN; no delete behavior.
+- Synthetic Auth Admin account provisioner with confirmed test users, membership/profile linking and local-only passwords; not run because service-role key absent.
+- Foreground cloud demo supervisor plus Windows/macOS start/stop wrappers; preflight before start, only owner child processes stopped, restricted env passed per process.
+- Cloud UI does not show hardcoded demo machines when API returns empty; cloud HTTP gateway no longer silently falls back to demo token outside local/demo/test.
+- Manual `workflow_dispatch` DB preflight, only if repository variable and environment secrets are intentionally configured.
 
-- `.venv/bin/pytest -q`: 21 passed, one Starlette/AnyIO deprecation warning.
-- `python -m compileall -q backend gateway tests`: passed.
-- Fresh disposable SQLite `alembic upgrade head` then `alembic check`: passed, no model drift.
-- `npm run build` in `frontend/`: passed; 576.36 kB minified JS, 165.52 kB gzip, warning above 500 kB.
-- Secret-pattern and migration destructive-token scans: no hit; only tracked environment file is `.env.example`.
-- Docker/Mosquitto/PostgreSQL local executables not present in environment; no live Compose test.
+## Supabase
 
-## Live Supabase observation
+Before Auth write, project list confirmed exact ERP-SON ref `dycumykhciwzplyiqftz`. Auth update tool returned success changing Site URL to `http://localhost:5173` and allowlist to exact root and `/reset-password`; signup remained disabled in response. The subsequent Auth read returned 502, and project listing later returned 502; no post-write readback or further remote operation. The Auth update response exposed optional metadata fields as null that had non-null values previously, so owner should verify Auth configuration in Dashboard before use.
 
-The latest `list_projects` response confirmed exact target ref `dycumykhciwzplyiqftz`, name ERP-SON, Tokyo `ap-northeast-1`, PostgreSQL 17.12, `ACTIVE_HEALTHY`. No write was made in this continuation. Read-only query confirmed Alembic head `91485b87d171`, migrations `phase2_core_schema_repaired`, `phase2_rls_grants`, `phase2_1_integrity_receipt_binding`, 29 application tables, 50 FKs, 73 public indexes, 29 RLS-enabled tables, 12 policies, 12 authenticated SELECT grants and 0 anon table grants. Estimated app rows and telemetry rows are zero. DB system health was healthy; Realtime health metadata says `db_connected=false`, `replication_connected=false`.
+Earlier known DB state: PostgreSQL 17.12, migration head `91485b87d171`, 29 app tables/RLS, empty telemetry. No migration was rerun.
 
-Earlier completed work applied those migrations and changed Auth `disable_signup=true` after exact ref confirmation. A synthetic two-tenant transaction using PostgreSQL `authenticated` role and simulated JWT subject claim passed and rolled back. These are not real JWT, PostgREST, application API, Auth invitation or telemetry E2E tests.
+## Tests and environment
 
-## Not complete
+Final local suite: `pytest -q` → 27 passed, 1 cloud DB test skipped by explicit opt-in; compileall and `git diff --check` passed; frontend TypeScript/Vite build passed with 576.51 kB minified JS chunk warning. Preflight exact blocker: `DATABASE_URL is unset; set the runtime-role DSN securely in the current shell/secret manager.` No Docker, psql, Mosquitto or MQTT CLI. Supabase Auth Admin credentials not available. No MQTT, offline or Windows test.
 
-- Live Auth invitation, login, password reset, refresh/logout, TOTP and signed JWT/JWKS.
-- Real Data API/PostgREST RLS negative tests and production backend tenant revocation.
-- Simulator/Gateway → Supabase receipt/telemetry/snapshot/UI and ACK correlation.
-- Real MQTT TLS/auth/topic ACL, broker/DB outage, commit-before-ACK crash, measured offline/10-minute recovery.
-- Persistent alarm lifecycle against remote PostgreSQL.
-- Windows desktop/service/EXE/installer or any real PLC test.
-- Backup restore, capacity/load/latency, retention and production deployment.
+## Status classifications
 
-## GitHub
+Coded/tested locally: safe preflight guards, fixture idempotency, no cloud fake fallback, no demo gateway token in cloud mode, process supervisor wrappers. Configured but not read-back: local Auth URLs. Not verified: actual Supabase DB connection/write, Auth login/JWT/JWKS, HTTP telemetry, dashboard session, real tenant/PostgREST, MQTT, ACK, offline, alarm PG, Windows and PLC.
 
-The documentation checkpoints `9de82ae` and `418940f` were committed/pushed; at latest status capture local and origin both pointed at `418940f` and worktree was clean. CI passes: `47647200841` for `7b9751b`, `47647250831` for `c7de719`, `47647290415` for `e7bc036`, `47647348710` for `b96cd4f`, `47649065547` for `9de82ae`, and `47649093130` for `418940f`. No PR was open.
-
-## Next gates
-
-1. Commit/push reviewed documentation and inspect CI for resulting HEAD.
-2. With owner-approved callback and secret-managed runtime role: real Auth/JWKS/AAL2/PostgREST and API multi-tenant tests.
-3. Provision an isolated authenticated TLS broker with gateway ACL; then test HTTP and MQTT commit→receipt→snapshot→ACK and retries.
-4. Measure outage, duplicate, loss, delay and queue-drain metrics before deciding Windows Gateway design/build.
-5. Test alarm persistence, backup/restore, latency/capacity, and approved Turkey-vs-Europe decision.
+Next gate: securely configure exact runtime/fixture connection and Auth admin test secret locally, re-check current project/ref/config, execute guarded scripts, then run HTTP E2E before any MQTT work. See `docs/PHASE2_2_TECHNICAL_REPORT.md`.

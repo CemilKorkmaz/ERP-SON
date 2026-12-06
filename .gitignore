@@ -15,4 +15,6 @@ __pycache__/
 gateway-data/
 .demo-logs/
 .demo-pids/
+.env.cloud.local
+gateway/config.phase22-cloud.json
 .DS_Store

@@ -1,0 +1,51 @@
+name: Phase 2.2 authorized cloud DB preflight
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_cloud_preflight:
+        description: Run the read-only SQLAlchemy preflight against the authorized ERP-SON Supabase project
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  cloud-preflight:
+    if: ${{ inputs.run_cloud_preflight && vars.ERPSON_CLOUD_TEST_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    environment: phase22-cloud-tests
+    env:
+      ERPSON_CLOUD_TEST_ENABLE: '1'
+      ERPSON_SUPABASE_PROJECT_REF: dycumykhciwzplyiqftz
+      ERPSON_EXPECTED_DB_HOST: ${{ vars.ERPSON_EXPECTED_DB_HOST }}
+      SUPABASE_URL: https://dycumykhciwzplyiqftz.supabase.co
+      DATABASE_URL: ${{ secrets.ERPSON_CLOUD_RUNTIME_DATABASE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - run: python -m pip install -r backend/requirements.txt
+      - name: Verify integration secrets are configured
+        shell: bash
+        run: |
+          if [[ -z "$ERPSON_EXPECTED_DB_HOST" || -z "$DATABASE_URL" ]]; then
+            echo "BLOCKED: set the exact DB host and a TLS-verified restricted runtime DSN in the phase22-cloud-tests environment." >> "$GITHUB_STEP_SUMMARY"
+            exit 2
+          fi
+      - name: Run explicitly opted-in cloud DB preflight
+        run: pytest -q tests/integration/test_supabase_runtime_preflight.py
+
+  skipped:
+    if: ${{ !inputs.run_cloud_preflight || vars.ERPSON_CLOUD_TEST_ENABLED != 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report blocked / skipped state
+        run: |
+          echo "SKIPPED: cloud DB preflight was not enabled or the ERPSON_CLOUD_TEST_ENABLED repository variable is not true." >> "$GITHUB_STEP_SUMMARY"
+          echo "No Supabase connection or test data was created." >> "$GITHUB_STEP_SUMMARY"

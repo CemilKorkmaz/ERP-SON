@@ -159,9 +159,19 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward) -> None:
 def run_http_gateway(config_path: str) -> None:
     import asyncio
     config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    transport = config.get("transport", "mqtt")
+    token = None
+    if transport != "mqtt":
+        token = os.getenv("GATEWAY_TOKEN")
+        if not token:
+            if os.getenv("APP_ENV", "local").lower() not in {"local", "demo", "test"}:
+                raise RuntimeError("GATEWAY_TOKEN is required outside local/demo/test mode")
+            token = "demo-gateway-token"
     store = StoreAndForward(config.get("sqlite_path", "gateway-data/gateway.sqlite3"))
-    delivery = (MqttDelivery(store, config) if config.get("transport", "mqtt") == "mqtt"
-                else HttpDelivery(store, config["backend_url"], os.getenv("GATEWAY_TOKEN", "demo-gateway-token")))
+    if transport == "mqtt":
+        delivery = MqttDelivery(store, config)
+    else:
+        delivery = HttpDelivery(store, config["backend_url"], token)
     async def run():
         # Poll and drain independently so a cloud outage never stops PLC sampling.
         polling = asyncio.create_task(poll_opcua(config, store))

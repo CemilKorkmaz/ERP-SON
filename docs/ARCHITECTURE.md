@@ -1,33 +1,24 @@
-# ERP-SON architecture — Phase 2.1 implementation and evidence
+# ERP-SON architecture — Phase 2.2 cloud-test path
 
-## Intended data flow
+## Intended HTTP path
 
-`Read-only PLC or OPC UA Simulator → OPC UA Gateway → durable SQLite queue → HTTP commit-ACK or MQTT QoS 1 → FastAPI / ingestion worker → PostgreSQL → REST/FastAPI WebSocket → React UI`.
+`OPC UA simulator → read-only Gateway → SQLite FULL/WAL queue → FastAPI HTTP ingestion → Supabase PostgreSQL receipt/telemetry/snapshot/alarm transaction → REST/FastAPI WebSocket → authenticated React dashboard`.
 
-- Simulator exposes deterministic sample machines/nodes; real PLC endpoint/node map and certificates remain site-specific.
-- Gateway core in `gateway/core.py` polls configured nodes and stores messages locally. HTTP route is used by fast demo; MQTT worker/gateway ACK code exists for broker profile.
-- `backend/app/main.py::persist_sync` validates tenant/factory/gateway/machine binding and persists telemetry, receipt, snapshot and alarm changes transactionally. Identical ID/payload can be idempotent; changed identity/payload must not be acknowledged.
-- MQTT worker accepts strict gateway/topic identity and publishes HMAC-signed application ACK after persistence. Gateway removes a queued row only after validating pending message, identity, accepted status and signature.
-- React uses relative `/api` and WebSocket URLs. Vite development proxy forwards API to local FastAPI and simulator requests to local simulator.
+Phase 2.2 code now includes a guarded local cloud supervisor and generated test gateway config. The path has **not** been run against Supabase: no SQLAlchemy DSN or remote fixture was present. The browser uses Supabase Auth publishable key only; FastAPI receives server-side JWT issuer/audience and database DSN. Vite proxies same-origin `/api` calls to local FastAPI.
 
-## Evidence distinction
+## New safety behavior
 
-The local regression suite, SQLite migration checks and Vite build passed. Supabase migrations are already applied to the authorized project and current schema metadata has been read-only verified. A synthetic database role/claim RLS test passed transactionally and rolled back. This does **not** prove the complete data flow. Supabase telemetry tables currently contain no test/real telemetry rows. No real project token, PostgREST session, API cloud deployment, MQTT broker, offline outage, Windows service or PLC test has been performed.
+- `backend/scripts/cloud_preflight.py` fails before connect unless opt-in, exact project ref/URL, explicit expected DB host, PostgreSQL URL, TLS `verify-full`, CA file and DSN are present. It is read-only and reports role, RLS bypass flag, server version, Alembic head and visible model tables.
+- Cloud HTTP Gateway must receive `GATEWAY_TOKEN`; it no longer defaults to local demo token outside local/demo/test.
+- Cloud frontend does not populate fake demo machines when the API returns an empty list. Simulator controls in cloud mode need explicit `VITE_SIM_CONTROL_ENABLED=true`.
+- The cloud supervisor starts only local processes after preflight and passes database/service secrets only to the API/preflight process; browser receives public URL/key only. Stop control affects only processes owned by supervisor.
 
-## Persistence and security
+## Test fixture and Auth provisioning
 
-SQLAlchemy models are in `backend/app/models.py`; canonical migration history is Alembic under `backend/alembic`. `public` currently has 29 app tables; RLS enabled on all 29 with 12 policies; 50 FKs and 73 public indexes observed. Backend API queries use a server database connection and must enforce tenant/factory access independently; a direct connection does not automatically run as the end-user's JWT role.
+`backend/scripts/seed_phase22_fixtures.py` creates a fixed-id test tenant A/B hierarchy, machines, gateways, read-only OPC UA devices, roles, tags and mappings, idempotently, with no deletion. It requires a separate explicit fixture DSN/role and creates no Auth users. `provision_phase22_auth_users.py` uses Auth Admin API email-confirmed synthetic identities and links profiles/memberships through fixture DSN; does not test e-mail delivery. Neither script has been run remotely.
 
-Cloud JWT code accepts asymmetric ES256/RS256 with JWKS, key ID and issuer/audience/time checks. Context loads profile, active membership and factory grants from DB. Local tests use mock keys. Supabase invite/AAL2 code exists but is not live tested.
+## Actual runtime status
 
-## Realtime, Auth and operations
+Remote schema head is previously verified as `91485b87d171`, PostgreSQL 17.12, 29 app tables; no Phase 2.2 runtime DB session or telemetry exists. Current operational transport is still local/demo HTTP or unverified MQTT code. FastAPI WebSocket is current application channel. Real DB/JWT/MQTT/offline behavior remains an integration gate.
 
-The application transport is FastAPI WebSocket. Supabase Realtime is not required by the current design; platform metadata showed `db_connected=false` and `replication_connected=false` despite top-level health. Do not enable replication or replace WebSocket without an architectural need/test. Supabase Auth signup is disabled; the current configured URL is localhost:3000, while Vite uses localhost:5173 and reset path `/reset-password`; callback remains unconfigured. No app file Storage workflow or bucket policy has been set up.
-
-## Deployment topology
-
-Supabase DB/Auth do not host continuous FastAPI, MQTT broker, or ingestion worker automatically. Production topology requires separate frontend host, API, worker, authenticated TLS broker, reverse proxy, secret manager, monitoring and tested backup/restore. Compose describes a local demo only and was not run because Docker is absent. For full project status, see `docs/PHASE2_1_TECHNICAL_REPORT.md`.
-
-## Safety and scope
-
-No PLC write/control/reset/physical output or safety bypass is included. Simulator controls must stay isolated to simulation. Real PLC endpoints must stay segmented and off public internet. MES, maintenance, inventory and Storage modules are not the current reliability priority.
+No PLC write/control/reset or safety bypass is present. Keep OPC UA and simulator controls isolated and monitoring-only.

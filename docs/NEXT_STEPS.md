@@ -1,30 +1,12 @@
-# Next steps — Phase 2.1 completion gates
+# Phase 2.2 next steps
 
-Continue on `arena/4f3d5417-erp-son` only. Do not call Phase 2 complete until integration and resilience evidence exists.
-
-## Immediate repo delivery
-
-1. Inspect `git status`, review report/docs changes, and run `git diff --check`.
-2. Commit on current branch, push only to `origin/arena/4f3d5417-erp-son`, then verify remote HEAD, CI for that exact SHA, PR list and worktree.
-3. Do not state that newest docs commit passed CI until the run is visible and successful.
-
-## Auth/JWT/tenant RLS — use authorized test setup
-
-- Target remains `dycumykhciwzplyiqftz`; remote migration history/head already show the expected schema. No migration repeat is needed.
-- Owner supplies exact callback and email delivery config; keep signup off and add only the exact approved URI.
-- Provision an auditable temporary admin/test identity, secret-managed DB runtime credentials and least-privilege role. Test invite/accept/login/reset/refresh/logout/TOTP, AAL2, real JWKS signing algorithm, wrong/expired/foreign token, revocation, PostgREST policies, backend API/WebSocket scopes and privilege escalation negative cases.
-- Never expose secret/service role key to frontend or commit credentials.
-
-## Telemetry/MQTT/offline
-
-- First run HTTP OPC UA simulator→Gateway→FastAPI→Supabase path and correlate OPC source timestamp/quality, gateway ID, receipt, telemetry, snapshot, UI and ACK.
-- Then configure isolated real MQTT TLS/auth/ACL broker and run worker E2E; validate ACK after committed receipt, QoS duplicates and ACK spoof denial.
-- Measure backend/broker/DB outages, restart durability, commit-before-ACK crash, late data/snapshot ordering and at least 10-minute queue/recovery. Record generated/queued/unique/duplicate/lost counts, delay and drain time. No current measurements exist.
-- Test persistent alarms in PostgreSQL: lifecycle, restart, idempotent active state, late samples and BAD/STALE quality behavior.
-
-## Platform and deployment
-
-- After cloud and broker gates, design Gateway desktop/service/IPC single-writer queue, credential vault, Windows build pipeline and manual installer build. Test actual Windows service/GUI/OPC UA simulator/queue/MQTT/uninstall. No implementation/build currently exists.
-- Review frontend 576.36 kB JS chunk warning for lazy loading without hiding it; diagnose upstream AnyIO deprecation without risky dependency upgrade.
-- Establish backup/restore, retention/partitioning, measured capacity, connection pool and monitoring. Evaluate Turkey→Tokyo/Europe RTT and data-residency requirements; no project creation/region change without approval.
-- Build deployment for frontend, FastAPI, worker and MQTT broker separately from Supabase DB/Auth; seek approval before paid hosting.
+1. Recheck Git state and finish local tests/secret scan. Commit/push only `arena/4f3d5417-erp-son`; verify CI for exact SHA.
+2. Wait for Supabase connector/API recovery; verify project ref and read back Auth URL/allowlist plus optional settings changed/normalized by update. Do not repeat mutation until state is read.
+3. Owner configures `.env.cloud.local` on an authorized workstation: exact project Connect host, TLS CA, restricted runtime DB DSN, separate fixture DSN/role, service-role key and unique test passwords. Never send credentials in chat.
+4. Run read-only `backend/scripts/cloud_preflight.py`; require PostgreSQL 17.12, revision `91485b87d171`, 29 tables and non-superuser runtime role before continuing.
+5. Run fixture seeder and Auth account helper; confirm tenant A/B, factory, machine, gateway identities and users in app tables.
+6. Start cloud HTTP demo. Verify OPC UA reads, SQLite queue, gateway token, FastAPI commit, receipts, telemetry, snapshots, WebSocket/UI. Capture three correlated messages and reach 100 unique messages with a run ID. Check DB query before/after.
+7. Test real user JWT/JWKS, token negative cases, tenant A/B, PostgREST/RLS, WebSocket and revocation.
+8. Only after HTTP gate: start real TLS/auth/ACL MQTT broker; verify topic denial, QoS duplicate and signed application ACK after DB commit.
+9. Measure backend/broker/DB interruptions, restart, 600-second queue behavior and ID-set equality; then test live PostgreSQL alarm lifecycle.
+10. Do not begin Windows Desktop/real PLC stage until cloud reliability gates pass. Keep PLC read-only.

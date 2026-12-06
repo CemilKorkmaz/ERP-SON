@@ -34,7 +34,7 @@ Expected parity output: `No new upgrade operations detected.` This is not a Post
 
 ## Connection roles
 
-Keep a restricted runtime role separate from the migration owner. Do not expose database credentials in `.env.example`, frontend variables, logs, chat, or commits. API direct PostgreSQL sessions do not automatically apply an end-user Supabase JWT/RLS context; backend tenant checks remain mandatory. Actual least-privilege runtime grants and connection-pool sizing have not been verified for a deployed API.
+Keep a restricted runtime role separate from the migration owner. Do not expose database credentials in `.env.example`, frontend variables, logs, chat, or commits. API direct PostgreSQL sessions do not automatically apply an end-user Supabase JWT/RLS context; backend tenant checks remain mandatory. Actual least-privilege runtime grants and connection-pool sizing have not been verified for a deployed API. In the current Phase 2.2 attempt, `DATABASE_URL` was unset; the read-only SQLAlchemy preflight stopped before connecting. It checks exact project URL/ref, expected host, TLS `verify-full`/CA file, server role/revision/table visibility, and a second pool checkout when configured, but has not been exercised against the live project. No Phase 2.2 write occurred. Choose Direct or Session Pooler only from the project Connect screen; the project metadata host is not proof of the right connection method or reachability.
 
 ## Data and retention
 

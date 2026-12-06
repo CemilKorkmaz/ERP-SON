@@ -1,41 +1,21 @@
-# Cloud deployment — architecture, region and current readiness
+# Cloud deployment and local-to-Supabase development
 
-**Status:** preparation only; no application production deployment is claimed.
+No VPS or paid service is required for Phase 2.2 local development. The intended hybrid arrangement is local simulator/Gateway/SQLite/FastAPI/Vite with remote Supabase PostgreSQL/Auth. It has not yet been connected end-to-end.
 
-## Current Supabase project
+## Current blocker
 
-Authorized project is ERP-SON ref `dycumykhciwzplyiqftz`, Tokyo region `ap-northeast-1`, PostgreSQL 17.12. Latest read-only check confirms migration head `91485b87d171`, 29 app tables, RLS on all 29, 12 SELECT policies, 12 authenticated SELECT grants, zero anon table grants, and empty app data. Auth signup is disabled; site URL remains localhost:3000, redirect list empty. Do not create a project or change region without separate approval.
+A read-only SQLAlchemy preflight was run with the correct project reference/URL but stopped before a connection because `DATABASE_URL` was unset. No local cloud settings file/credentials exist. Supabase Auth update response set local Site URL/allowlist; subsequent management API read failed 502, so verify in Dashboard. No telemetry or test users were created.
 
-## Required independent runtime services
+## New local scripts
 
-Supabase provides the managed database/Auth platform but does not automatically run the ERP's continuous services. A deployment needs separately managed:
+Use `.env.cloud.example` as a template for ignored `.env.cloud.local`. Set exact project ref, URL, issuer/audience, host copied from Supabase Connect, CA-verified runtime DSN and public frontend key. Keep the fixture DSN/service role/test passwords separate and never expose them to Vite. Run idempotent fixture and Auth setup, then `start-cloud-demo.ps1` (Windows) or `bash start-cloud-demo.sh` (macOS/Linux). The supervisor starts simulator, API, frontend and HTTP Gateway only after database preflight; it does not start MQTT.
 
-- frontend host and TLS termination;
-- always-on FastAPI API;
-- ingestion worker;
-- authenticated TLS MQTT broker and topic ACL;
-- reverse proxy (Nginx/Caddy or managed equivalent), health checks and observability;
-- secret manager for runtime database/user/gateway/broker credentials;
-- managed backup/restore process.
+These are prepared scripts, not cloud-tested deployment. Avoid a superuser API runtime. A separate continuous FastAPI service, worker, MQTT broker, hosting/reverse proxy and secret management will be needed for production; no such deployment was made.
 
-A browser preview or Vite dev server is not production. The current local Vite proxy forwards API calls to local FastAPI; no backend/API, worker or broker cloud deployment was made. No paid hosting, external service, or new Supabase project was created.
+## GitHub manual cloud check
 
-## Connection roles and migrations
+`.github/workflows/phase22-cloud-preflight.yml` is manual and read-only. It runs only when the dispatch input and `ERPSON_CLOUD_TEST_ENABLED` repository variable are enabled and environment secrets contain the exact expected DB host plus restricted TLS DSN. Without those it reports skipped/blocked and creates no data.
 
-Alembic under `backend/alembic` is canonical. Keep elevated migration role separate from least-privilege API runtime role. Apply only after confirming exact ref, reviewing migration, validating backup/restore and checking current migration/schema state. Supabase-managed `auth`, `storage`, `realtime` schemas must not be altered. Remote direct API DB sessions still require backend tenant authorization; end-user RLS is not automatic.
+## Region
 
-## Auth URLs and login
-
-Current Auth site URL is `http://localhost:3000`; allowlist is empty. Local Vite runs at `http://localhost:5173`, and code's password recovery callback is `/reset-password`. Confirm callback origins and paths with the project owner, then add only exact approved URLs. No wildcard or invented production domain is included here. No live invitation, login, password reset, refresh, logout, TOTP or JWT test was performed. Keep signup disabled.
-
-## Tokyo vs Europe for Istanbul factories
-
-Europe may provide shorter physical network paths from Istanbul, but no latency was measured. Compare candidates using actual factory ISP/VPN routes and p50/p95 round-trip times for API, DB connection and MQTT, not geographic assumption alone. Obtain data residency/legal guidance, outage/DR/cost analysis and owner approval before creating a separate project or migrating. No region change was made.
-
-## Realtime and Storage
-
-The application uses FastAPI WebSocket; Supabase Realtime health metadata currently reports `db_connected=false` and `replication_connected=false`, although top-level service health is healthy. It is not currently an ERP runtime dependency; do not change the working WebSocket merely because of platform metadata. Storage has not been configured/tested for ERP documents; no bucket or file workflow is claimed.
-
-## Local Compose
-
-`docker-compose.yml` describes a local Postgres/Mosquitto/API/worker/simulator/frontend arrangement, with demo broker/credentials. Docker was unavailable in this environment, so the file was not run. Do not expose anonymous broker or demo config to plant/customer networks.
+Existing database is Tokyo `ap-northeast-1`. No Istanbul RTT or Europe comparison was measured. No project/region change was made; obtain actual factory p50/p95 latency and data residency review before reconsidering.

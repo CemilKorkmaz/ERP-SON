@@ -9,10 +9,10 @@
 7. **Aşama 7 – Ticari sertleştirme:** OIDC/MFA, tenant data isolation, gateway activation/revocation, audit, TLS/ACL, backups, PWA, load/security tests.
 8. **Aşama 8 – Saha pilot:** yetkili saha/otomasyon/metalurji ekibi, read-only PLC, tag eşleme, HMI karşılaştırma, OT network review, soak/offline test. Gerçek donanım ve saha onayı gerektirir.
 
-## Yakın öncelik
+## Phase 2.2 live integration gate (current)
 
-- MQTT broker auth/TLS/topic ACL + gateway provisioning/credential lifecycle.
-- Alembic migration ve PostgreSQL integration/restore testleri.
-- Tarayıcıda simulator control UI ile güvenli dev gating.
-- Kalıcı user/role/factory access ve cross-tenant test matrisi.
-- Gateway reconnect, backoff, disk limit/alarms, per-device isolation.
+The local-to-Supabase HTTP path is **blocked**, not complete: the preflight safely stopped before a connection because no runtime `DATABASE_URL`/TLS CA was present. Auth URL update returned success, but its readback and later project list returned connector 502. No synthetic Auth user, remote fixture or telemetry record was created. See `PHASE2_2_TECHNICAL_REPORT.md` for the 25-item status ledger.
+
+Next, in order: (1) exact Connect method/host/CA and non-superuser runtime role; (2) read-only SQLAlchemy preflight and role read/write/denial/restart checks; (3) isolated fixtures and real Auth JWT/JWKS/TOTP/tenant tests; (4) ≥100 correlated HTTP messages and three end-to-end evidence chains; (5) dashboard/WebSocket; (6) only then broker TLS/auth/ACL, commit-bound app ACK, duplicate and 10-minute outage/recovery measurements; (7) persist alarm lifecycle tests. Windows app/installer and real PLC remain later phases. Keep PLC strictly read-only.
+
+Older roadmap items above retain their original estimates; completion must be established with live evidence, not code presence or local unit tests.

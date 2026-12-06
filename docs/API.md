@@ -26,3 +26,7 @@ Base: FastAPI, `backend/app/main.py`. Swagger yerelde `/docs`. Uçlar demo/yerel
 Broker topic şeması `v1/{tenant}/{factory}/{gateway}/telemetry`, ACK `.../ingestion-ack`, QoS 1. Broker ACL demo Compose'da anonymous; bu bir production örneği değildir. MQTT path'i şu an gerçek E2E doğrulanmadı.
 
 Bu API listesi üretim readiness iddiası değildir. Yetki modeline yeni uç eklendiğinde tenant/factory testleri ekleyin.
+
+## Phase 2.2 live test durumu
+
+Cloud HTTP transport için `backend/scripts/cloud_preflight.py` ve güvenli local supervisor eklendi. FastAPI→Supabase SQLAlchemy bağlantısı **henüz kurulmadı**: runtime `DATABASE_URL` yoktu ve preflight ağ erişiminden önce durdu. Bu yüzden gateway token, receipt/telemetry/snapshot insert veya authenticated dashboard akışı canlı olarak doğrulanmadı. Local build/unit tests bir E2E kanıtı değildir. Canlı devam için exact project Connect host/CA ve non-superuser runtime DSN'yi `.env.cloud.local` içine güvenle sağlayıp önce preflight çalıştırın.

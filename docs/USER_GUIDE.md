@@ -9,3 +9,7 @@
 7. `GET /api/telemetry/history?machine_id=furnace-melt-01`, `/api/alarms` ve dashboard tenant/fabrika yetkisine tabidir. Alarm ACK yalnız audit kayıt ekler; PLC alarmını sıfırlamaz.
 
 Bu sürüm gerçek historian sorgusu/ERP entegrasyonu/üretim planlaması değildir. MES, stok, bakım iş emri yönetimi, enerji analitiği ve Windows installer tamamlanmış sayılmaz.
+
+## Phase 2.2 cloud test status
+
+A guarded cloud test launcher is available in `start-cloud-demo.ps1` and `start-cloud-demo.sh`; it requires an ignored `.env.cloud.local`, exact ERP-SON project ref/Connect hostname, verified TLS CA and a restricted runtime DSN. The current environment had no DSN and stopped at preflight without launching services or writing rows. The Auth callback update was returned as successful but its readback failed with a Supabase management API 502; verify current Auth URL Configuration before login testing. Fixture/Auth scripts and the cloud launcher are preparation, not evidence of a successful remote integration. Do not present simulated machine data as cloud records.

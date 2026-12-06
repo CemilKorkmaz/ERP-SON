@@ -1,40 +1,23 @@
-# Factory Gateway core setup and status
+# Gateway setup — Phase 2.2 HTTP cloud-test path
 
-## What exists
+## Local demo
 
-`gateway/core.py` is a Python gateway core, not a desktop application. It includes OPC UA read polling, a SQLite WAL/FULL store-and-forward queue, HTTP commit-ACK delivery for local demo, MQTT QoS delivery/ACK handling, queue identity checks, and acknowledgement verification. `gateway/config.example.json` is an example mapping for the local simulator; it is not a site configuration. Physical PLC writes/control/reset do not exist and must not be added.
+Run existing local demo from repo root: macOS/Linux `bash start-demo.sh`; Windows PowerShell `./start-demo.ps1`. It uses the local simulator, SQLite database and local demo token. It is not cloud proof.
 
-## Local simulator demo
+## Cloud HTTP test tools added
 
-Prerequisites: Python 3.11+, Node.js 20+, package access. From repository root:
+- Copy `.env.cloud.example` to ignored `.env.cloud.local` and fill only on the operator machine.
+- Use the separate verified runtime and fixture DSNs; exact expected host from Supabase Connect; TLS `sslmode=verify-full` and CA file.
+- Run `python backend/scripts/seed_phase22_fixtures.py` only after explicit project/fixture-write configuration. It is idempotent and generates ignored `gateway/config.phase22-cloud.json` for simulator Tenant A.
+- Run `python backend/scripts/provision_phase22_auth_users.py` only with server-side service role and five local test passwords. It does not send e-mail.
+- Start with `start-cloud-demo.ps1` or `bash start-cloud-demo.sh`; the script runs a read-only SQLAlchemy preflight before launching simulator, API, UI and HTTP Gateway. It binds local services to loopback. Stop by Ctrl+C or `stop-cloud-demo.ps1` / `bash stop-cloud-demo.sh`; supervisor terminates only child processes it started.
 
-macOS/Linux:
-```bash
-bash start-demo.sh
-```
+These scripts were added and local safety-tested, but were not run with cloud credentials. Current environment returned `DATABASE_URL is unset` and launched no processes.
 
-Windows PowerShell:
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-.\start-demo.ps1
-```
+## HTTP Gateway security
 
-The scripts create `.demo-gateway.json` using a local HTTP endpoint, run the OPC UA simulator and local API, and store gateway queue in `gateway-data/gateway.sqlite3`. Viewer token and simulator controls are demo-only. Stop with `bash stop-demo.sh` or `./stop-demo.ps1`. These scripts have not been run on Windows/macOS in this report session; only the Python test suite and build checks ran here.
+Outside local/demo/test mode, HTTP Gateway now requires explicit `GATEWAY_TOKEN`; it no longer silently uses the demo token. Backend checks the SHA-256 token against active gateway record/tenant/factory/machine assignments. Cloud sample config marks `source=simulation` and is accepted only in `APP_ENV=cloud_test`, not production.
 
-## MQTT configuration boundary
+## MQTT order and status
 
-The example JSON shows a demo loopback broker and topic path. The actual local Compose Mosquitto config allows unauthenticated demo access and is not safe for production. Production requires:
-
-- TLS with certificate validation, broker credentials/cert identity, strict per-gateway publish/subscribe topic ACL.
-- Allowlisted tenant/factory/gateway identity and provisioned per-gateway ACK signing secret in a secret manager.
-- Restricted network placement; no broker or PLC endpoint publicly exposed.
-- ACK accepted only after committed transaction, receipt/message identity verification, and authorized worker access.
-- Recorded tests for broker outage, worker commit-before-ACK crash, PostgreSQL outage, duplicate QoS delivery and queue recovery.
-
-No real broker, TLS, ACL or end-to-end ACK test has been performed. The repository tests exercise mocked/unit ACK behavior only.
-
-## Queue operations and Windows limitations
-
-SQLite durable queue code exists, but no 10-minute or restart/outage performance figures have been measured. No queue drain/latency/loss rate is reported. There is no Gateway Desktop UI, Background Service, credential vault integration, IPC interface, OPC UA node browser, Windows EXE, installer or service install/uninstall script. Do not treat `start-demo.ps1` as a Windows Service.
-
-A field gateway must not be installed until the server, broker, secret rotation, queue capacity, local disk protection, recovery, and read-only PLC commissioning are validated. See `docs/WINDOWS_SETUP.md` and `docs/PHASE2_1_TECHNICAL_REPORT.md`.
+Do not start MQTT until the HTTP cloud path produces correlated receipt, telemetry, snapshot, UI value and application ACK. No real broker/TLS/ACL/QoS test occurred; no `start-mqtt-demo` script is claimed. Current local Compose anonymous broker remains demo-only.

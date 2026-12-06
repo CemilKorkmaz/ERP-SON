@@ -1,14 +1,26 @@
-# macOS / Apple Silicon yerel demo kurulumu
+# macOS setup — local demo and Phase 2.2 cloud test
 
-macOS terminalinde Python 3.11+ ve Node.js 20+ kurulu olmalıdır. Apple Silicon (M1/M2/M3) için native arm64 Python/Node tercih edilir. Kurulum internet erişimi gerektirir.
+Requirements: Python 3.11+, Node.js 20+; Apple Silicon native builds recommended.
 
+## Local demo
+
+From repository root:
 ```bash
-cd /path/to/ERP-SON
 bash start-demo.sh
 ```
+UI `http://localhost:5173`, FastAPI `http://localhost:8000/docs`, simulator `http://localhost:8001/docs`, OPC UA `opc.tcp://localhost:4840/freeopcua/server/`. This is local demo with SQLite/demo token, not cloud. Stop: `bash stop-demo.sh`.
 
-UI: <http://localhost:5173> · API docs: <http://localhost:8000/docs> · simulator API: <http://localhost:8001/docs> · OPC UA: `opc.tcp://localhost:4840/freeopcua/server/`. Viewer demo token `demo-viewer-token`.
+## Local services + real Supabase test
 
-Durdur: `bash stop-demo.sh`. Loglar `.demo-logs/`. Demo DB `industrial_erp.db`, gateway durable queue `gateway-data/gateway.sqlite3`.
+1. Checkout `arena/4f3d5417-erp-son`, install Python 3.11+ and Node.js 20+.
+2. `cp .env.cloud.example .env.cloud.local`, then edit that ignored file in a secure local editor. Use exact Database → Connect host/username from authorized project and CA-verified TLS (`sslmode=verify-full`). Runtime and fixture credentials must be separate.
+3. Set unique Gateway token, server-only service role and five unique test passwords locally, not in Git/chat.
+4. From repo root:
+```bash
+.venv/bin/python backend/scripts/seed_phase22_fixtures.py
+.venv/bin/python backend/scripts/provision_phase22_auth_users.py
+bash start-cloud-demo.sh
+```
+5. Open `http://localhost:5173`; stop via Ctrl+C or `bash stop-cloud-demo.sh` from another terminal.
 
-Port çakışması varsa süreçleri durdurup serbest portlarla servisleri manuel başlatın; start script portları `.env` üzerinden tam yönetmiyor. SQLite demo için; production PostgreSQL/TLS/kimlik yönetimi gerekir. macOS demo Apple Silicon üzerinde bu oturumda çalıştırılarak doğrulanmış değildir.
+No cloud run is claimed: this environment lacks `DATABASE_URL` and service-role key. `start-cloud-demo` will refuse to launch unless project/TLS/runtime preflight passes. macOS script execution was not tested in this session.

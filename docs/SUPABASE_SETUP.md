@@ -1,43 +1,30 @@
-# Supabase setup and current ERP-SON integration status
+# Supabase setup — Phase 2.2 required local credentials and current state
 
-## Scope and safety
+## Authorized project only
 
-The only authorized target is Supabase project `ERP-SON`, ref `dycumykhciwzplyiqftz`, region `ap-northeast-1`. Every remote write requires a fresh project-list/ref confirmation. No other project, region change, paid upgrade, project creation, destructive migration, or user/data deletion is authorized. Never paste database password, service-role secret, publishable key or access token into repository/chat.
+Target project ref is `dycumykhciwzplyiqftz`. Before every remote mutation re-list projects and verify this exact ref. Phase 2.1 migrations were already applied at Alembic `91485b87d171`; do not rerun them. No Phase 2.2 DB fixture/telemetry write was made.
 
-## Current remote state (latest read-only check)
+## Auth URL update
 
-- Project `ACTIVE_HEALTHY`, PostgreSQL `17.12`, region `ap-northeast-1`.
-- Applied migrations: `phase2_core_schema_repaired`, `phase2_rls_grants`, `phase2_1_integrity_receipt_binding`; Alembic head `91485b87d171`.
-- 29 app tables, 50 FKs, 73 indexes, all 29 app tables RLS-enabled, 12 SELECT policies; 12 authenticated SELECT grants, no anon table grants.
-- Signup disabled (`disable_signup=true`), email auth enabled, auto-confirm disabled, TOTP enroll/verify enabled. No Auth test user or tenant was created. No production callback configured.
-- Existing site URL `http://localhost:3000`; URI allowlist is empty. Repository Vite dev origin is `http://localhost:5173`; reset callback path in `frontend/src/LoginScreen.tsx` is `/reset-password`. Do not assume either is allowlisted. Production redirect must be supplied/approved by the project owner and added exactly.
-- Realtime top-level health is healthy, but health metadata reports `db_connected=false`, `replication_connected=false`. ERP-SON currently uses FastAPI WebSocket; no Realtime subscription was tested or needed.
-- Storage service health does not imply buckets/policies or file workflows are configured; Storage is not being used.
+After confirming the exact project ref, the Auth update tool returned success for:
+- Site URL `http://localhost:5173`.
+- Redirect allowlist exactly `http://localhost:5173` and `http://localhost:5173/reset-password`.
+- Signup remained disabled; email remained enabled and auto-confirm disabled.
 
-## Application code and credentials
+Frontend source confirms recovery callback `/reset-password`; invitation env example uses local root. A subsequent connector readback failed with 502. The update response also represented some optional settings as null; verify Auth → URL Configuration and Auth settings in Dashboard before use. No further Auth mutation was made.
 
-Frontend accepts only public `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY`. Backend cloud config uses `SUPABASE_URL` or `SUPABASE_JWT_ISSUER`, `SUPABASE_JWT_AUDIENCE`, a server-side DB URL, and a server-only Supabase service-role key only for admin invitation calls. Do not put privileged secrets in `VITE_*` variables or browser bundles. Use an approved secret manager.
+## Local configuration — never commit
 
-The repository includes invite/accept, membership provisioning, JWT/JWKS validation and cloud AAL2 guards, but these flows have not been exercised against real Auth. No user was invited. No real token/signing algorithm was verified. Frontend login/reset/MFA screens are not proof of a working live authentication flow.
+Copy `.env.cloud.example` to `.env.cloud.local`. Keep `DATABASE_URL` for a restricted runtime role separate from `ERPSON_FIXTURE_DATABASE_URL` for one-time fixtures. Use the project Database → Connect panel for the exact Direct or Session Pooler hostname/user, and a verified CA bundle. Require `sslmode=verify-full`; never disable certificate validation or paste secret DSNs into chat.
 
-## Migration procedure for a future reviewed rollout
+`backend/scripts/cloud_preflight.py` checks the exact project ref/URL, expected host, TLS CA, PostgreSQL, current role/superuser, 29 model tables and Alembic revision without writing. Its only attempted run stopped before connection because `DATABASE_URL` was unset.
 
-Alembic is canonical; review the exact revision and current target state before any mutation. Use a disposable PostgreSQL environment first, perform a verified backup/restore plan, confirm exact project ref immediately before the remote change, and compare migration history/schema. Use a migration-only role for deployment and a least-privilege runtime role for API. No DSN is included in this document.
+The fixture seeder needs `ERPSON_ALLOW_FIXTURE_WRITES=YES`, `ERPSON_FIXTURE_DB_ROLE`, exact project values, a separate fixture DSN and test Gateway token. The Auth helper needs server-only `SUPABASE_SERVICE_ROLE_KEY` plus five unique local test passwords; it creates `email_confirm=true` synthetic accounts and does not send invitation email. Neither was run.
 
-```text
-# Supply DATABASE_URL securely in the terminal/secret manager; do not save it to Git.
-.venv/bin/alembic current
-.venv/bin/alembic upgrade head
-.venv/bin/alembic current
-```
+## Connector incident
 
-Do not rerun the connector-applied SQL snapshots as a second schema deployment. Do not alter Supabase-managed `auth`, `storage`, or `realtime` schemas. This repository's current remote schema is already at head; the commands above are generic future-deployment guidance, not an instruction to mutate the current project again.
+After the successful Auth update, `get_auth_config` returned 502 at the Supabase management API URL for this project, and a later `list_projects` call also returned 502. Do not infer the update failed; the update action itself returned success. Do not infer the config is fully verified; inspect Dashboard/read connector when available. No SQL was used to alter `auth.*`.
 
-## Integration tests still needed
+## Live integration still required
 
-1. Confirm exact callback URL and e-mail sender configuration with owner; do not add wildcards or invented production origins.
-2. Create a temporary invite using an authorized admin and confirm invite/accept, email password set, sign-in, reset, token refresh, and sign-out.
-3. Test real project JWKS with valid, wrong issuer/audience, altered signature, expired, rotated key, and foreign-project tokens. Never disable signature checking.
-4. Enroll/verify TOTP and prove AAL2 enforcement server-side for privileged routes.
-5. Validate real PostgREST `authenticated` and `anon` roles plus backend tenant checks with two synthetic users/tenants. Confirm no self-admin escalation and membership revocation takes effect.
-6. Clean up only with explicit owner-approved test-data retention/deletion plan; no destructive remote cleanup has been performed.
+Run real FastAPI SQLAlchemy preflight using the restricted runtime DSN; read-only project-backed API access; actual Auth Admin test users/login/JWKS/JWT; tenant isolation with real tokens; then HTTP gateway telemetry. Connector SQL metadata is not a substitute for a Python runtime DB transaction.

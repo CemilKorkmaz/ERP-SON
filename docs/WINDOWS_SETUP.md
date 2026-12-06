@@ -1,30 +1,27 @@
-# Windows setup and Gateway delivery status
+# Windows setup — local demo and Phase 2.2 cloud test
 
-## Local demo — not a Windows Service
+## Local demo
 
-Requirements: Python 3.11+, Node.js 20+ with npm, PowerShell 5.1 or 7. From repository root:
-
+Requirements: Python 3.11+, Node.js 20+, PowerShell. From repo root:
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\start-demo.ps1
 ```
+This starts local SQLite/demo processes; it is not cloud proof or a Windows Service. Stop with `./stop-demo.ps1`.
 
-The script starts local API, simulator, Vite UI, and Python Gateway as child processes. It uses a local SQLite application database and gateway queue. UI `http://localhost:5173`, backend `http://localhost:8000/docs`, simulator `http://localhost:8001/docs`, OPC UA simulator `opc.tcp://localhost:4840/freeopcua/server/`. Demo token `demo-viewer-token` is local-only. Stop in another PowerShell window using `./stop-demo.ps1`; inspect `.demo-logs` if startup fails.
+## Local services + real Supabase test
 
-This command is not a service installer, desktop app, production gateway or secure plant configuration. The Windows script has not been executed in this engineering environment.
+1. Checkout `arena/4f3d5417-erp-son`; install Python 3.11+ and Node 20+.
+2. Create `.env.cloud.local` by copying `.env.cloud.example`; enter secure values locally only. Database → Connect values must come from the ERP-SON project, include `sslmode=verify-full` and a CA. Use a separate non-superuser runtime DSN and fixture/admin DSN.
+3. Use a unique random Gateway test token, server-only service-role key and five distinct test passwords. Do not put them in browser config or Git.
+4. In PowerShell at repo root:
+```powershell
+Copy-Item .env.cloud.example .env.cloud.local
+# Edit the local ignored file with a secure editor.
+.\.venv\Scripts\python.exe backend\scripts\seed_phase22_fixtures.py
+.\.venv\Scripts\python.exe backend\scripts\provision_phase22_auth_users.py
+.\start-cloud-demo.ps1
+```
+5. UI: `http://localhost:5173`; API docs `http://localhost:8000/docs`. Sign in using test account values held locally. Stop with Ctrl+C or from another PowerShell terminal run `./stop-cloud-demo.ps1`.
 
-## Deliverables status
-
-- Python Gateway Core: source exists.
-- Desktop UI: not implemented.
-- Windows Service and authorized IPC: not implemented.
-- `FactoryGateway.exe`, `GatewayService.exe`, installer: not generated.
-- PyInstaller/Inno Setup workflow: not added.
-- Windows service lifecycle, queue sharing/locking, OPC UA simulator connection and uninstall retention: not tested.
-- Real PLC or MQTT transfer from Windows: not tested.
-
-No instruction below claims that the project has been built or run on Windows. A future reproducible build should use a manually triggered Windows CI workflow, pinned toolchain/dependencies, artifact provenance, code-signing decision, and actual Windows install/uninstall/service tests. Do not let UI and service concurrently write the SQLite queue without an explicit single-writer/IPC design.
-
-## Safety
-
-Do not configure a real PLC until the approved endpoint/certificate/node list is available and read-only access is proven. Do not expose PLC to internet, disable OPC UA certificate checking, add output writes, or use demo credentials in a factory.
+The new cloud flow has **not** been run here: `DATABASE_URL` is unset and no Auth service key/user exists. Do not report a successful Windows/cloud test from source/build alone. `FactoryGateway.exe`, Windows Service and installer are not implemented.
