@@ -6,7 +6,7 @@ Updated 2026-12-05 (UTC). Continue on `arena/4f3d5417-erp-son` only.
 
 1. Review complete committed diff, migration snapshots, invitation/AAL2 code, MQTT ACK changes, and verify no real secret is present.
 2. Run pytest, compileall, SQLite Alembic upgrade/check, PostgreSQL offline SQL generation, and `git diff --check` again after the final edits.
-3. Verify latest CI/PR state. CI run `47647200841` passed for Phase 2.1 SHA `7b9751b`; current HEAD `c7de719` is a docs-only follow-up with no separate run yet. No PR existed at last check.
+3. Verify latest CI/PR state. CI run `47647200841` passed for implementation SHA `7b9751b` and `47647250831` passed for docs-only SHA `c7de719`; later commits are documentation-only. No PR existed at last check.
 
 ## Database/auth rollout — exact project and non-destructive plan
 
