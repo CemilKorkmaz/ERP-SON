@@ -39,7 +39,7 @@ After confirming exact ref, Auth `disable_signup` was changed to `true` (invite-
 
 ## Next work
 
-1. Reconfirm current CI/PR state for latest pushed branch head; no Phase 2.1 CI result or PR was visible at last check.
+1. Reconfirm CI/PR state for latest branch head. CI `47647200841` passed for Phase 2.1 SHA `7b9751b`; current HEAD `c7de719` is docs-only and has no separate run. No PR was open at last check.
 2. Re-check applied remote history/schema read-only; any future remote mutation requires exact ref confirmation, backup/preflight review, and no destructive SQL.
 3. Test real Supabase invite/JWT/JWKS/AAL2 and PostgREST user-scoped RLS after the owner supplies actual callback and first-admin provisioning details; preserve backend authorization.
 4. Establish real broker/TLS/ACL and Windows build infrastructure; report each level of test evidence separately.
