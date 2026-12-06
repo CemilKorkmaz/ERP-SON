@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from gateway.core import run_http_gateway
-from backend.scripts import provision_phase22_auth_users
+from backend.scripts import local_env, provision_phase22_auth_users
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("phase22_cloud_demo", ROOT / "scripts/cloud_demo.py")
@@ -16,6 +16,16 @@ cloud_demo = importlib.util.module_from_spec(spec)
 assert spec and spec.loader
 spec.loader.exec_module(cloud_demo)
 
+
+def test_local_cloud_env_loader_preserves_shell_override_and_parses_quotes(tmp_path, monkeypatch):
+    (tmp_path / ".env.cloud.local").write_text("\n".join([
+        "ERPSON_CLOUD_TEST_ENABLE=1", 'SUPABASE_URL="local-url"',
+    ]) + "\n", encoding="utf-8")
+    monkeypatch.setenv("ERPSON_CLOUD_TEST_ENABLE", "0")
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    local_env.load_cloud_local_env(tmp_path)
+    assert os.environ["ERPSON_CLOUD_TEST_ENABLE"] == "0"
+    assert os.environ["SUPABASE_URL"] == "local-url"
 
 def test_cloud_supervisor_accepts_validated_exact_project_configuration(tmp_path, monkeypatch):
     config = tmp_path / "gateway" / "config.json"

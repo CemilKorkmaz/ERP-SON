@@ -135,6 +135,8 @@ def seed_fixtures(db, gateway_token: str) -> tuple[dict, dict]:
 
 
 def validate_environment() -> tuple[str, str]:
+    from backend.scripts.local_env import load_cloud_local_env
+    load_cloud_local_env(ROOT)
     if os.getenv("ERPSON_CLOUD_TEST_ENABLE") != "1":
         raise RuntimeError("Set ERPSON_CLOUD_TEST_ENABLE=1 to opt in; no connection attempted.")
     if os.getenv("ERPSON_ALLOW_FIXTURE_WRITES") != "YES":

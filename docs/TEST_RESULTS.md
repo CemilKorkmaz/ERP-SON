@@ -16,7 +16,7 @@
 
 ## Final local regression/build checkpoint in this work session
 
-- `source .venv/bin/activate && pytest -q` → **27 passed, 1 skipped** in 4.58s. The skipped test is the explicitly opt-in remote SQLAlchemy preflight; no DB credentials were present. One Starlette/AnyIO deprecation warning.
+- `source .venv/bin/activate && pytest -q` → **28 passed, 1 skipped** in 4.59s. The skipped test is the explicitly opt-in remote SQLAlchemy preflight; no DB credentials were present. One Starlette/AnyIO deprecation warning.
 - `python -m compileall -q backend gateway scripts tests` → passed.
 - `(cd frontend && npm run build)` → TypeScript + Vite build passed. Bundle: 576.51 kB minified JS, 165.56 kB gzip; Vite warns the chunk is above 500 kB.
 - `git diff --check` → passed.

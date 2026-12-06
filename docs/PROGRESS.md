@@ -23,7 +23,7 @@ Earlier known DB state: PostgreSQL 17.12, migration head `91485b87d171`, 29 app 
 
 ## Tests and environment
 
-Final local suite: `pytest -q` → 27 passed, 1 cloud DB test skipped by explicit opt-in; compileall and `git diff --check` passed; frontend TypeScript/Vite build passed with 576.51 kB minified JS chunk warning. Preflight exact blocker: `DATABASE_URL is unset; set the runtime-role DSN securely in the current shell/secret manager.` No Docker, psql, Mosquitto or MQTT CLI. Supabase Auth Admin credentials not available. No MQTT, offline or Windows test.
+Final local suite: `pytest -q` → 28 passed, 1 cloud DB test skipped by explicit opt-in; compileall and `git diff --check` passed; frontend TypeScript/Vite build passed with 576.51 kB minified JS chunk warning. Preflight exact blocker: `DATABASE_URL is unset; set the runtime-role DSN securely in the current shell/secret manager.` No Docker, psql, Mosquitto or MQTT CLI. Supabase Auth Admin credentials not available. No MQTT, offline or Windows test.
 
 ## Status classifications
 

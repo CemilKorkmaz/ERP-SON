@@ -40,7 +40,8 @@ Independent code work was completed: a read-only DB safety preflight, idempotent
 
 ### Added
 
-- `backend/scripts/cloud_preflight.py` — opt-in, read-only SQLAlchemy preflight. Validates exact project URL/ref, explicit expected DB host, PostgreSQL driver, TLS `verify-full` and CA file before import/connect; checks server, active role/superuser state, Alembic revision and model table visibility; never migrates or writes.
+- `backend/scripts/local_env.py` — reads the ignored `.env.cloud.local` for preflight/fixture/Auth commands without overriding explicit shell values or printing settings.
+- `backend/scripts/cloud_preflight.py` — opt-in, read-only SQLAlchemy preflight. Validates exact project URL/ref, explicit expected DB host, PostgreSQL driver, TLS `verify-full` and CA file before import/connect; checks server, active role/superuser/BYPASSRLS state, Alembic revision and model table visibility; never migrates or writes.
 - `backend/scripts/seed_phase22_fixtures.py` — idempotent, fixed-ID synthetic tenant/factory/gateway/OPC-UA/machine/tag fixture creator. Requires exact ref, separate fixture DSN, explicit fixture-write opt-in, matching DB role, TLS CA, expected Alembic revision, and a unique Gateway token. It does not create Auth users or delete data. It generates ignored `gateway/config.phase22-cloud.json`.
 - `backend/scripts/provision_phase22_auth_users.py` — explicitly gated Supabase Auth Admin API helper for five synthetic identities (`platform_admin`, tenant A admin/viewer, tenant B admin, no tenant). Requires local service-role/password environment values; sets `email_confirm=true`, so this does not send or test invitation/confirmation mail. It links application `profiles`/memberships only using the separate fixture DSN. It never prints passwords, tokens or secret key. **Not run** in this environment.
 - `scripts/cloud_demo.py`, `start-cloud-demo.{sh,ps1}`, `stop-cloud-demo.{sh,ps1}` — local supervisor for simulator, FastAPI, Vite and HTTP gateway; read-only DB preflight happens before launch; environment parsed from ignored `.env.cloud.local`; secrets are passed only to relevant processes; stop request terminates only child processes that supervisor started.
@@ -198,7 +199,7 @@ The status below is the actual state at this report revision. “Partial” mean
 
 ## M. Final local validation log
 
-- `source .venv/bin/activate && pytest -q` — **27 passed, 1 skipped** in 4.58 seconds. The skipped test is the explicit cloud DB integration test because cloud opt-in was not enabled. One upstream Starlette/AnyIO deprecation warning.
+- `source .venv/bin/activate && pytest -q` — **28 passed, 1 skipped** in 4.59 seconds. The skipped test is the explicit cloud DB integration test because cloud opt-in was not enabled. One upstream Starlette/AnyIO deprecation warning.
 - `python -m compileall -q backend gateway scripts tests` — passed.
 - `(cd frontend && npm run build)` — TypeScript/Vite passed; JavaScript output 576.51 kB minified / 165.56 kB gzip; Vite emitted its >500 kB chunk advisory.
 - `git diff --check` — passed.

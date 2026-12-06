@@ -15,7 +15,7 @@ Use only Supabase ref `dycumykhciwzplyiqftz`, re-confirm before every remote mut
 
 ## Validation completed; delivery remains
 
-- Full pytest **27 passed, 1 skipped** (the cloud DB test is explicitly opt-in); compileall passed; frontend TypeScript/Vite build passed with 576.51 kB JS chunk warning; `git diff --check` passed. No cloud DB connection was attempted because `DATABASE_URL` is unset.
+- Full pytest **28 passed, 1 skipped** (the cloud DB test is explicitly opt-in); compileall passed; frontend TypeScript/Vite build passed with 576.51 kB JS chunk warning; `git diff --check` passed. No cloud DB connection was attempted because `DATABASE_URL` is unset.
 - `.env.cloud.local` and generated Gateway config are ignored by Git. The expected DB host is intentionally blank in the template; copy the exact host/method from project Connect.
 
 ## Required continuation

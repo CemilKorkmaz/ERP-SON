@@ -24,6 +24,8 @@ def fail(message: str, code: int = 2) -> int:
 
 
 def main() -> int:
+    from backend.scripts.local_env import load_cloud_local_env
+    load_cloud_local_env(ROOT)
     if os.getenv("ERPSON_CLOUD_TEST_ENABLE") != "1":
         return fail("Set ERPSON_CLOUD_TEST_ENABLE=1 to opt in; no database access attempted.")
     if os.getenv("ERPSON_SUPABASE_PROJECT_REF") != EXPECTED_REF:

@@ -26,17 +26,8 @@ USERS = (
 
 
 def load_local_env() -> None:
-    path = ROOT / ".env.cloud.local"
-    if not path.is_file():
-        raise RuntimeError("Missing ignored .env.cloud.local; no Auth request made.")
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        if key and key.replace("_", "").isalnum() and key not in os.environ:
-            os.environ[key] = value.strip()
+    from backend.scripts.local_env import load_cloud_local_env
+    load_cloud_local_env(ROOT)
 
 
 def require_config() -> tuple[str, str, str]:
