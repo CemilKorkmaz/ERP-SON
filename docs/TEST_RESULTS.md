@@ -36,4 +36,8 @@ The earlier transactional synthetic RLS role/claim test passed and rolled back. 
 | Compose stack | `docker` and `docker-compose` absent | Blocked in this environment |
 | Live PostgreSQL migrations | Previously applied through Supabase connector; now read-only verified | Remote schema migration succeeded; API connection and PostgreSQL app integration not tested |
 
+## GitHub checks at report capture
+
+The docs checkpoint `9de82ae` was pushed to `origin/arena/4f3d5417-erp-son`; local and remote heads matched and worktree was clean. `gh pr list --head arena/4f3d5417-erp-son` returned empty. CI run `47647348710` passed for prior docs-only commit `b96cd4f`; separate CI for `9de82ae` was not visible at capture time. Prior Phase 2.1 implementation CI runs passed for `7b9751b`, `c7de719`, and `e7bc036` (see technical report for run IDs). No PR/release/deployment is claimed.
+
 Detailed test commands, output boundaries, acceptance criteria and handoff are in `docs/PHASE2_1_TECHNICAL_REPORT.md`.

@@ -41,7 +41,7 @@ Earlier completed work applied those migrations and changed Auth `disable_signup
 
 ## GitHub
 
-At start of this continuation, worktree was clean and `HEAD` equalled origin at `b96cd4f`. Prior visible CI passes: `47647200841` for `7b9751b`, `47647250831` for `c7de719`, `47647290415` for `e7bc036`. No PR was open at the last check. The later documentation changes from this continuation still require commit/push/CI check before asserting delivery status.
+The documentation checkpoint `9de82ae` was committed and pushed; at status capture local and origin both pointed at that SHA and worktree was clean. CI passes observed: `47647200841` for `7b9751b`, `47647250831` for `c7de719`, `47647290415` for `e7bc036`, and `47647348710` for docs-only `b96cd4f`. No separate run for `9de82ae` was visible at capture time. No PR was open.
 
 ## Next gates
 
