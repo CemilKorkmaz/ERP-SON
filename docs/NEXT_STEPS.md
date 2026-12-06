@@ -1,33 +1,35 @@
-# Önerilen sonraki işler
+# Phase 2.1 next steps
 
-Sıralama güvenlik ve gerçek minimum çalışan ürünü önceliklendirir.
+Updated 2026-12-05 (UTC). Continue on `arena/4f3d5417-erp-son` only.
 
-## P0 — Onay ve güvenli bulut altyapısı
-1. ERP-SON Supabase projesinin ERP için ayrıldığı kullanıcı tarafından doğrulandı. Ref `dycumykhciwzplyiqftz`; health üst seviyede healthy, fakat Realtime bağlantı metadata'sı false. Dashboard'daki GitHub link durumu connector ile teyit edilemiyor.
-2. `public` schema/migration history boş; repository Alembic revizyonunu gözden geçirip kullanıcı onayıyla bu dedicated test projesine uygula. Bu işlem 29 uygulama tablosu yaratır; canlı/prod uygulama veya kullanıcı verisi yaratma hedeflenmiyor.
-3. Auth self-signup açık (`disable_signup:false`), email auto-confirm kapalı, TOTP enroll/verify açık; redirect allowlist boş ve site URL localhost:3000. Invite-only ve MFA policy ayarlarını karar/onay sonrası yap; `APP_ENV`, URL/issuer/audience ve redirect URL'leri ayarla.
-4. Gizli anahtarlar server secret manager/CI secret olarak girilsin; broker TLS ve gateway ACL ayarlansın. Publishable key dışında frontend'e sır konmasın.
-5. Migration öncesi izole DB doğrulaması tamamlandı; gerçek projeye migration'dan sonra backup/restore ve RLS testleri planlanmalı.
-5. Güvenli admin provisioning/invite akışı ekle: Supabase user id → profile → tenant membership/role → factory access transaction/audit; tenant yöneticisinin kendi yetkisini yükseltmesi engellensin.
-6. RLS policy'leri ve API authorization birlikte test edilsin; service-role anahtarını browser'a koymayın. Postgres bağlantısı tek başına RLS sağlamaz.
+## Immediate — repository quality and delivery
 
-## P1 — Mesajlaşma ve saha güveni
-1. Compose'u Docker bulunan CI/izole ortamda build/up et; API/worker için migration dependency ve healthcheck doğrula.
-2. Mosquitto demo yerine TLS, broker users, per-gateway topic ACL ve secret rotation yapılandır; anonymous listener'ı kapat.
-3. Gateway MQTT end-to-end: simüle OPC UA → yerel queue → QoS1 → worker DB commit → application ACK → queue delete. Broker/DB outage, duplicate, invalid topic/token, reconnect ve reboot senaryoları ekle.
-4. Gerçek PostgreSQL üzerinde birden çok tenant/FK ihlal, migration, concurrent duplicate ve transaction rollback testlerini yap.
-5. Ölçüm timestamp/quality/schema limitleri, boyut/rate limit, retention/partition/backup ve health/readiness politikaları belirle.
-6. Gerçek PLC pilotu yalnız read-only, ağ segmentasyonu, configurable Node ID, risk değerlendirmesi ve tesis onayıyla; hiçbir write/control.
+1. Review complete working-tree diff, migration snapshots, invitation/AAL2 code, MQTT ACK changes, and verify no real secret is present.
+2. Run pytest, compileall, SQLite Alembic upgrade/check, PostgreSQL offline SQL generation, and `git diff --check` again after the final edits.
+3. Commit and push only to `origin/arena/4f3d5417-erp-son`. Check actual remote result, CI status, and PR state; do not state anything succeeded unless tool output confirms it.
 
-## P2 — Ürün kapsamı ve dağıtım
-1. Profil/tenant/factory seçim UI'si, yetki kontrollü kullanıcı ve fabrika yönetimi, sayfalama/filtreleme ve API hata durumlarını tamamla.
-2. Alarm rule evaluator, alarm severity, acknowledgement/audit UX ve yeniden açılma politikası için domain kararı/test yaz.
-3. MES, üretim emri, bakım, enerji ve raporları ancak her biri çalışan API, migration, auth test ve kullanıcı akışıyla sırayla ekle.
-4. Dashboard bundle code splitting; access token refresh/401 handling; responsive/E2E test.
-5. Windows build'i Windows runner'da üret; EXE build kanıtını çalıştırma/smoke testinden ayrı raporla. Gateway konfigürasyonu ve sırlarını EXE içine gömme.
+## Database/auth rollout — exact project and non-destructive plan
 
-## Çıkış kriterleri
-- Tüm testler/CI geçer ve yeni kanıt bu dokümana eklenir.
-- MQTT durable ACK ve gerçek Postgres davranışı gösterilmeden telemetry cloud E2E tamamlandı denmez.
-- Proje scope onayı ve izole test DB kanıtı olmadan Supabase değişikliği yapılmaz.
-- Fiziksel PLC write fonksiyonu, public broker veya gerçek Windows/PLC başarı iddiası yoktur.
+1. Immediately before each remote write, list projects and verify target ref exactly `dycumykhciwzplyiqftz`. Do not use another project.
+2. Re-read migration history, public schema, roles/grants and Auth settings. Three migrations are applied on `ERP-SON`; Alembic head is `91485b87d171`, all app tables have RLS, and Auth signup is disabled.
+3. Compare applied remote objects to Alembic/generated snapshots and inspect constraint/index definitions. Migration preflight aborts on inconsistent data. Never delete or “clean up” rows automatically; verify backup/recovery before any future production schema change.
+4. Keep Supabase-managed schemas untouched. Reconfirm exact project ref before every future remote mutation.
+5. Configure only the actual approved deployed invitation redirect URL. The current site URL is localhost and allowlist empty; do not invent a domain.
+6. Run Supabase invited-user/JWKS/JWT, membership activation, factory scope, signed-token/PostgREST RLS, AAL2 and revoked-user tests. Provision a first platform administrator by a reviewed, audited method.
+
+## Reliability and integration
+
+- Extend live PostgreSQL/RLS verification from applied schema and the synthetic `authenticated`-role claim test to a real signed Supabase JWT/PostgREST/API session.
+- Add authenticated TLS MQTT broker with per-gateway users/topic ACLs. Measure QoS duplicates, offline queue durability, retry latency, DB outage behavior, and commit-before-ACK/queue deletion end-to-end.
+- Exercise payload replay/size/rate controls, alarm duplicate/concurrency edges, timestamp ordering, API/WebSocket scopes, and graceful DB/network failure.
+- Benchmark API, database pool, telemetry writes/history, frontend load and WebSocket scale. Set measured SLOs, retention/partitioning, backup/PITR and restore plan.
+
+## Platform and site work
+
+- Add a repeatable Windows build pipeline and record build vs. install/run separately.
+- Test OPC UA only against approved read-only lab/simulator targets before any site commissioning. No PLC write/control/reset or internet exposure.
+- Measure Turkey-to-region p50/p95 network latency and obtain data-residency guidance before considering Tokyo vs Europe. Do not create a new project or change region without separate approval.
+
+## Completion gates
+
+Do not call Phase 2.1 production-ready until live Postgres/RLS/Auth, real MQTT TLS/ACL/outage E2E, backup/restore, measured capacity, deployment security, and Windows/site evidence have been reviewed and recorded. Keep mocks and local SQLite results clearly labeled.

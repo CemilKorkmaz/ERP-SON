@@ -1,6 +1,6 @@
 # Bulut dağıtımı — hazırlık / doğrulanmamış
 
-Bu depo cloud-ready production deployment iddiasında değildir. Kullanıcı yeni ve ERP'ye ayrılmış `ERP-SON` Supabase projesini doğruladı (ref `dycumykhciwzplyiqftz`, region `ap-northeast-1`, PostgreSQL 17.12). Bu projede yapılan son kontroller salt-okunurdu: servis health, Auth config, migration listesi ve public/auth tablo isimleri sorgulandı. Uzak schema/Auth/secret/data değişikliği yapılmadı. GitHub repository bağlantısının Supabase Dashboard tarafındaki durumunu mevcut connector aracıyla doğrulayamıyorum.
+Bu depo cloud-ready production deployment iddiasında değildir. ERP-SON Supabase project ref `dycumykhciwzplyiqftz`, region `ap-northeast-1`, PostgreSQL 17.12. Before schema deployment, read-only inspection found no public app tables and no migration history. After reconfirming the exact ref, Auth `disable_signup` was changed to `true` (invite-only); the existing site URL `http://localhost:3000` and empty redirect allowlist remain. A first core migration attempt failed because PostgreSQL rejected a composite FK to a non-unique tag key; Supabase rolled it back. After the minimal unique-key repair, three migrations were successfully applied and verified at Alembic head `91485b87d171`. All 29 application tables have RLS enabled and 12 SELECT policies exist. A transient two-tenant policy test passed as DB role `authenticated` with a simulated claim; its transaction was rolled back and no fixtures remain. No user invite, persistent synthetic data, or secret was applied. Service health metadata reported Realtime `db_connected:false` / `replication_connected:false`. GitHub repository connection status in the Supabase Dashboard was not verified.
 
 ## Gerekli sunucu ortamı
 - `APP_ENV=production`
@@ -18,16 +18,16 @@ export DATABASE_URL='postgresql+psycopg://...'
 alembic upgrade head
 alembic current
 ```
-Compose demo'da `migrate` one-shot servis `alembic upgrade head` çalıştırır. Bu komut canlı database'de bu çalışmada çalıştırılmadı; Docker Compose da Docker CLI yokluğundan doğrulanmadı. Production migration için approval, maintenance window, schema diff review, backup, rollback/recovery runbook şart.
+Compose demo'da `migrate` one-shot servis `alembic upgrade head` çalıştırır. Phase 2.1 SQLite upgrade/check and PostgreSQL offline SQL generation passed. On the verified empty Supabase project, a first migration attempt rolled back on a missing unique target; after repair, core/RLS/integrity migrations applied and remote Alembic head was verified. Docker Compose was not verified. The follow-up integrity migration is forward-only; future production migrations require exact-ref reconfirmation, existing-data preflight, backup/restore validation, schema review, and recovery runbook.
 
 ## Son salt-okunur proje kontrolü
 - Proje `ACTIVE_HEALTHY`; Auth, DB, Pooler, Realtime, REST ve Storage üst seviye health healthy raporladı.
 - Realtime metadata içinde `db_connected:false` ve `replication_connected:false` görüldü; Realtime gerçek kullanım öncesi ayrıca incelenmeli.
-- PostgreSQL `public` şemasında uygulama tablosu yok; Supabase migration history boş; DB branches listesi boş.
-- Auth'ta `disable_signup:false` (self-signup açık), `mailer_autoconfirm:false` (auto-confirm kapalı), email auth açık. TOTP enroll/verify desteği açık; bu tek başına kullanıcı bazlı MFA zorunluluğunu kanıtlamaz. Site URL localhost:3000 ve redirect allowlist boş görünüyor; gerçek UI callback URL'leri kurulmalı.
+- Remote Supabase history includes `phase2_core_schema_repaired`, `phase2_rls_grants`, and `phase2_1_integrity_receipt_binding`; `public` contains 29 app tables plus `alembic_version` at `91485b87d171`. All app tables have RLS enabled; 12 SELECT policies are present. No persistent test tenants/users/telemetry were retained.
+- Auth'ta `disable_signup:true` (self-signup kapalı), `mailer_autoconfirm:false` (auto-confirm kapalı), email auth açık. TOTP enroll/verify desteği açık; bu tek başına kullanıcı bazlı MFA zorunluluğunu kanıtlamaz. Site URL `http://localhost:3000` ve redirect allowlist boş görünüyor; actual deployed callback URI must be supplied by the owner and explicitly allowlisted.
 
 ## Supabase tarafı: bekleyen iş
-Auth user `auth.users.id` ile `profiles.id` provision edilmeli; ardından tenant membership, role, factory access. Yönetim/invite API'si henüz yok. Invite-only signup, email verification, MFA policy, JWT audience/issuer gerçek project ayarlarında onayla. RLS gerekli ise direct/PostgREST erişimleri için ayrı SQL policy yazıp positive/negative tenant testleri yap. Backend authorization'ı kaldırma: direct PostgreSQL bağlantısı RLS'yi otomatik etkinleştirmez.
+Backend invite/accept and tenant-role/factory provisioning code exists but has not been tested against live Supabase Auth; no user has been invited and no first platform administrator is provisioned. The RLS/grants migration is applied and its table/policy metadata verified; a transient simulated subject claim test passed for PostgreSQL role `authenticated`. Live PostgREST and real Supabase JWT/API behavior remain untested. Confirm actual email callback and MFA policy before invitations. Keep backend authorization: direct PostgreSQL connections do not automatically enforce the end-user RLS context.
 
 ## Demo Compose uyarısı
 `docker-compose.yml`, local demo parola varsayılanı ve anonymous Mosquitto demo config kullanır; yalnız developer loopback ağı. İnternete, plant network'e veya customer tenant'larına sunmayın. Compose health/security/scale/load test yok; Docker CLI bulunmayan ortamda çalıştırılmadı.

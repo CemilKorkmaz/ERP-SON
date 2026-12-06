@@ -1,28 +1,35 @@
-# Bilinen sorunlar ve doğrulanmamış alanlar
+# Known issues and unverified areas
 
-Güncelleme: 2026-12-05.
+**Updated:** 2026-12-05 (UTC)
 
-## Güvenlik / erişim
-- ERP için ayrılmış yeni Supabase `ERP-SON` projesi kullanıcı tarafından teyit edildi (ref `dycumykhciwzplyiqftz`). Proje servisleri üst seviyede healthy; ancak `public` tabloları/migration geçmişi boş ve bu çalışma sırasında hiçbir migration, Auth, RLS, secret veya veri değişikliği yapılmadı.
-- Cloud Auth UI ve backend JWT doğrulayıcı kodlandı; gerçek Supabase login/JWKS/token yenileme test edilmedi. Yeni projede self-signup açık (`disable_signup:false`), email auto-confirm kapalı, TOTP enroll/verify açık; MFA zorunluluğu kanıtlanmadı. Site URL localhost:3000, redirect allowlist boş. Cloud kullanımı için schema migration, `profiles`/tenant membership/factory_access provision, callback URL, invite-only Auth ayarı ve MFA policy kararı gerekir.
-- Backend kullanıcı yetkileri var; platform admin provisioning, kullanıcı daveti/üyelik yönetim API'si henüz yoktur. SQL Console ile elle rol atamasını desteklenen bir kurulum adımı gibi kabul etmeyin.
-- PostgreSQL bağlantısı RLS anlamına gelmez. Backend authorization zorunludur; Supabase istemci erişimi veya PostgREST doğrudan kullanımına RLS policy gerekir. RLS yazılıp gerçek projede test edilmedi.
-- Gateway token HTTP başlığında aktarılır; TLS/rotasyon/secret manager kurulumu ve üretim credential lifecycle'ı yapılmadı. DB'de hash tutulur.
-- Compose Mosquitto broker, `mosquitto-demo.conf` ile anonim/demo çalışır. İnternete veya fabrika/üretim ağına açmayın. Gerçek MQTT user/password, TLS ve gateway başına topic ACL kurulup E2E testi yapılmadı.
-- Yerel demo `APP_ENV=local/demo/test` token'ları statiktir; üretim kimlik bilgisi değildir.
+## Database and migration history
 
-## Veri/özellik
-- 29 tablo ve temel API iş akışları var; ERP/MES stok/kalite/sipariş/iş emri modülleri uçtan uca tamamlanmadı.
-- Alarm olayları yalnız seçili boolean `alarm_active`, `fault` ve `*_alarm` alanlarının kenarlarından üretilir. Genel konfigüre alarm rule evaluator, severity policy ve olay korelasyonu yoktur.
-- DB tutma/retention, partitioning, backup/PITR, audit log immutable saklama ve yük/performans hedefleri tanımlanmadı.
-- Telemetry `ondelete=CASCADE` veri silme etkileri ve üretim saklama mevzuatı gözden geçirilmeli; canlı veri üzerinde migration denemesi yok.
-- `MachineLatestValue` son snapshot'ı idempotent tekilleştirilir; eşzamanlı alarm state yarışları için gerçek PostgreSQL concurrency/load test yok.
-- SQLite yerel demo, Postgres offline SQL migration üretimi doğrulandı; canlı Postgres upgrade/downgrade yok.
+- Phase 2.1 changes are in follow-up revision `91485b87d171`. A live Supabase migration attempt failed because the original `tag_mappings` composite FK targeted a non-unique tag key; the connector rolled it back before schema/history changes. The initial revision now has a minimal missing unique key repair, and the follow-up conditionally handles databases stamped at the old revision. Other environments must be inspected because the initial revision was already pushed.
+- The intended Supabase project `dycumykhciwzplyiqftz` initially had no public application tables or migration history. Corrected core/RLS/integrity migrations are now applied; remote Alembic head is `91485b87d171`, 29 app tables have RLS, and 12 SELECT policies were verified. No user data or persistent synthetic fixtures exist.
+- Migration preflight fails closed for existing notification, alarm-ack, maintenance, PLC-device, or batch/order references that are inconsistent with tenant/factory scope. No data is deleted or repaired automatically.
+- Legacy receipt IDs that lack a verifiable payload hash get an explicit sentinel and cannot be acknowledged as exact duplicate payloads until reconciled.
+- Phase 2.1 migration is forward-only; do not run an unreviewed downgrade. A verified backup/restore process or reviewed forward fix is required.
+- No retention/partitioning policy, PITR/backup restore test, immutable audit retention, capacity benchmark, or production DB monitoring has been completed.
 
-## Operasyon / dağıtım
-- Bu ortamda Docker CLI bulunmadığından Compose config/up test edilmedi. Dockerfile ve migration service henüz build edilmedi.
-- Faz 2 sonrasında MQTT → worker → gerçek Postgres commit → gateway application ACK zinciri E2E koşulmadı. Phase 1 HTTP store-and-forward ACK testi MQTT kanıtı değildir.
-- Frontend build başarılı ama JS 576.36 kB minified chunk uyarısı var; code splitting yapılmalı.
-- Windows installer/EXE veya saha servisi oluşturulmadı. Windows CI/runner/build/çalıştırma kanıtı yok.
-- Siemens/başka fiziksel PLC ile bağlantı ve read-only güvenlik testi yapılmadı; yalnız simülatör var.
-- Yeni Supabase projesinin Realtime üst düzey health durumu healthy raporlandı ancak metadata `db_connected:false` ve `replication_connected:false` diyor; Realtime feature validation öncesi açıklığa kavuşturulmalı.
+## Auth, tenant scope, and RLS
+
+- Supabase Auth self-signup is now disabled on the verified ERP-SON project. Email remains enabled, auto-confirm disabled, TOTP enroll/verify available. The project site URL is still `http://localhost:3000` and redirect allowlist is empty; a real deployed invite callback must be supplied and explicitly allowlisted before user invitations can work in production.
+- The Auth invite/provision/accept endpoints are coded but not exercised against live Supabase Auth. No service-role key was set/read, and no test user was invited.
+- A first platform administrator still needs a reviewed, auditable provisioning procedure. No remote profile, tenant, factory, or role records were created.
+- Privileged provisioning routes check signed JWT AAL2 in cloud mode. TOTP capability being enabled does not prove that all users have MFA or that platform-level MFA policy is enforced.
+- RLS/grants are applied and metadata-verified. A synthetic transactional test switched to PostgreSQL role `authenticated`, set a simulated subject claim, verified two-tenant isolation and rolled back all fixtures. Real signed JWT, PostgREST client and API connection tests remain pending. Backend authorization remains required because direct API database connections do not automatically apply user JWT RLS.
+- Realtime reports top-level healthy but its health metadata says `db_connected:false` and `replication_connected:false`. FastAPI WebSocket remains the app’s realtime channel unless architecture changes.
+
+## MQTT, telemetry, alarms, and gateway
+
+- Signed ACK/receipt checks have local unit tests only. Real MQTT TLS verification, credentials, per-gateway topic ACLs, QoS retry behavior, database/network outage tests, and queue recovery have not been exercised.
+- Demo MQTT config is not production-ready. Production requires authenticated TLS broker, strict topic ACL, allowlisted gateways, per-gateway HMAC secrets, rotation and secure storage.
+- Alarm events are generated only from selected boolean telemetry keys (`alarm_active`, `fault`, `*_alarm`). Generic configured threshold rules, concurrency/race handling, notification delivery, severity policy, and retention are not complete.
+- Telemetry size, tenant/gateway/machine identity, production simulation and payload-bound dedupe checks are implemented locally; rate limits, replay-window policy, long-term storage sizing, and production load remain unmeasured.
+
+## Deployment and safety
+
+- No real PLC/Siemens/plant test or Windows executable build/install/service test occurred. Keep PLC nodes read-only and use site-approved tag mappings/network segmentation.
+- No Docker Compose environment was run in this work. Earlier Phase 2 frontend build evidence is not a Phase 2.1 rerun.
+- Tokyo (`ap-northeast-1`) is the existing project region. There is no Turkey-to-region latency benchmark or legal/data-residency assessment; no region change or new project is authorized by this report.
+- No cloud deployment, CI run covering Phase 2.1, PR, release, or production readiness is claimed.

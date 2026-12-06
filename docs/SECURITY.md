@@ -1,23 +1,33 @@
-# Güvenlik ve deployment sınırları
+# Security and deployment boundaries
 
-## Mevcut uygulama kontrolleri
-- Supabase access token imzası JWKS üzerinden `ES256`/`RS256`, `kid`, issuer, audience, expiry/iat ve subject ile doğrulanır. HS256 kabul edilmez.
-- Aktif kullanıcı profili/tenant üyeliği/tenant aktifliği/fabrika erişimi PostgreSQL/SQLite uygulama tablolarından alınır. JWT custom claim'leriyle tenant yetkisi belirlenmez.
-- API machine/history/alarm/factory liste ve ACK uçlarında tenant/factory filtresi uygular; başka tenant machine history gizli 404 döndürür. WebSocket publish aynı erişim context'ini kullanır.
-- Gateway credential hash olarak saklanır; HTTP ingestion `X-Gateway-Token` constant-time compare ile kontrol edilir. Yerel demo credential'ları sabit örnektir, gerçek güvenlik değildir.
-- Telemetry `message_id` receipt ile idempotenttir; duplicate kalıcı kayıt yapmadan ACK edilebilir. Queue yalnız uygulama kabul ACK'sinden sonra silinir.
-- API'de fiziksel PLC write/control ucu yoktur. Alarm onayı yalnız DB kaydıdır ve `machine_alarm_reset:false` döner.
+**Updated:** 2026-12-05 (UTC). Phase 2.1 security changes are local/tested unless explicitly marked remote below; do not treat this document as production sign-off.
 
-## Üretimde zorunlu operasyonlar
-1. `APP_ENV=production` kullanın; demo token ve demo seed'i kapalı tutun.
-2. Sunucu sırlarını secret manager'dan verin: Postgres/DATABASE_URL, Supabase server URL/JWT issuer, gateway credentials, MQTT broker credentials. Repository/EXE/frontend/docs içine koymayın.
-3. HTTPS, MQTT TLS, broker anonymous access kapalı, gateway başına broker user ve dar topic ACL uygulayın. Demo Mosquitto conf üretim için uygun değildir.
-4. Supabase signup kapalı/invite-only ve MFA enforcement kararını dedicated ERP projesinde verin. Şu anda proje scope'u onaysız; Auth setting değiştirilmedi.
-5. Tenant membership, role ve factory access yönetimini güvenli, audit edilen admin akışıyla provision edin. Cloud JWT geçerli olsa bile profile/membership bulunmazsa API reddeder.
-6. PostgreSQL direct connection RLS'yi kendiliğinden enforce etmez. Backend authorization korunmalı; Supabase Data API/PostgREST/anon client erişimi kullanılacaksa RLS policy'leri ayrıca yazılıp saldırı testine tabi tutulmalı.
-7. Migration öncesi yedek, restore provası, retention, audit saklama ve rollback planı oluşturun. Canlı DB migration testi yoktur.
-8. Gateway PLC Node ID'leri sahaya özgü ve kullanıcı tarafından onaylı olmalı; read-only firewall/ACL ve ağ segmentasyonu kurun. PLC'yi internete açmayın.
-9. Simulator endpoints yalnız izole local/dev/demo ortamında. Üretim ingress/port mapping'den çıkarın ve üretim PLC'ye yönlendirmeyin.
+## Implemented in repository
 
-## Açık test boşlukları
-Yeni Supabase projesinin metadata/schema/Auth ayarları salt-okunur sorgulandı; `public` ERP tablosu yok. Gerçek token/login, RLS, broker ACL/TLS, production secret rotation, brute-force/rate limiting, DB backup/restore, MQTT/Postgres E2E, real PLC read-only validation yapılmadı. Yerel 17 test bu kontrollerin yerine geçmez.
+- Supabase access tokens are accepted only with ES256/RS256, trusted JWKS `kid`, issuer, audience, expiry/iat and subject validation. Tenant permissions come from application profiles, active memberships, roles and factory access, not untrusted client claims.
+- API list/history/alarm/factory/machine routes use backend tenant/factory scoping. PostgreSQL direct connections do not automatically apply end-user JWT RLS; backend authorization remains required.
+- PostgreSQL RLS/grants from Alembic revision `769f6b8ac412` are applied on the verified project. All 29 app tables are RLS-enabled and 12 SELECT policies were verified. A transactional synthetic claim test passed for DB role `authenticated`; real signed JWT/PostgREST tests remain pending.
+- Phase 2.1 revision `91485b87d171` strengthens tenant/factory FK consistency; checks for inconsistent rows before constraints and does not delete or repair data. It is forward-only.
+- Telemetry receipt hash binds message ID to payload and tenant/factory/gateway identity. Exact duplicates can be acknowledged after persistence; mismatched IDs fail. Legacy unverified receipts are not acknowledged as exact duplicates.
+- MQTT ACKs are HMAC signed and bound to topic identity/message receipt; gateway only removes a row already in its durable queue after checking the ACK. Production startup rejects absent broker TLS/auth/allowlist/ACK secret configuration.
+- Gateway credentials are hashed in the DB. Do not place server keys, passwords, database URLs, or real tokens in the repo, frontend bundle, or this document.
+- No physical PLC write/control endpoint exists. Alarm acknowledgement is an ERP audit record only and never resets machine output/alarm state.
+
+## Remote Supabase settings (observed)
+
+The project ref was verified as `dycumykhciwzplyiqftz` before the Auth configuration change. `disable_signup` is now `true` (invite-only); email is enabled and auto-confirm disabled. TOTP enrollment/verification are available, but that does not establish universal MFA enforcement. The existing site URL is `http://localhost:3000` and redirect allowlist is empty. No production redirect URL was invented. Core/RLS/integrity migrations were applied after exact-ref confirmation; there are no persistent synthetic rows, Auth users, or deployed secrets.
+
+## Required before deployment
+
+1. Immediately before every remote mutation, confirm ref exactly `dycumykhciwzplyiqftz`; never touch another project.
+2. Re-read remote schema/history and take/verify a backup/restore point before migrations. Do not run destructive cleanup or unreviewed downgrades.
+3. Supply the actual deployed Auth invite callback and add only its exact approved URI to the allowlist. Keep sign-up disabled; test invite/accept end-to-end.
+4. Provision a first platform administrator by a reviewed, auditable procedure. Keep the Supabase service-role key server-only.
+5. Configure secret-manager-backed `DATABASE_URL`, gateway credentials, MQTT username/password, TLS CA, topic ACL, and per-gateway ACK secrets. Rotate credentials. Never use demo Mosquitto config outside local tests.
+6. Test positive and negative tenant RLS cases against live PostgreSQL/PostgREST under real JWT claims, while retaining backend scope enforcement.
+7. Confirm AAL2 for privileged actions with verified token claims; distinguish Auth TOTP availability from enforced policy.
+8. Keep PLC on an approved segmented network with read-only credentials and site-approved nodes; never expose it to the internet.
+
+## Verification gaps
+
+Live PostgreSQL migrations were applied and a synthetic authenticated-role RLS isolation test passed; this does not establish real signed JWT/PostgREST/API behavior. No real Auth invite/login/JWKS, MQTT broker TLS/ACL/outage E2E, secret rotation, backup restore, load test, Windows run, or real PLC read test has been performed. Local pytest and offline SQL alone are not substitutes for those tests.

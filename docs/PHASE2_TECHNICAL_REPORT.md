@@ -1,5 +1,7 @@
 # Phase 2 teknik durum raporu
 
+> Historical Phase 2 snapshot. Current Phase 2.1 code, Supabase Auth setting, applied schema/RLS state, and test evidence are documented in [`PHASE2_1_TECHNICAL_REPORT.md`](PHASE2_1_TECHNICAL_REPORT.md); this earlier report's read-only/no-migration status is superseded.
+
 **Tarih:** 2026-12-05
 **Repo/branch:** `CemilKorkmaz/ERP-SON` / `arena/4f3d5417-erp-son`
 **Durum:** Phase 2 yerel kodlama ve otomatik testler ilerledi; bulut, Docker E2E ve saha kanıtı bekliyor. Bu rapor gerçek çalıştırılmış kontrolleri, repo içi implementasyon ve henüz kanıtlanmamış konuları ayırır.
