@@ -3,7 +3,7 @@
 **Last reviewed:** 2026-12-05 (UTC)
 **Repository:** `CemilKorkmaz/ERP-SON`
 **Active branch:** `arena/4f3d5417-erp-son` (do not switch branches)
-**Current Phase 2.1 code commit:** `d90ae09` (`feat: harden phase 2.1 telemetry and tenant integrity`) is committed locally and pending push; documentation updates are being finalized. Inspect `git status` and `git diff` before any additional edit.
+**Current Phase 2.1 commits:** `d90ae09` (implementation) and `f703a91` (documentation) are committed locally and pending push. Inspect `git status` and `git diff` before any additional edit.
 
 ## User intent and non-negotiable limits
 
@@ -44,7 +44,7 @@ The first core migration attempt rolled back because PostgreSQL rejected the mis
 1. Inspect `git status`, review the complete diff (especially auth/invite and MQTT ACK code), scan for secrets, and complete the Phase 2.1 docs.
 2. Re-run pytest, compileall, SQLite Alembic upgrade/check, PostgreSQL offline SQL generation, `git diff --check`, and secret-pattern scan.
 3. Re-check the applied migration history and live grants/constraints read-only. Continue with real Supabase invited-user/JWKS/AAL2 and app/API tests only after the owner supplies the actual callback URL and first-admin procedure. Keep test data transient/synthetic and rollback-clean.
-4. Finish/stage the documentation commit, then push only to `origin/arena/4f3d5417-erp-son`; inspect actual git/gh/CI results. Do not claim PR, CI, merge, deployment, or live E2E unless it really happened.
+4. Push the two local commits only to `origin/arena/4f3d5417-erp-son`; inspect actual git/gh/CI results. Do not claim PR, CI, merge, deployment, or live E2E unless it really happened.
 5. Continue broker/TLS/ACL E2E, live PostgreSQL/RLS/Auth tests, latency/load/retention/backup design, and Windows build/run separately as dependencies permit.
 
 See [`PHASE2_1_TECHNICAL_REPORT.md`](PHASE2_1_TECHNICAL_REPORT.md) for detailed implementation, evidence, limits, and deployment status.

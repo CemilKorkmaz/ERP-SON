@@ -127,4 +127,4 @@ Known warning: Starlette test client references deprecated `anyio.abc.BlockingPo
 
 ## 7. Git and delivery status
 
-Phase 2 commit `a62b36f` is pushed. Phase 2.1 code commit `d90ae09` is local on `arena/4f3d5417-erp-son` and pending push; documentation edits are being finalized. No PR, release, CI run covering Phase 2.1, or application deployment is claimed. The Supabase schema/RLS migrations were applied and verified as described above. Continue only on this feature branch; report actual git/gh/CI outcomes.
+Phase 2 commit `a62b36f` is pushed. Phase 2.1 implementation commit `d90ae09` and documentation commit `f703a91` are local on `arena/4f3d5417-erp-son` and pending push. No PR, release, CI run covering Phase 2.1, or application deployment is claimed. The Supabase schema/RLS migrations were applied and verified as described above. Continue only on this feature branch; report actual git/gh/CI outcomes.
