@@ -1,130 +1,261 @@
-# ERP-SON Phase 2.1 Technical Report
+# ERP-SON — Phase 2.1 Teknik Teslim Raporu
 
-**Review date:** 2026-12-05 (UTC)
-**Repository / branch:** `CemilKorkmaz/ERP-SON` / `arena/4f3d5417-erp-son`
-**Scope:** Phase 2.1 work in the existing repository; no rewrite.
-**Delivery status:** Implementation and local verification in progress. This report distinguishes code, local tests, remote metadata changes, and production evidence.
+**Rapor tarihi:** 2026-12-05 (UTC; Supabase connector'ın güncel read-only kontrolü bu devam oturumunda yapıldı)
+**Repository:** `https://github.com/CemilKorkmaz/ERP-SON`
+**Branch:** `arena/4f3d5417-erp-son`
+**Başlangıç/base:** `e697852c3fb40c68457af3b9245e8c114c30e407` (`main`)
+**Raporun kapsamı:** Depoda mevcut Phase 2.1 değişiklikleri, canlı Supabase'deki gözlenebilir durum, bu oturumda yeniden çalıştırılan kontroller ve tamamlanmamış Phase 2.1 kabul kriterleri. Kod, unit test, veritabanı metadatası ve gerçek saha E2E birbirinden ayrı değerlendirilmiştir.
 
-## Executive summary
+## Sonuç — kısa ve açık cevap
 
-Phase 2.1 strengthens tenant consistency, binds MQTT delivery acknowledgements to committed payload receipts, validates gateway-to-machine identity, adds invite-only Auth provisioning support, requires AAL2 for privileged provisioning endpoints in cloud mode, and records alarm lifecycle edges. A PostgreSQL migration attempt exposed a missing unique target for the original `tag_mappings` composite FK; the remote migration tool rolled back and the project had no public tables/history. The pushed initial revision `fbaabff3dbfd` now has a minimal `uq_tags_tenant_id` repair, while follow-up `91485b87d171` after RLS/grants revision `769f6b8ac412` conditionally adds this key for databases already at the initial version. Because an already-pushed revision changed, every deployed database must be inspected before release; do not assume the target project is the only environment.
+Phase 2.1'in **bir bölümü uygulandı ve doğrulandı**, fakat Phase 2 tamamlanmadı ve ürün gerçek fabrikaya kurulmaya hazır değildir. Mevcut feature branch'te kaynak kodu, migrations ve testler Git checkpoint'leri olarak push edilmiştir. ERP-SON Supabase projesinde üç migration uygulanmış; bu rapor oturumunda proje kimliği yeniden kontrol edilmiş, PostgreSQL 17.12 / Alembic `91485b87d171`, 29 uygulama tablosu, 50 FK, 73 public index, 29 RLS-enabled tablo ve 12 policy read-only SQL ile yeniden gözlenmiştir. İki sentetik tenant'lı SQL rol/claim RLS deneyi daha önce transaction içinde geçmiş ve rollback edilmiştir. Bu bulgular gerçek imzalı JWT, PostgREST veya uygulama API oturumu değildir.
 
-Local evidence: **21 pytest passed** (one upstream Starlette/AnyIO deprecation warning), Python compilation passed, SQLite Alembic upgrade and model parity passed, and PostgreSQL-dialect offline SQL generation succeeded. The first live PostgreSQL migration attempt failed on a missing unique FK target and was rolled back; after fixing it, core/RLS/integrity migrations succeeded and the remote Alembic head was verified. A synthetic authenticated-role tenant/factory RLS check passed inside a transaction and left no rows. Real signed Supabase JWT/PostgREST/API login, MQTT broker E2E, Windows run, and PLC test remain unverified.
+Bu oturumda yerel regression suite yeniden çalıştırıldı: **21 passed, 1 warning**. Fresh SQLite Alembic upgrade/parity ve Python compile geçti. Frontend build geçti, ancak 576.36 kB minified JS chunk uyarısı devam ediyor. Gerçek Supabase Auth login/invite/JWKS, simülatörden Supabase'e telemetri, gerçek MQTT broker/TLS/ACL/ACK, offline ölçümleri, Windows GUI/service/installer ve gerçek PLC testleri yapılmadı. Supabase üzerinde telemetry/tenant kayıt sayısı sıfırdır; bu nedenle doğrulanmış gerçek akış örneği yoktur.
 
-The intended Supabase project was identified and re-confirmed as `dycumykhciwzplyiqftz` (`ERP-SON`, `ap-northeast-1`, PostgreSQL 17.12). Initial read-only inspection found no public application tables and no migration history. We changed only the Auth setting `disable_signup` from enabled to **disabled** (invite-only); the existing localhost site URL and empty redirect allowlist were intentionally left unchanged. The core, RLS/grants, and Phase 2.1 integrity migrations were subsequently applied to the verified target project and verified at Alembic head `91485b87d171`; the earlier failed attempt had rolled back. A synthetic two-tenant RLS test ran inside a transaction and was rolled back, leaving zero fixture rows. No persistent synthetic data, invited user, or secret was added.
+## A. Güncel proje özeti
 
-## 1. Scope and safety boundaries
+Phase 2.1, önceki gateway → API → DB dikey diliminin güvenilirlik ve tenant sınırlarını güçlendirdi:
 
-- Preserve the existing OPC UA gateway, durable SQLite store-and-forward, FastAPI API/WebSocket, frontend, and demo workflows.
-- Maintain the strict **read-only PLC** boundary. No write/control/reset/output/safety-bypass API or physical action was added.
-- Keep simulator data identified as simulation; production ingestion rejects `source=simulation`.
-- Do not touch another Supabase project, create a new project, change region, delete records, weaken JWT checks, or expose a service-role key.
-- Alembic is the canonical database history. PostgreSQL direct connections used by the API do not automatically enforce Supabase user RLS; backend authorization remains mandatory.
+- Alembic geçmişine PostgreSQL RLS/grant revision `769f6b8ac412` ve tenant/FK/receipt integrity revision `91485b87d171` eklendi. Başlangıç revision'ına `tags(tenant_id,id)` için eksik unique constraint onarımı eklendi. İlk canlı migration teşebbüsü bu eksiklik yüzünden rollback oldu; düzeltilmiş migrations sonra uygulandı.
+- Telemetry kayıtları, ingestion receipt, latest snapshot ve yazılım alarm geçişleri tek transaction içinde persist ediliyor. Receipt hash, message ID'yi payload/tenant/factory/gateway kimliğiyle bağlıyor; eski timestamp'in daha yeni snapshot'ı ezmesi engelleniyor.
+- MQTT worker'da topic/gateway kimliği doğrulaması ve commit sonrası HMAC imzalı application ACK kodlandı. Gateway, yalnız bekleyen queue ID'si ve imza/kimlik doğrulaması uyuşan ACK'den sonra SQLite kuyruğunu siliyor. Gerçek broker testi yok; davranış unit test düzeyinde.
+- Supabase Auth invite/accept, imzalı asimetrik JWT/JWKS doğrulama ve cloud privileged provisioning için AAL2 kontrolü kaynakta mevcut. Canlı Supabase Auth kullanıcısı veya JWT ile doğrulanmadı.
+- RLS/grants ve Auth public signup kapatma canlı proje üzerinde uygulandı. Aşağıda sınırlı doğrulama kapsamı açıklanmıştır.
 
-## 2. Implemented changes
+## B. Güncel mimari ve çalışan/planlanan akış
 
-### 2.1 Migration history and tenant integrity
+### Kodda tanımlı dikey akış
 
-`backend/alembic/versions/fbaabff3dbfd_initial_core_schema.py` has one repair over pushed Phase 2 history (`a62b36f`): `uq_tags_tenant_id` is required for the existing composite FK from `tag_mappings` to `(tags.tenant_id, tags.id)`. The target Supabase migration attempt rolled back before applying any schema because the project was empty. This is not proof about any other environment. The follow-up revision contains an idempotent ensure-key step for databases already stamped at the original initial revision.
+`OPC UA PLC veya simulator (read-only) → Gateway → SQLite WAL/FULL durable queue → HTTP commit-ACK veya MQTT QoS 1 → FastAPI/ingestion worker → SQLAlchemy/Alembic DB → REST/WebSocket → React dashboard`.
 
-Follow-up revision `backend/alembic/versions/91485b87d171_phase2_1_integrity.py` extends the current history after `769f6b8ac412`. It:
+- Gateway `gateway/core.py` OPC UA node'larını poll eder, message id ve source timestamp taşır, SQLite queue'ya yazar. `HttpDelivery` ve `MqttDelivery` kodu mevcuttur.
+- `backend/app/main.py::persist_sync` identity/tenant/factory/gateway/machine ilişkilerini doğrular; telemetry, receipt, latest snapshot ve alarm lifecycle güncellemesini transaction içinde yapar.
+- `backend/worker.py` MQTT ingress/ACK kodunu içerir. Unit testler persistence/ACK kararlarını doğrular; broker transport ve transaction sonrasında gerçek packet akışı test edilmedi.
+- Frontend relative `/api/...` ve WebSocket çağrıları kullanır; Vite dev proxy `/api`yi `127.0.0.1:8000`, `/simulator`yi `127.0.0.1:8001` backend'lerine yönlendirir.
+- `start-demo.sh` / `start-demo.ps1` HTTP aktarımı, SQLite DB ve simulator ile yerel demo başlatmayı hedefler. Dashboard açıkça simülasyon verisi etiketi gösterir.
 
-- adds a payload hash to `telemetry_ingestion_receipts`;
-- strengthens tenant/factory relationships for notifications, alarm acknowledgements, maintenance records, PLC devices, and production batches;
-- adds the parent unique keys and lookup indexes needed for those composite FKs;
-- checks existing relationships before changing constraints and aborts on mismatched/orphan records rather than rewriting or deleting them;
-- is deliberately forward-only because downgrading would remove receipt binding/security and could make accepted data ambiguous.
+### Gerçekten çalıştırıldığı gösterilenler
 
-Legacy receipts are backfilled with an all-zero hash sentinel. That value is explicitly **not** a digest. Application code refuses to accept/ACK those IDs as verified duplicates; operators must reconcile them before relying on a retry. This is a fail-closed compatibility choice.
+- Unit suite, SQLite migrations/parity ve frontend production build bu çalışma ortamında çalıştırıldı.
+- Supabase connector üzerinden read-only query ile uzak PostgreSQL katalog/schema durumu gözlendi; remote Alembic revision ve migration history doğrulandı.
+- Daha önce uzak DB'de transaction içi synthetic RLS rol/claim deneyi çalıştırıldı ve rollback edildi.
 
-PostgreSQL deployment snapshots are under `infrastructure/supabase/migrations/`. Alembic remains canonical. The snapshots must not be applied and then followed by a second replay of the same schema history. On the verified target, the remote migration runner has three records (`phase2_core_schema_repaired`, `phase2_rls_grants`, `phase2_1_integrity_receipt_binding`) and `alembic_version` is `91485b87d171`.
+### Henüz gerçek uçtan uca çalıştırılmayanlar
 
-### 2.2 Telemetry transaction and idempotency
+- Bu oturumda OPC UA Simulator → Gateway → FastAPI → **Supabase** DB zinciri çalıştırılmadı; uzak DB'de telemetry/receipt/latest satırı yok.
+- Frontend'in gerçek Supabase DB verisini gösterdiği kanıtlanmadı. Vite proxy local backend'e yöneliktir; Vite cloud env, backend/cloud hosting tek başına deploy edilmiş değildir. Dashboard'da demo tenant, makine isimleri ve simulation banner sabit UI içerikleridir.
+- MQTT broker, TLS sertifikası, ACL, worker, Supabase DB ve gerçek application ACK birlikte test edilmedi.
+- Supabase Realtime kullanılmıyor; uygulama WebSocket'i FastAPI'dir. Supabase servis health `healthy` olsa da metadata `db_connected=false`, `replication_connected=false` verdi. Bu metadata uygulama bağlantısı kanıtı değildir.
 
-`persist_sync` now validates that tenant, factory, gateway, and machine are active and correctly assigned; checks simulation prohibition in production; serializes `values` with non-finite values rejected; enforces a 64 KiB serialized-values cap; and computes a stable SHA-256 of the normalized payload.
+## C. Supabase değişiklik ve şema raporu
 
-Telemetry, ingestion receipt, latest-value snapshot, and alarm lifecycle updates commit together. A matching message ID, identity, and payload is a duplicate; reusing an ID with a different tenant/factory/gateway or payload raises an error and is not ACKed. Concurrent exact-duplicate unique conflicts are acknowledged only after the winning receipt is visible and matches the same digest/identity. Out-of-order source timestamps do not replace a newer snapshot or reopen stale alarm state.
+### Proje kimliği ve bağlantı biçimi
 
-### 2.3 MQTT acknowledgement and offline delivery
+- Proje adı/ref: `ERP-SON` / `dycumykhciwzplyiqftz`.
+- Region: `ap-northeast-1` (Tokyo); durum `ACTIVE_HEALTHY`.
+- PostgreSQL: `17.12`.
+- Bu oturumda önce `list_projects` ile ref kontrol edildi; ardından `get_project`, migration listesi, Auth config, health ve read-only SQL yalnız bu ref'e yöneltildi. Başka projeye işlem yapılmadı.
+- Migration'lar Supabase connector migration çalıştırıcısı ile uygulandı; read-only doğrulama connector SQL ile yapıldı. Uygulama FastAPI'si için gerçek DSN ile doğrudan/session-pooler bağlantısı kurulup test edilmedi. DB şifresi alınmadı veya raporlanmadı.
 
-`backend/worker.py` requires a strict topic shape, allowlisted gateway identity, and payload/topic identity agreement. The worker publishes a QoS 1 acknowledgement only after `persist_sync` returns successfully. The ACK body includes tenant, factory, gateway, message ID, accepted/duplicate flags, and an HMAC-SHA256 signature using a per-gateway secret.
+### Uygulanan migration ve tablolar
 
-`gateway/core.py` subscribes only to its expected ACK topic; it verifies the identity, accepted flag, signature, and that the message ID is currently in the local durable queue before removing that row. A forged, stale, mismatched, or unsigned ACK cannot delete queued data. Production worker startup requires MQTT credentials, TLS CA, gateway allowlist, and per-gateway ACK secrets. Demo secrets in `.env.example` are placeholders/local-demo-only and must be replaced by an out-of-band secret manager before deployment.
+Supabase migration history:
+1. `20261206091512` — `phase2_core_schema_repaired`
+2. `20261206091532` — `phase2_rls_grants`
+3. `20261206091549` — `phase2_1_integrity_receipt_binding`
 
-Unit tests cover correct signed ACK generation/verification, pending message identity, malformed identity, duplicate receipt ACK, and not-ACKing an exception. This is **not** a real broker test: TLS chain, broker ACLs, QoS retransmission, network outage, DB outage, durable queue recovery, and broker-to-PostgreSQL end-to-end behavior remain unverified.
+Remote `public.alembic_version`: **`91485b87d171`**.
 
-### 2.4 Auth, invite-only access, and AAL2
+29 app tables: `alarm_acknowledgements`, `alarm_events`, `alarm_rules`, `audit_logs`, `energy_readings`, `factories`, `factory_access`, `gateway_health`, `gateways`, `machine_latest_values`, `machine_status_history`, `machines`, `maintenance_orders`, `maintenance_records`, `notifications`, `permissions`, `plc_devices`, `production_batches`, `production_lines`, `production_orders`, `profiles`, `role_permissions`, `roles`, `tag_mappings`, `tags`, `telemetry`, `telemetry_ingestion_receipts`, `tenant_memberships`, `tenants`. Buna ek olarak `alembic_version` migration tablosu bulunur: public base table toplamı 30.
 
-The existing backend validates only asymmetric Supabase JWT signatures (ES256/RS256), trusted JWKS `kid`, issuer, audience, expiry/iat/sub, and loads profile/membership/factory access from the application database. The `aal` claim is preserved in `UserContext`.
+Read-only katalog sonucu: 50 foreign keys; `pg_indexes` içinde 73 public index; 29/29 app table'da RLS etkin; 12 policy; `authenticated` için 12 SELECT grant; `anon` için 0 public table grant. Receipt `payload_hash` `NOT NULL varchar(64)`. Tablolarda tenant/telemetry satır sayısı sıfır (estimated telemetry rows = 0); test fixture kalmamış.
 
-Cloud-mode AAL2 is checked before tenant/factory/machine creation and user invitation. `UserInvite` normalizes email, validates the tenant role and active factory IDs, prevents non-platform-admin assignment of top-level tenant roles, calls the Supabase Auth invite endpoint using a server-only service role secret, provisions a profile with invited membership and factory grants in a DB transaction, and writes an audit entry. Invitees have no active authorization until the explicit acceptance endpoint changes the membership status to active. If Auth invite succeeds but the ERP DB provisioning transaction fails, the API returns an error and the invitee remains denied access; manual reconciliation is required.
+### Auth ayarları ve eksik canlı testler
 
-The invitation endpoint is coded but has **not** been integration-tested against Supabase Auth; no server key was added or retrieved in this work. `SUPABASE_SERVICE_ROLE_KEY` is only a placeholder in `.env.example` and must remain server-side.
+Bu oturumda güncel Auth metadata read-only okundu:
+- `disable_signup=true`; e-posta auth açık; e-posta auto-confirm kapalı; anonim users kapalı.
+- TOTP enroll/verify açık; bu ayar bütün admin hesaplarda MFA tamamlandığı veya enforcement ispatı değildir.
+- JWT expiry 3600 s; refresh token rotation metadata `true`, reuse interval 10 s.
+- Site URL `http://localhost:3000`; redirect allowlist boş.
+- Frontend kodundaki gerçek reset callback `/reset-password`; yerel Vite adresi `http://localhost:5173`. Bu callback/URL Supabase allowlist'te yapılandırılmış değildir. Redirect URI eklenmedi; production domain uydurulmadı.
+- Signing algoritması bu connector metadata'sından belirlenemedi. Gerçek project JWKS endpoint'i, signing key ve access token bu oturumda test edilmedi.
+- Gerçek invite/e-posta teslimi, password login/reset/refresh/logout, TOTP enrollment/challenge, AAL2 API, revocation ve user/profile/membership provisioning test edilmedi. Uzak test kullanıcısı yok.
 
-### 2.5 RLS and Data API
+### Tokyo–Avrupa değerlendirmesi
 
-`769f6b8ac412` provides PostgreSQL-only policies/grants on application-owned `public` tables, with security-definer helper functions for platform admin, active membership, and factory scope. It revokes broad API grants and grants only scoped reads. Backend database connections still rely on backend authorization and are not represented as automatically subject to end-user RLS.
+Istanbul fabrikaları için Avrupa lokasyonu fiziksel mesafe nedeniyle daha düşük RTT sağlayabilir; bu bir varsayım, ölçüm değildir. Tokyo projesinden fabrikaya p50/p95 RTT/API latency ölçülmedi; regülasyon/data residency ve maliyet analizi yapılmadı. Mevcut projeyi değiştirmedim; başka proje oluşturulması veya region değişimi önerilmeden önce owner onayı, mevzuat değerlendirmesi, saha ağından performans ölçümü, yedekleme/taşıma planı gereklidir. Ayrıntı `docs/CLOUD_DEPLOYMENT.md`.
 
-The migrations are applied on the verified project. Read-only checks confirmed RLS enabled on all 29 application tables and the 12 intended SELECT policies. A synthetic two-tenant fixture transaction switched to DB role `authenticated`, set a simulated `request.jwt.claim.sub`, and asserted only the caller's tenant, factory, profile, and factory-access rows were visible; the transaction was rolled back and a follow-up count found zero fixtures. This is a live PostgreSQL policy test with a simulated claim, not a real signed Supabase JWT or PostgREST/API session test.
+## D. Gerçek telemetri kanıtı
 
-### 2.6 Alarms
+Bu oturumda örnek telemetry akışı **yoktur**. Supabase'de telemetry, receipt ve latest snapshot tablolarının ölçülen satır tahmini sıfırdır. Dolayısıyla aşağıdakileri birbiriyle bağlayan doğrulanmış message ID/temperature/ACK örneği sunmak uydurma olur:
 
-Alarm lifecycle tracks the configured boolean fields (`alarm_active`, `fault`, and names ending `_alarm`): active samples coalesce into one event with updated `last_seen_at`; inactive edges end it. An alarm acknowledgement remains a software audit record and never resets a PLC alarm. The evaluator is intentionally simple; full rule-driven severity, correlation, concurrency testing, notification delivery, and retention are not implemented.
+| İzleme halkası | Bu rapor için sonuç |
+|---|---|
+| OPC UA source value / quality / source timestamp | Uzak akışta kaydedilmedi |
+| Gateway message ID ve SQLite queue receipt | Uzak akışta kaydedilmedi |
+| MQTT veya HTTP aktarım | Bu oturumda başlatılmadı |
+| PostgreSQL ingestion receipt / telemetry / snapshot | Uzak tablolar boş; örnek yok |
+| ERP dashboard değeri | Gerçek uzak DB kaydıyla eşleştirilmedi |
+| Gateway'e dönen application ACK | Broker/API E2E yok |
 
-## 3. Supabase project observations and remote changes
+Kodun tanımladığı akışın test edilebilirliği, bir veri yolculuğu kanıtı değildir. Yerel demo değerleri sanal olarak etiketlenmelidir; gerçek üretim/fabrika verisi gibi sunulmamalıdır.
 
-The connected Supabase project list and project details identified the intended `ERP-SON` project as ref `dycumykhciwzplyiqftz`, region `ap-northeast-1` (Tokyo), PostgreSQL 17.12. The project was `ACTIVE_HEALTHY`. Before any remote write, migration history was empty and an information-schema read found zero application tables in `public`.
+## E. Önemli kaynak kodu ve modüller
 
-Service health returned DB, Auth, REST and Realtime as top-level healthy. Realtime metadata separately reported `db_connected:false` and `replication_connected:false`, so it is not evidence of app Realtime use; FastAPI WebSocket remains the current app transport.
+- `backend/app/models.py`: 29 uygulama SQLAlchemy modeli; tenant/factory bağlantıları.
+- `backend/alembic/versions/fbaabff3dbfd_initial_core_schema.py`: initial schema ve `uq_tags_tenant_id` onarımı.
+- `backend/alembic/versions/769f6b8ac412_supabase_rls_and_api_grants.py`: PostgreSQL RLS helpers/policies/grants.
+- `backend/alembic/versions/91485b87d171_phase2_1_integrity.py`: tenant integrity, composite FKs/index, receipt payload hash.
+- `infrastructure/supabase/migrations/`: Alembic ile uyumlu generated PostgreSQL snapshots; canonical migration kaynağı Alembic'tir.
+- `backend/app/main.py`: `persist_sync`, REST API, alarm lifecycle, invite/accept, API/WebSocket endpoints.
+- `backend/app/auth.py`: `SupabaseJWKS`, `UserContext`, `_cloud_context`, `current_user`, `websocket_user`; asimetrik signature ve claim kontrolleri.
+- `backend/worker.py`: MQTT worker ve commit sonrası signed ACK üretimi.
+- `gateway/core.py`: `StoreAndForward`, `MqttDelivery`, `HttpDelivery`, `poll_opcua`, `run_http_gateway`.
+- `frontend/src/main.tsx`, `frontend/src/supabase.ts`, `frontend/src/LoginScreen.tsx`: dashboard, Supabase client, login/reset/MFA UI. UI akışları gerçek Supabase ile doğrulanmamıştır.
+- `tests/`: `test_mqtt_ack.py`, `test_mqtt_worker.py`, `test_phase2_auth_and_scoping.py`, `test_migrations.py`, `test_telemetry_api.py`, `test_gateway_simulator.py`.
 
-Read Auth settings included self-signup enabled, email enabled, email auto-confirm disabled, TOTP enrollment/verification enabled, site URL `http://localhost:3000`, and an empty redirect allowlist. After re-confirming the exact project ref, **only `disable_signup=true` was changed**. The email and auto-confirm settings, current site URL, empty allowlist, and TOTP support were left as reported. No redirect URI or production domain was invented. Production invitations will not complete the intended flow until the user supplies the actual deployed redirect URL and configures the allowlist. MFA enrollment capability is not the same as an enforced AAL2 policy for every user; the application currently enforces AAL2 for its privileged provisioning actions.
+## F. Test sonuçları — ortam ve sınırlarıyla
 
-After a first failed-and-rolled-back attempt, the three reviewed migrations were successfully applied only to `dycumykhciwzplyiqftz`: `phase2_core_schema_repaired`, `phase2_rls_grants`, and `phase2_1_integrity_receipt_binding`. Read-only verification found 30 public base tables (29 app + Alembic), all 29 app tables RLS-enabled, 12 SELECT policies, 12 `authenticated` SELECT table grants and no `anon` table grants, helper-function execution denied to `anon` and granted to `authenticated`, the expected composite constraints, a `NOT NULL varchar(64)` receipt hash, and `alembic_version=91485b87d171`; telemetry/tenant row counts were zero. A synthetic two-tenant Postgres `authenticated`-role test using a simulated claim passed isolation assertions inside `BEGIN`/`ROLLBACK`; subsequent read found zero fixture rows. This validates policy behavior for that synthetic DB-role context, not a real signed Supabase JWT or PostgREST/API login. No persistent user, production data, service-role secret, or DB credential was added. Reconfirm `dycumykhciwzplyiqftz` immediately before every future remote mutation. Do not use the second project in the account. No new project or region change is proposed.
+| Test / komut | Beklenen | Gerçek sonuç | Durum / sınır |
+|---|---|---|---|
+| `.venv/bin/pytest -q` | Regression suite geçsin | **21 passed, 1 warning, 4.53 s** | PASS; local tests/stubs/SQLite, Supabase Auth/JWT veya gerçek MQTT E2E değil. Warning: Starlette `anyio.abc.BlockingPortal` deprecated alias. |
+| `python -m compileall -q backend gateway tests` | Syntax/compile geçsin | Hata yok | PASS; kaynakların çalıştığını kanıtlamaz. |
+| Temporary SQLite `alembic upgrade head`, sonra `alembic check` | Tüm revisions uygulanıp model drift olmasın | Upgrade `fbaabff3dbfd → 769f6b8ac412 → 91485b87d171`; `No new upgrade operations detected` | PASS; SQLite, PostgreSQL değil. |
+| `npm run build` (`frontend/`) | TypeScript + Vite build | 2,065 modules; success; JS 576.36 kB minified / 165.52 kB gzip | PASS with chunk warning; önceki ölçümle bu oturumda karşılaştırma yok, optimizasyon yapılmadı. |
+| `git diff --check` | whitespace temiz | Bu oturum başlangıcında worktree temizdi; yeni rapor docs değişiklikleri için commit öncesi yeniden çalıştırılacak | Eski commit test sonucu olarak iddia edilmiyor. |
+| Gizli anahtar desen taraması + tracked env listesi | Gerçek token/DSN/private key veya `.env` commit edilmemiş olsun | İhlal eşleşmesi bulunmadı; tek tracked env dosyası `.env.example` | PASS sınırlı regex scan; secrets scanner garantisi değildir. `.env.example` demo placeholder konfigürasyonudur. |
+| Alembic destructive-token scan | Drop/truncate/delete migration bulunmasın | `DROP TABLE/SCHEMA/DATABASE`, `TRUNCATE`, `DELETE FROM` eşleşmesi yok | PASS; diğer migration semantiğinin güvenlik review'sunun yerine geçmez. |
+| Supabase schema/read-only audit (connector; ref önceden doğrulandı) | Doğru DB revision, tablo/RLS/grant durumu | PostgreSQL 17.12; `91485b87d171`; 29 app table; 50 FK; 73 index; 29 RLS table; 12 policy; 12 authenticated SELECT grant; 0 anon table grants | PASS: metadata/schema gözlemi; app DSN connectivity, PostgREST veya kullanıcı JWT testi değil. |
+| Transactional two-tenant RLS test (önceki work log) | Authenticated-role/simulated claim ile tenant izolasyonu | Assertions geçti; transaction rollback; fixture kalmadı | PASS: DB role + simulated claim. Signed JWT/PostgREST/API session değil. |
+| Live migration application (prior executed action, this turn read-only verify) | Alembic head ve migrations remote | Üç named migrations mevcut; revision `91485b87d171` | PASS: remote schema change geçmişi. Bu oturumda migration tekrar edilmedi. |
+| Auth invite/login/password reset/token refresh/logout/TOTP | Gerçek Supabase Auth round trip | Çalıştırılmadı; test user yok, no real token, callback allowlist boş | NOT TESTED. |
+| Real signing key/JWKS JWT negative/positive tests | Gerçek project key, invalid/expired/wrong issuer/audience/signature reddi | Çalıştırılmadı; signing algorithm/JWKS token evidence yok | NOT TESTED; local mock RSA testleri ayrı. |
+| MQTT TLS/auth/ACL/QoS/ACK → Supabase E2E | Authorized broker, DB commit before ACK, dedupe | Broker binary/credentials yok; Docker CLI yok; hiçbir gerçek broker kullanılmadı | NOT TESTED. |
+| HTTP OPC UA → real Supabase flow | source→gateway→receipt→telemetry→snapshot→UI | Bu oturumda çalıştırılmadı; Supabase telemetry rows 0 | NOT TESTED. |
+| 10-minute outage, retry, restart, queue-drain metrics | measurable no-loss/duplicate numbers | Hiçbiri ölçülmedi | NOT TESTED; tüm sayısal değerler N/A. |
+| Persisted alarm lifecycle in remote PostgreSQL | durable lifecycle/restart/concurrency | Local alarm/unit tests; remote alarms yok, PG lifecycle not exercised | NOT TESTED in live PostgreSQL. |
+| Docker Compose | DB/broker/backend/worker stack runs | `docker`/`docker-compose` bulunamadı | BLOCKED by environment; compose file was not executed. |
+| Windows EXE/service/installer and real PLC | actual Windows install/run and approved PLC read | Bu ortam Linux; EXE/installer/service/PLC test yok | NOT TESTED. |
 
-### Tokyo vs Europe decision
+## G. Offline dayanıklılık raporu
 
-The existing project is already in Tokyo (`ap-northeast-1`). No new project/branch or region change was made. For Istanbul users, a European region may reduce expected network distance, but this report contains no measured ERP/API latency and no legal/data-residency assessment. Before any migration or region decision, measure representative p50/p95 API and MQTT RTT from actual factory networks, validate regional hosting/data-transfer requirements with the owner, and estimate backup/restore and service availability implications. If the existing project is kept, tune connection pooling and test latency from Turkey. Do not create a new project or move data without separate approval.
+Broker/backend/DB kesintisi, 10 dakika toplama, process restart, post-commit/pre-ACK crash veya long-outage queue drain testi yapılmadı. Bu yüzden üretilen, ulaştırılan, queue'ya giren, uzak DB'deki unique/retry/lost mesaj sayısı, duplicate oranı, drain süresi ve average latency **ölçülmemiştir**. Kayıp sıfırdır iddiası yoktur. Kodda SQLite store-and-forward ve ACK checks bulunması, dayanıklılık ölçümü değildir.
 
-## 4. Verification results and evidence limits
+## H. Güvenlik raporu
 
-| Check | Result | What it proves / does not prove |
-|---|---|---|
-| `.venv/bin/pytest -q` | **21 passed**, 1 deprecation warning | Local unit/integration tests on SQLite and fakes; not cloud, broker, or PLC E2E. |
-| `python -m compileall -q backend gateway tests` | Pass | Python syntax/bytecode compilation only. |
-| `git diff --check` | Pass at last run | Whitespace/conflict-marker hygiene only; rerun after final docs. |
-| Fresh SQLite `alembic upgrade head` | Pass | Initial + RLS no-op-on-SQLite + Phase 2.1 forward migration against an empty test DB. |
-| SQLite `alembic check` | Pass: `No new upgrade operations detected` | Current model parity on the migrated SQLite test DB. |
-| PostgreSQL dialect `alembic --sql` | Pass | SQL generation, not connection to or execution against PostgreSQL. |
-| Supabase project/schema migration | **PASS on target** | Three Supabase migrations applied after exact-ref confirmation; 30 public base tables, `alembic_version=91485b87d171`, 29/29 app tables RLS-enabled, 12 SELECT policies, expected composite constraints. |
-| Live RLS policy isolation | **PASS (synthetic DB-role test)** | Transaction inserted two synthetic tenants/users, switched to `authenticated`, set a simulated subject claim, and asserted cross-tenant rows hidden; transaction rolled back and follow-up query confirmed zero fixture rows. Not real signed JWT/PostgREST/API. |
-| Supabase Auth settings | **PARTIAL** | Signup disabled after exact ref confirmation; email/TOTP config read. No actual invitation, login, callback, or JWT/JWKS integration. |
-| MQTT TLS/ACL/DB E2E | Not done | No broker/credentials/test rig. |
-| Windows build/install/service/PLC execution | Not done | No Windows runner/device evidence. |
-| Production load, retention, backup/restore | Not done | No capacity, load, or DR evidence. |
+- **Supabase RLS/grants:** remote metadata'da 29/29 app tables RLS, 12 SELECT policy, 12 authenticated SELECT grant, anon table grant yok; simulated claim test passed. Real JWT/PostgREST test pending.
+- **Backend tenant authorization:** kodda membership/role/factory kapsamı; direct PostgreSQL connection'a JWT RLS otomatik uygulanmaz. API auth with real users not tested.
+- **JWT/JWKS:** code enforces ES256/RS256, trusted `kid`, issuer/audience/exp/iat/sub; JWKS cache 15 min and refresh on unknown kid. Tests use mock key; production project algorithm/live JWKS unverified.
+- **MFA:** Supabase TOTP enrollment/verification enabled; privileged backend routes check `aal2` in cloud mode. No real TOTP enrollment or backend signed AAL2 token test; not all users shown to require MFA.
+- **Auth signup:** invite-only config is live; no user invited; email redirect not configured for actual Vite or production URL.
+- **WebSocket:** code reuses `user_from_token` for handshake; scope is code-tested only, not real JWT/session test.
+- **MQTT TLS, ACL, gateway credential auth:** production guards/settings coded; no broker/cert/auth/ACL exercise. Cannot claim secured deployment.
+- **Secret management:** pattern scan found no tracked real `.env` or key match. `.env.example` has conspicuous demo/example placeholders. No secret rotation test.
+- **OPC UA/PLC:** read-only design boundary preserved. No real PLC or Siemens test. No write/reset/safety bypass endpoint intentionally added.
+- **Remaining risk:** no production penetration test, rate-limit/replay-window validation, secure secret provision/rotation, TLS/ACL validation, real backup/restore, or cloud deployment.
 
-Known warning: Starlette test client references deprecated `anyio.abc.BlockingPortal`; it did not fail the suite.
+## I. Factory Gateway / Windows
 
-## 5. Deployment and operational cautions
+| Evidence level | Status |
+|---|---|
+| Gateway Core source | YES — Python core and durable SQLite queue are in repository. |
+| Desktop UI source | NO — no desktop UI modules. |
+| Desktop UI executed | NO |
+| Windows EXE built | NO |
+| Installer built | NO |
+| Windows Service implemented/installed | NO |
+| Windows environment tested | NO — current dev environment Linux. |
+| Simulator data delivered in a local demo | Scripts/tests cover local demo, but not rerun end-to-end in this continuation. |
+| Real MQTT or Supabase flow from gateway | NO |
+| Real PLC | NO |
 
-1. Review the full migration diff and inspect live schema/migration state again before applying. The Phase 2.1 migration preflight must be allowed to abort if existing relationships do not match; do not bypass it or manually delete rows.
-2. Make and verify a managed backup/restore point before any production schema migration. The Phase 2.1 migration is forward-only; recovery is a reviewed forward fix or restore from a verified backup, not an unreviewed downgrade.
-3. Provision `DATABASE_URL`, Supabase server URL/JWT issuer/audience, server-only service role key (only if inviting users), gateway allowlist/credentials, MQTT TLS, and per-gateway ACK secrets through an external secret manager. Never commit values.
-4. Choose the actual deployed invitation callback and add only its exact approved URI to Supabase Auth redirect allowlist; currently the allowlist is empty and site URL is localhost.
-5. Provision a first platform administrator using a reviewed, audited method before relying on management endpoints. No user/profile/tenant seed was added to the remote project.
-6. Confirm TLS certificate verification, private broker credentials, ACLs scoped to exact `v1/{tenant}/{factory}/{gateway}` paths, gateway revocation/rotation, durable spool capacity, disk protection, and gateway restore procedures.
-7. Plan telemetry retention/partitioning, backup PITR, audit-log retention, and alarm event archival before production data volume grows. No retention deletion or cleanup job was added.
-8. Keep PLC nodes read-only; require site-specific node/tag approval and network segmentation. Never expose PLC endpoints to the internet.
+Gateway desktop work is intentionally not declared complete. User requested it after real cloud/MQTT acceptance gates; these gates are still blocked. `docs/WINDOWS_SETUP.md` and `docs/GATEWAY_SETUP.md` give only the verified core/demo setup and clearly state what's absent.
 
-## 6. Remaining work
+## J. GitHub teslimat bilgileri
 
-- Finish and review all phase documentation, secret scan, unit/integration tests, and migration parity.
-- Apply reviewed schema revisions only after exact project ref confirmation and appropriate backup/approval; verify PostgreSQL execution, RLS policies/grants, and Alembic revision in the intended project.
-- Test real Supabase invited-user lifecycle, email redirect, JWT/JWKS, membership activation, role/factory scopes, and AAL2 enforcement without weakening signature verification.
-- Add real broker TLS/auth/topic-ACL E2E, DB/network failure tests, QoS duplicate and retry measurement, and queue durability/recovery measurements.
-- Add concurrency coverage for alarm lifecycle, schema/time/rate limits, and measured UI/API/database load performance.
-- Provide repeatable Windows build infrastructure, then label source/build/run/installation evidence separately; no actual Windows execution is claimed.
-- Reassess Tokyo vs Europe only using measured Turkey-region latency, data residency requirements, and cost/DR analysis; do not create another Supabase project without separate approval.
+- Repository: `https://github.com/CemilKorkmaz/ERP-SON`.
+- Branch: `arena/4f3d5417-erp-son`; base `e697852c3fb40c68457af3b9245e8c114c30e407`.
+- Başlıca commit'ler: `a62b36f` (Phase 2 database/auth/tenant base), `d90ae09` (Phase 2.1 code), `f703a91`, `7b9751b`, `c7de719`, `e7bc036`, `b96cd4f` (follow-up documentation/status).
+- Başlangıç kontrolünde `git status` clean; `HEAD` and `origin/arena/4f3d5417-erp-son` ikisi de `b96cd4f` idi. `main` branch'e push/merge yok.
+- Son görülen CI: `47647290415` success for `e7bc036`; `47647250831` success for `c7de719`; `47647200841` success for implementation `7b9751b`. `b96cd4f` ve bu rapor doküman değişiklikleri için bu raporu hazırlarken ayrı run doğrulanmadı.
+- `gh pr list --head arena/4f3d5417-erp-son` son kontrolünde boş. PR, release, downloadable artifact veya deployment yok.
 
-## 7. Git and delivery status
+## K. Kullanıcı test talimatları
 
-Phase 2 commit `a62b36f` is pushed. Phase 2.1 commits `d90ae09`, `f703a91`, and `7b9751b` were pushed to `origin/arena/4f3d5417-erp-son` (current HEAD `7b9751b`). At last GitHub check, no PR existed. CI run `47647200841` passed for implementation SHA `7b9751b`, and run `47647250831` passed for documentation-only SHA `c7de719`; later branch commits are documentation-only. No release or application deployment is claimed. The Supabase schema/RLS migrations were applied and verified as described above. Continue only on this feature branch; report actual git/gh/CI outcomes.
+### Yerel demo — PowerShell
+
+Windows PowerShell'de repo kökünde:
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\start-demo.ps1
+```
+İlk çalıştırma Python 3.11+ / Node 20+ bağımlılıklarını kurar ve local SQLite Alembic'i uygular. UI `http://localhost:5173`, API `http://localhost:8000/docs`, simulator `http://localhost:8001/docs`, OPC UA `opc.tcp://localhost:4840/freeopcua/server/`. Demo viewer token yalnız yerel demo içindir: `demo-viewer-token`. Durdur: yeni PowerShell'de `./stop-demo.ps1`. Windows üzerinde script bu oturumda çalıştırılmadı.
+
+### Yerel demo — macOS / Linux
+
+Repo kökünde:
+```bash
+bash start-demo.sh
+```
+UI/API/simulator adresleri yukarıdaki gibidir. Durdur:
+```bash
+bash stop-demo.sh
+```
+macOS üzerinde bu oturumda test edilmedi.
+
+### Compose / yerel PostgreSQL + MQTT demo
+
+`docker` bu execution environment'ta bulunmadığından aşağıdaki compose akışı doğrulanmamıştır. Kullanıcı kendi Docker ortamında sadece local izole demo olarak:
+```bash
+cp .env.example .env
+# .env içindeki yalnızca demo değerlerini kullanın; gerçek secret'ları kopyalamayın.
+docker compose up --build
+```
+Servislerin network ve migration durumunu ayrıca kontrol edin; anon broker ve yerel demo varsayılanları production/plant için uygun değildir. Durdurmak için `docker compose down` (volume silen `-v` kullanmayın).
+
+### Gerçek Supabase/PostgreSQL demo
+
+Şu anda tamamlanmış, çalışır bir cloud demo tarifi yoktur: Supabase tabloları hazır olsa da tenant/profile/factory/gateway seed edilmemiş, remote DB'de telemetry yok, API cloud deployment yoktur. Gerçekten çalıştırmak için ayrıca onaylı backend host, DB runtime DSN/secret manager, test tenant/user/gateway provisioning, approved Auth redirect, JWT/JWKS egress ve uygulama API deployment gerekir. **Migration role DSN'ini API runtime credential olarak kullanmayın.** Secret'ları repository, browser, chat veya shell history'ye yazmayın; platform secret manager/interactive secret entry kullanın. Public/secret credentials here omitted.
+
+### Real MQTT demo
+
+`docker-compose.yml` local Mosquitto demo configuration uses anonymous/nonproduction configuration, and broker ACL/TLS setup was not validated. No safe real MQTT commands are claimed. Before live test configure authenticated TLS broker, per-gateway topic ACL and secret-managed credentials, then execute worker/gateway E2E on isolated test identities with logs/receipt/ACK correlation. Do not run against plant PLC or expose its endpoint.
+
+### Gateway desktop, EXE, Windows service
+
+There is no desktop application/EXE/installer/service in this branch. No command can launch one. Existing demo runs Python gateway in a background process; `start-demo.ps1` is not a Windows Service installer.
+
+### Cloud Simulation Mode
+
+Frontend env can enable Supabase login with `VITE_APP_ENV=cloud` and the public `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`, but this is not a complete cloud deployment. API endpoints proxy to local `127.0.0.1:8000` in Vite dev mode, current remote callback allowlist is empty, backend runtime has no configured cloud DSN in this environment, and no invited user/test tenant exists. Do not treat setting these variables as verified cloud simulation. Use a dedicated nonproduction environment and actual authorized callback/user configuration before testing.
+
+## L. Phase 2 / Phase 2.1 comparison
+
+| Özellik | Phase 2 durumu | Phase 2.1 durumu | Test kanıtı | Kalan eksiklik |
+|---|---|---|---|---|
+| Schema history | 29 SQLAlchemy models; initial Alembic | PostgreSQL FK repair, RLS/grants and tenant-integrity revisions applied | local SQLite upgrade/parity; remote history/head `91485b87d171` | Migration history's already-pushed initial revision changed; inspect every environment and prepare backup/recovery. |
+| Tenant data integrity | API/model scoping base | Composite tenant/factory FKs, receipt identity/hash | 21 local tests, remote metadata and synthetic role test | API plus real Auth users/PostgREST not tested. |
+| Auth | Demo + Supabase JWT/Auth source plumbing | invite-only signup, invite/accept, AAL2 guards | local mock JWT tests; remote config `disable_signup=true` | no live invitation/login/reset/refresh/logout/MFA/JWKS tests; callback empty. |
+| RLS | Earlier project lacked app schema | all 29 app tables RLS; 12 read policies/grants | remote metadata and transaction-scoped simulated claim | real signed JWT/Data API direct access cases remain. |
+| Telemetry integrity | Idempotency and snapshots in code | payload-bound receipt, commit transaction includes latest/alarm | local unit test | no real gateway-to-Supabase row. |
+| MQTT ACK | MQTT worker/core source | identity-bound signed ACK after DB persistence path | local mock/unit tests | no actual broker TLS/ACL, outage, QoS replay/ACK forgery. |
+| Offline | SQLite queue implementation | stricter ACK before delete | local code/test coverage only | no backend/broker/DB outage or 10-minute metrics. |
+| Alarms | initial telemetry alarm UI/lifecycle | persistent transaction lifecycle logic in code | local SQLite/unit suite | remote PG/restart/concurrency/source/quality validation absent. |
+| Dashboard | demo dashboard and API poll/WebSocket | auth UI and remote API code path retained | Vite build succeeds | no real cloud API data; bundle warning; demo IDs/labels hard-coded. |
+| Gateway Windows | Python terminal process | no desktop/Windows implementation delivered | none | GUI/service/exe/installer not started. |
+| Delivery | prior commits | branch checkpointed and pushed | `b96cd4f` equals origin at start; prior CI passes through `e7bc036` | no PR/release; latest docs commit CI still pending verification. |
+
+## M. Eleştirel değerlendirme ve sonraki sıra
+
+- **Şu an gerçek fabrikaya kurulabilir mi?** Hayır. Güvenilir saha kurulumu için canlı auth, gateway provisioning, gerçek broker security/ACL, outage/restore, observability/backup, Windows service, site commissioning and PLC read-only review missing.
+- **Gerçekten doğrulanan:** local Python tests, SQLite migrations/model parity, frontend build (with warning), remote schema migration history/catalog, limited RLS role/claim test in transaction. Supabase signup disabled remotely.
+- **Yalnız kodlanan:** live Auth/JWT/JWKS paths, AAL2 guards, MQTT TLS/ACL/commit ACK behavior over broker, WebSocket multi-tenant claims, full alarm lifecycle against remote PostgreSQL.
+- **Teknik borç:** pushed initial migration revision changed after branch published; invite flow has redirect/first-admin/reconciliation dependency; no runtime DB least-privilege role verified; frontend still 576.36 kB main JS and contains demo presentation assumptions; no desktop/service architecture; simple alarm key evaluator; no retention/backup/capacity design implementation.
+- **Supabase yeterli mi?** DB/Auth is a component only. Always-on FastAPI, worker, authenticated MQTT broker, frontend hosting/reverse proxy and secret manager need deployment elsewhere. Supabase alone does not host these long-running processes.
+- **Gerçek PLC'ye geçebilir miyiz?** Not yet. First lab OPC UA read-only simulator test and auth/TLS/queue recovery should pass; plant network, vendor credential, node list, OPC UA cert/endpoint and safety review required. No PLC writes.
+- **Next priorities:** (1) provide approved test callback + disposable test identity and controlled backend runtime DSN role; (2) deploy API/worker and test signed JWT, invite/MFA, PostgREST/RLS and revoked membership; (3) provision isolated real TLS MQTT broker with ACL and correlated synthetic gateway; (4) run HTTP then MQTT commit→receipt→snapshot→ACK end-to-end; (5) measure outages and alarm lifecycle; (6) add Windows Gateway after reliability gates, with manual Windows CI build and real Windows validation; (7) address frontend chunk and deprecation warning; (8) backup/restore, capacity, latency and deployment security review.
+- **Owner input/access required:** approved exact Auth callback domain/path and sender email setup; decision on first platform admin provisioning; safe secret-manager-managed runtime DB connection for least-privilege role; approved test broker/TLS/ACL configuration or test environment; Windows runner/device and installer signing expectation; actual factory network/PLC simulator site parameters; data residency requirements and Turkey RTT target; hosting approval if cost is involved.
+
+## Safety boundary
+
+This change set does not add PLC write/control, burner/gas valve/physical output/reset, safety bypass, or internet PLC exposure. Preserve this boundary; ERP is monitoring only, and plant HMI/safety systems remain independent.

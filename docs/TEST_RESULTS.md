@@ -1,37 +1,39 @@
-# Test results and evidence limits
+# Test results and verification evidence
 
-**Updated:** 2026-12-05 (UTC)
-**Scope:** Local Phase 2.1 working tree on `arena/4f3d5417-erp-son`; not cloud or factory verification.
+**Updated:** 2026-12-05 UTC
+**Branch:** `arena/4f3d5417-erp-son`
 
-## Local Phase 2.1 evidence
+## Regression checks rerun in this continuation
 
-| Check | Result | Evidence boundary |
+| Command | Result | Interpretation |
 |---|---|---|
-| Backend pytest | **PASS — 21 passed, 1 warning** | `.venv/bin/pytest -q`; includes SQLite, mock Supabase key/JWT tests, idempotency, tenant scope, alarms, and MQTT ACK handler tests. Warning: Starlette uses deprecated AnyIO `BlockingPortal` alias. |
-| Python compilation | **PASS** | `python -m compileall -q backend gateway tests`; syntax/bytecode only. |
-| Whitespace check | **PASS at last run** | `git diff --check`; rerun after final documentation/code edits. |
-| SQLite migration upgrade | **PASS** | Fresh disposable SQLite DB: `DATABASE_URL=sqlite:////tmp/erp_21_finalverify.db .venv/bin/alembic upgrade head`. |
-| SQLite model parity | **PASS** | Same migrated DB: `alembic check` → `No new upgrade operations detected`. |
-| PostgreSQL migration SQL generation | **PASS (offline only)** | `alembic upgrade ... --sql` generated core/RLS/integrity SQL. No live PostgreSQL connection or execution. |
-| Receipt/ACK behavior | **PASS (unit tests)** | Payload/identity-bound duplicate handling, signed ACK generation/verification, pending ID matching, failed transaction produces no ACK. No broker/network E2E. |
-| Tenant and alarm behavior | **PASS (local SQLite tests)** | Cross-tenant list/history boundary, gateway/machine consistency, source-time ordering, alarm lifecycle and no physical reset. |
-| JWT verification | **PASS (mock key)** | Generated RSA test key validates RS256 issuer/audience/expiry/signature and membership scoping. Not a real Supabase JWKS request or login. |
-| Auth invite flow | **CODED, NOT INTEGRATION-TESTED** | Supabase Auth admin invite call, membership provisioning, pending acceptance, and AAL2 guards exist. No service-role key, live invite or callback test. |
-| Supabase project/Auth | **PASS (limited)** | Exact target ref verified. `disable_signup=true` applied; site URL remains localhost and redirect allowlist empty. No Auth user was invited. |
-| Git push / PR / CI | **PUSHED; PR NONE; CI PASS** | Commits pushed on the feature branch. `gh pr list` returned `[]`. CI run `47647200841` passed for implementation SHA `7b9751b`; run `47647250831` passed for docs-only SHA `c7de719`. Later commits are documentation-only. |
-| Live PostgreSQL migration | **PASS after corrected retry** | First attempt rolled back on missing tag composite unique key. After repair, three migrations applied; 30 public tables (29 app), remote Alembic head `91485b87d171`, expected constraints verified, all 29 app tables RLS-enabled, 12 authenticated SELECT grants and no anon table grants, receipt hash NOT NULL, telemetry/tenant row counts zero. |
-| Live RLS policy test | **PASS (synthetic DB role/claim)** | All 29 app tables RLS-enabled and 12 policies found. Transactional two-tenant fixture, `authenticated` role and simulated request subject asserted cross-tenant isolation; transaction rolled back and read-back found no fixtures. Not a real JWT/PostgREST/API login. |
-| MQTT broker/TLS/ACL E2E | **NOT RUN** | No actual broker credentials/TLS/ACL, outage test, or measured QoS retry. |
-| Frontend production build | **NOT RE-RUN IN PHASE 2.1** | Earlier Phase 2 report recorded a successful Vite build with a large-chunk warning; that is not fresh Phase 2.1 evidence. |
-| Docker Compose / Windows / PLC | **NOT RUN** | No Docker/Windows hardware execution/PLC read test is claimed. |
+| `.venv/bin/pytest -q` | **21 passed**, 1 warning, 4.53s | Unit/local suite passed. Starlette test client emitted upstream `anyio.abc.BlockingPortal` deprecation warning. No live Auth, broker, Windows or PLC proof. |
+| `python -m compileall -q backend gateway tests` | **PASS** | Python syntax/bytecode compilation only. |
+| Fresh temporary SQLite `alembic upgrade head` + `alembic check` | **PASS**; `No new upgrade operations detected.` | SQLite migration/parity, not PostgreSQL. |
+| `npm run build` (`frontend/`) | **PASS with warning** | Vite 6.0.5, 2,065 modules; JS 576.36 kB minified / 165.52 kB gzip, CSS 16.49 kB; exceeds 500 kB chunk warning. No bundle optimization attempted. |
+| Secret regex scan, tracked env inventory | **No pattern match** | Only tracked env file is `.env.example`. This is a targeted grep, not a comprehensive secret scanner. |
+| Alembic/Supabase SQL destructive-token grep | **No match** | No `DROP TABLE/SCHEMA/DATABASE`, `TRUNCATE`, `DELETE FROM` strings in migrations/snapshots. |
 
-## Migration notes
+## Remote state read-only verified
 
-- Initial revision `fbaabff3dbfd` has a one-constraint repair (`uq_tags_tenant_id`) after the first live PostgreSQL attempt exposed a missing unique FK target and rolled back. The corrected core, RLS and integrity migrations then applied successfully to the verified empty target. Follow-up `91485b87d171` conditionally ensures the key for already-stamped DBs. Check every deployed environment because the pushed revision changed.
-- The follow-up is forward-only. Existing relational inconsistencies abort the migration; no migration cleanup/deletion is performed.
-- Legacy receipts receive an explicit unverified sentinel hash and are not ACKed as verified duplicates until reconciled.
-- `alembic check` ran on a fresh migrated SQLite DB. No live PostgreSQL/Alembic parity check occurred.
+After `list_projects` confirmed `dycumykhciwzplyiqftz`, connector read-only queries observed PostgreSQL 17.12, revision `91485b87d171`, 29 app tables, 50 FKs, 73 public indexes, RLS on 29/29 app tables, 12 policies, 12 authenticated SELECT table grants, no anon table grants, and zero estimated live app rows. Remote migration names are `phase2_core_schema_repaired`, `phase2_rls_grants`, `phase2_1_integrity_receipt_binding`. Auth metadata has signup disabled; site URL remains localhost:3000 and redirect allowlist empty. No remote change was made in this continuation.
 
-## Remote project status
+The earlier transactional synthetic RLS role/claim test passed and rolled back. It used PostgreSQL role `authenticated` with a simulated subject claim; **not** a real signed token, PostgREST session or API integration.
 
-The intended project `dycumykhciwzplyiqftz` is `ERP-SON`, `ap-northeast-1`, PostgreSQL 17.12. The remote project showed healthy top-level DB/Auth/REST/Realtime service status but Realtime metadata reported no DB/replication connection. Auth self-signup is disabled; the localhost site URL and empty redirect allowlist remain. The three schema/RLS/integrity migrations are applied and verified. No secret, persistent synthetic DB row, or Auth invite was added.
+## Verification matrix
+
+| Capability | Evidence | State |
+|---|---|---|
+| JWT RS256/ES256 | Local mock key/auth unit tests | Local-only; not project JWKS/token |
+| Auth invite/accept/password/login/reset/refresh/logout | Code and frontend UI | Live flow not run; no user invited |
+| TOTP/AAL2 | Auth configuration metadata and code guards | No enrollment/challenge or signed AAL2 backend test |
+| Tenant API/WebSocket/RLS | Local tests plus synthetic DB role/claim RLS transaction | Real JWT/API/PostgREST and revocation tests pending |
+| HTTP gateway to Supabase DB | No correlated remote rows; telemetry tables empty | Not run |
+| MQTT TLS/auth/ACL/QoS/application ACK | Unit tests only; no real broker available; Docker absent | Not run |
+| Offline/outage/duplicate/10-minute | No measurements | Not run; counts and latency N/A |
+| Alarm persistence in PostgreSQL | Local tests only | Not run remotely |
+| Windows/EXE/service/installer/PLC | No Windows/PLC execution | Not run |
+| Compose stack | `docker` and `docker-compose` absent | Blocked in this environment |
+| Live PostgreSQL migrations | Previously applied through Supabase connector; now read-only verified | Remote schema migration succeeded; API connection and PostgreSQL app integration not tested |
+
+Detailed test commands, output boundaries, acceptance criteria and handoff are in `docs/PHASE2_1_TECHNICAL_REPORT.md`.

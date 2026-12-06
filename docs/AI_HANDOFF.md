@@ -1,50 +1,42 @@
-# AI / developer handoff — ERP-SON
+# ERP-SON — AI / engineering handoff
 
-**Last reviewed:** 2026-12-05 (UTC)
-**Repository:** `CemilKorkmaz/ERP-SON`
-**Active branch:** `arena/4f3d5417-erp-son` (do not switch branches)
-**Phase 2.1 implementation/docs commits** (including `d90ae09`, `f703a91`, and `7b9751b`) were pushed to `origin/arena/4f3d5417-erp-son`. Re-check current `HEAD`, GitHub CI/PR state, and `git status` before reporting or editing.
+**Reviewed:** 2026-12-05 UTC
+**Repository:** `CemilKorkmaz/ERP-SON` — https://github.com/CemilKorkmaz/ERP-SON
+**Active branch:** `arena/4f3d5417-erp-son` (do not switch)
+**Base:** `e697852c3fb40c68457af3b9245e8c114c30e407`
 
-## User intent and non-negotiable limits
+## User intent and hard limits
 
-Continue the existing repository; do not rewrite it. Prioritize secure multi-tenant persistence, telemetry reliability, tenant/RLS isolation, invite-only Auth, MQTT ACK/offline behavior, alarms, and truthful handoff. Keep the PLC interface **read-only**: never add PLC writes/control, physical reset/output, safety bypass, public PLC exposure, or unsafe OPC UA configuration. Do not represent simulator values as real. Do not delete data, touch another Supabase project, create a new project, change region, incur paid upgrades, or perform destructive migrations. Never store credentials or tokens in Git/docs/chat.
+Complete Phase 2 before Phase 3 by making integrations measurable, not by adding shallow ERP modules. Preserve this repository/branch and existing work. Before every Supabase mutation, list projects and verify ref exactly `dycumykhciwzplyiqftz`; never touch the other project. No project creation/deletion, region change, paid service, destructive migration or data deletion without approval. Keep secrets out of Git/docs/chat. Alembic is canonical; do not alter Supabase-managed schemas; do not assume direct PostgreSQL API sessions enforce end-user RLS. Keep public signup off and do not invent callback domains. No PLC writes/reset/output, safety bypass, internet PLC exposure or disabling OPC UA certificate security.
 
-Before each Supabase mutation, re-list projects and verify ref exactly `dycumykhciwzplyiqftz`; only that project is in scope. Alembic is canonical schema history; do not mutate Supabase-managed `auth` schemas or assume a backend DB connection enforces JWT RLS. Keep server/service-role credentials out of browser code. Do not weaken JWT signature checks. Report mocked, local, integration, and production verification separately.
+## Current evidence summary
 
-## Current repository work
+- Phase 2/2.1 code is committed/pushed to this feature branch. Main commits: `a62b36f`, `d90ae09`, `f703a91`, `7b9751b`, `c7de719`, `e7bc036`, `b96cd4f`. At the beginning of the latest continuation, worktree was clean and local/origin HEAD were both `b96cd4f`; new report/docs from that continuation must still be checked, committed/pushed, and verified.
+- Existing confirmed Supabase project: `ERP-SON`, `dycumykhciwzplyiqftz`, `ap-northeast-1`, PostgreSQL 17.12, `ACTIVE_HEALTHY`. Latest connector list/get/read-only queries re-confirmed exact ref. No remote mutation was made in latest continuation.
+- Remote migrations: `phase2_core_schema_repaired`, `phase2_rls_grants`, `phase2_1_integrity_receipt_binding`; Alembic `91485b87d171`. Read-only catalog: 29 app tables, 50 FKs, 73 indexes, 29 RLS tables, 12 policies, 12 authenticated SELECT grants, 0 anon table grants; app rows/telemetry estimated zero.
+- Signup disabled, email enabled, auto-confirm disabled, TOTP enrollment/verification enabled. Site URL is `http://localhost:3000`, redirect allowlist empty; local Vite is `http://localhost:5173`, recovery path `/reset-password`. No user was invited; no Auth/JWT/MFA round trip.
+- Prior synthetic RLS test used PostgreSQL `authenticated` role plus simulated `request.jwt.claim.sub` in a transaction and rolled back. It is not signed JWT/PostgREST/API proof.
+- Latest local reruns: `.venv/bin/pytest -q` **21 passed**, 1 Starlette/AnyIO deprecation warning; Python compile passed; temporary SQLite upgrade + `alembic check` passed; frontend `npm run build` passed with 576.36 kB JS chunk warning (165.52 kB gzip). Targeted secret scan had no matches; tracked `.env.example` only.
+- No actual gateway→Supabase telemetry, real MQTT TLS/ACL, application ACK over broker, offline/10-minute metric, remote alarm lifecycle, Windows GUI/service/EXE/installer or PLC test. Docker/Mosquitto/psql tools absent. No production deployment or PR.
 
-- The pushed Phase 2 commit is `a62b36f` (`feat: implement phase 2 database auth and tenant infrastructure`). The pushed initial Alembic revision `fbaabff3dbfd` has one minimal repair: add `uq_tags_tenant_id`, required because the original `tag_mappings` composite FK references `(tags.tenant_id, tags.id)` and live PostgreSQL rejected the missing unique key. The attempted Supabase migration rolled back; the project had no public tables/history. Follow-up `91485b87d171` after `769f6b8ac412` conditionally adds that key for already-initialized databases and contains the remaining Phase 2.1 schema work. Since the initial file is changed after push, inspect every deployed environment before release.
-- `backend/app/models.py`: tenant/factory composite integrity constraints and indexes, including tenant-bound notification, alarm acknowledgement, maintenance record, PLC device, and batch/order references; payload-bound telemetry receipt.
-- `backend/alembic/versions/91485b87d171_phase2_1_integrity.py`: forward-only additive/integrity migration. It checks existing relationship consistency before DDL, backfills legacy receipt hashes with an explicit all-zero “unverified” sentinel (not a fabricated digest), and refuses to treat those legacy message IDs as ACKable duplicates. Review both Python migration and generated SQL before any remote deployment. No row deletion is intended.
-- `backend/app/main.py`: transaction-persisted telemetry/latest value/alarm lifecycle, tenant/factory/gateway/machine validation, 64 KiB values cap, simulation rejection in production, payload hash duplicate binding, invite/accept endpoints, and AAL2 checks for privileged provisioning actions.
-- `backend/app/auth.py`: asymmetric Supabase JWT verification (ES256/RS256), issuer/audience/expiry checks, DB membership scopes, pending invite context, and JWT `aal` propagation.
-- `backend/worker.py`, `gateway/core.py`: broker configuration checks, allowlisted topic identity, HMAC-signed identity-bound ACKs, and gateway pending-message/receipt validation before local queue deletion.
-- `tests/`: MQTT acknowledgement and tenant/auth/receipt/alarm tests. A passing unit suite is not a real broker or production integration test.
-- `infrastructure/supabase/migrations/`: generated PostgreSQL snapshots. Alembic remains canonical; do not apply snapshots and then replay the same schema revisions.
+## Architecture and source pointers
 
-## Verified locally in this work
+- `backend/app/models.py`, `backend/alembic/versions/`: models and canonical migrations; initial revision has tag unique-key repair, RLS revision `769f6b8ac412`, integrity revision `91485b87d171`.
+- `backend/app/main.py`: transaction persistence, tenant API, invitations, alarms, FastAPI WebSocket.
+- `backend/app/auth.py`: ES256/RS256 JWKS verifier and DB-backed tenant/factory scope; live signing key unverified.
+- `backend/worker.py`, `gateway/core.py`: MQTT worker, signed ACK, durable SQLite queue and HTTP/MQTT delivery. Unit/mock only.
+- `frontend/src/main.tsx`, `supabase.ts`, `LoginScreen.tsx`: demo dashboard/cloud auth UI. Not connected to a verified cloud API deployment; demo IDs/labels remain in UI.
+- New detailed handoff/report/checklist: `docs/PHASE2_1_TECHNICAL_REPORT.md`; see also `docs/SUPABASE_SETUP.md`, `docs/DATABASE_SCHEMA.md`, `docs/GATEWAY_SETUP.md`, `docs/CAPACITY_AND_COST.md`.
 
-- `.venv/bin/pytest -q`: **21 passed**, one Starlette/AnyIO `BlockingPortal` deprecation warning.
-- `python -m compileall -q backend gateway tests`: passed.
-- `git diff --check`: passed at last check (re-run after docs/final edits).
-- Fresh SQLite `alembic upgrade head` and `alembic check`: passed; parity output `No new upgrade operations detected`.
-- PostgreSQL-dialect offline SQL generated for the core, RLS/grants, and Phase 2.1 integrity revisions. This is **not** live PostgreSQL execution.
-- No local Docker/PostgreSQL/Mosquitto/Windows runtime evidence is available. No live MQTT TLS/ACL E2E, real PLC, Windows install/run, API deployment, or browser-to-Supabase login was performed.
+## Critical next actions
 
-## Supabase project observation and action
+1. `git status`, `git diff --check`, inspect exact doc diff; commit/push only current feature branch; query CI for current pushed SHA and PR status.
+2. Do not repeat migrations on current target: they are applied. For any mutation, reconfirm project ref, history/schema, backup/restore and no-data-loss preflight.
+3. Obtain owner-approved exact Auth callback and disposable test admin/user flow; use secret manager for backend runtime and migration credentials. Test real invitation/login/reset/refresh/logout/TOTP/AAL2, JWKS valid and negative cases, PostgREST and API RLS, revoked membership.
+4. Provision isolated authenticated TLS broker with topic ACL; run OPC UA simulator→Gateway→worker→Supabase→API/WebSocket and correlate source time/message ID/receipt/telemetry/snapshot/ACK. Then test outage, duplicate, crash and queue drain with recorded counts.
+5. Test PostgreSQL alarm persistence, then capacity/backup/latency. Only after these gates proceed to desktop Gateway/Windows service/build and actual Windows validation.
+6. Reassess frontend chunking and AnyIO deprecation without unreviewed dependency churn.
 
-The only in-scope project was re-confirmed by `list_projects` and `get_project` as ref `dycumykhciwzplyiqftz`, name `ERP-SON`, region `ap-northeast-1` (Tokyo), PostgreSQL 17.12, project status `ACTIVE_HEALTHY`. Before schema work, its migration list and public table inventory were empty. DB/Auth/REST/Realtime service health reported healthy, but Realtime metadata said `db_connected:false` and `replication_connected:false`; retain FastAPI WebSocket rather than assuming Supabase Realtime is used.
+## Safety and truthfulness
 
-Auth was read, then **only `disable_signup` was changed to `true`** to enforce invite-only signup. Email remains enabled, auto-confirm remains disabled, TOTP enroll/verify are enabled, current `site_url` remains `http://localhost:3000`, and redirect allowlist remains empty. No production domain was invented. Invite redirect/email delivery is not production-ready until the owner supplies an approved deployed URL and configures the allowlist.
-
-The first core migration attempt rolled back because PostgreSQL rejected the missing unique target required by the existing `tags` composite FK. The pushed initial revision now has the minimal `uq_tags_tenant_id` repair; follow-up `91485b87d171` conditionally ensures it for already-stamped DBs. After re-confirming the exact ref, three migrations were successfully applied: `phase2_core_schema_repaired`, `phase2_rls_grants`, and `phase2_1_integrity_receipt_binding`. Verification found 30 public tables (29 app + Alembic), Alembic head `91485b87d171`, RLS on all 29 app tables, 12 SELECT policies, only 12 authenticated SELECT table grants (none for anon), expected composite FKs, and a NOT NULL 64-char receipt hash. A two-tenant synthetic `authenticated`-role RLS test with a simulated subject claim passed inside a transaction; rollback and follow-up read confirmed zero test rows. This is not a real signed JWT/PostgREST/API test. No persistent synthetic records, secrets, credentials, or Auth user invites were added. Auth `disable_signup=true` is the other live change. Reconfirm project ref before every further remote mutation.
-
-## Immediate next actions
-
-1. Inspect `git status`, review the complete diff (especially auth/invite and MQTT ACK code), scan for secrets, and complete the Phase 2.1 docs.
-2. Re-run pytest, compileall, SQLite Alembic upgrade/check, PostgreSQL offline SQL generation, `git diff --check`, and secret-pattern scan.
-3. Re-check the applied migration history and live grants/constraints read-only. Continue with real Supabase invited-user/JWKS/AAL2 and app/API tests only after the owner supplies the actual callback URL and first-admin procedure. Keep test data transient/synthetic and rollback-clean.
-4. Re-check CI/PR status after the latest push. `gh pr list` is empty. CI run `47647200841` passed for implementation SHA `7b9751b` and run `47647250831` passed for docs-only SHA `c7de719`; later branch commits are documentation-only.
-5. Continue broker/TLS/ACL E2E, live PostgreSQL/RLS/Auth tests, latency/load/retention/backup design, and Windows build/run separately as dependencies permit.
-
-See [`PHASE2_1_TECHNICAL_REPORT.md`](PHASE2_1_TECHNICAL_REPORT.md) for detailed implementation, evidence, limits, and deployment status.
+No test data is currently persisted remotely. Never label simulator values as factory measurements. Report local, mock, remote metadata, integration and production verification separately. Preserve read-only PLC boundary. Do not use real plant network/broker until approved isolation and safety review.

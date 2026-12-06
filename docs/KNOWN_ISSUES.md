@@ -1,35 +1,34 @@
-# Known issues and unverified areas
+# Known issues, constraints and unverified areas
 
-**Updated:** 2026-12-05 (UTC)
+**Updated:** 2026-12-05 UTC. This file records actual evidence; no item below should be treated as production sign-off.
 
-## Database and migration history
+## Schema and live database
 
-- Phase 2.1 changes are in follow-up revision `91485b87d171`. A live Supabase migration attempt failed because the original `tag_mappings` composite FK targeted a non-unique tag key; the connector rolled it back before schema/history changes. The initial revision now has a minimal missing unique key repair, and the follow-up conditionally handles databases stamped at the old revision. Other environments must be inspected because the initial revision was already pushed.
-- The intended Supabase project `dycumykhciwzplyiqftz` initially had no public application tables or migration history. Corrected core/RLS/integrity migrations are now applied; remote Alembic head is `91485b87d171`, 29 app tables have RLS, and 12 SELECT policies were verified. No user data or persistent synthetic fixtures exist.
-- Migration preflight fails closed for existing notification, alarm-ack, maintenance, PLC-device, or batch/order references that are inconsistent with tenant/factory scope. No data is deleted or repaired automatically.
-- Legacy receipt IDs that lack a verifiable payload hash get an explicit sentinel and cannot be acknowledged as exact duplicate payloads until reconciled.
-- Phase 2.1 migration is forward-only; do not run an unreviewed downgrade. A verified backup/restore process or reviewed forward fix is required.
-- No retention/partitioning policy, PITR/backup restore test, immutable audit retention, capacity benchmark, or production DB monitoring has been completed.
+- Supabase target `dycumykhciwzplyiqftz` is at PostgreSQL 17.12/Alembic `91485b87d171`; three reviewed migrations are applied. Initial revision has a unique-key repair after a first attempt failed and rolled back. Inspect all other environments because that revision file changed after it was pushed.
+- Latest read-only metadata found 29 app tables, 50 foreign keys, 73 indexes, all app tables RLS-enabled, 12 SELECT policies, 12 authenticated SELECT grants, and no anon table grants. This metadata does not prove API/JWT execution.
+- Migrations fail closed for mismatched rows; no auto-repair/deletion. The integrity migration is forward-only. Verified backup/restore has not been tested.
+- Runtime database role least privilege, pool sizing, retention/partitioning, PITR/restore, and production monitoring are not implemented/verified.
 
-## Auth, tenant scope, and RLS
+## Authentication and tenant security
 
-- Supabase Auth self-signup is now disabled on the verified ERP-SON project. Email remains enabled, auto-confirm disabled, TOTP enroll/verify available. The project site URL is still `http://localhost:3000` and redirect allowlist is empty; a real deployed invite callback must be supplied and explicitly allowlisted before user invitations can work in production.
-- The Auth invite/provision/accept endpoints are coded but not exercised against live Supabase Auth. No service-role key was set/read, and no test user was invited.
-- A first platform administrator still needs a reviewed, auditable provisioning procedure. No remote profile, tenant, factory, or role records were created.
-- Privileged provisioning routes check signed JWT AAL2 in cloud mode. TOTP capability being enabled does not prove that all users have MFA or that platform-level MFA policy is enforced.
-- RLS/grants are applied and metadata-verified. A synthetic transactional test switched to PostgreSQL role `authenticated`, set a simulated subject claim, verified two-tenant isolation and rolled back all fixtures. Real signed JWT, PostgREST client and API connection tests remain pending. Backend authorization remains required because direct API database connections do not automatically apply user JWT RLS.
-- Realtime reports top-level healthy but its health metadata says `db_connected:false` and `replication_connected:false`. FastAPI WebSocket remains the app’s realtime channel unless architecture changes.
+- Signup is disabled on the confirmed project; email is enabled; auto-confirm disabled; TOTP enroll/verify configured. No user/invite/login/MFA test was done.
+- Site URL is `http://localhost:3000`, redirect allowlist empty. Vite dev address is `http://localhost:5173`; reset callback is `/reset-password`. Neither actual app callback nor any production origin is verified in Supabase configuration.
+- JWT code uses project JWKS and validates asymmetric signatures/claims, but actual project signing algorithm and live JWKS/token acceptance/negative cases remain untested. Local tests use a generated mock key.
+- Transactional synthetic two-tenant SQL isolation ran with role `authenticated` and simulated subject claim, then rolled back. Real signed JWT, PostgREST and API RLS tests remain open. Backend tenant authorization must remain enforced because direct PostgreSQL API connections do not automatically inherit end-user RLS.
+- No first platform-admin provisioning process has been executed. Invite endpoint can call server-only Auth admin APIs but needs approved callback and secret-managed configuration.
 
-## MQTT, telemetry, alarms, and gateway
+## Telemetry, broker and alarms
 
-- Signed ACK/receipt checks have local unit tests only. Real MQTT TLS verification, credentials, per-gateway topic ACLs, QoS retry behavior, database/network outage tests, and queue recovery have not been exercised.
-- Demo MQTT config is not production-ready. Production requires authenticated TLS broker, strict topic ACL, allowlisted gateways, per-gateway HMAC secrets, rotation and secure storage.
-- Alarm events are generated only from selected boolean telemetry keys (`alarm_active`, `fault`, `*_alarm`). Generic configured threshold rules, concurrency/race handling, notification delivery, severity policy, and retention are not complete.
-- Telemetry size, tenant/gateway/machine identity, production simulation and payload-bound dedupe checks are implemented locally; rate limits, replay-window policy, long-term storage sizing, and production load remain unmeasured.
+- Remote telemetry/receipt/latest tables are empty (zero estimated rows). No correlated simulator→gateway→API→Supabase→dashboard record or application ACK is available.
+- Signed receipt-bound MQTT ACK is unit-tested only. No actual broker TLS, authentication, topic ACL, QoS retry, ACK spoof, network failure, DB outage or queue restart was tested.
+- No 10-minute outage test or queue metrics. Do not report zero loss, duplicate count or drain time as measured.
+- Alarm code uses selected boolean tag keys; no live PostgreSQL persistence/restart/concurrency/late-quality test, generic rule engine, notification delivery or retention.
 
-## Deployment and safety
+## Runtime, UI and desktop
 
-- No real PLC/Siemens/plant test or Windows executable build/install/service test occurred. Keep PLC nodes read-only and use site-approved tag mappings/network segmentation.
-- No Docker Compose environment was run in this work. Earlier Phase 2 frontend build evidence is not a Phase 2.1 rerun.
-- Tokyo (`ap-northeast-1`) is the existing project region. There is no Turkey-to-region latency benchmark or legal/data-residency assessment; no region change or new project is authorized by this report.
-- No cloud deployment, CI run covering Phase 2.1, PR, release, or production readiness is claimed.
+- Docker/Mosquitto/PostgreSQL CLI are not installed in this environment; Compose was not run.
+- Frontend production build passes but emits >500 kB chunk warning (576.36 kB minified, 165.52 kB gzip); no route/lazy optimization has been done. Simulator/dashboard labels include demo data.
+- Starlette emits upstream AnyIO `BlockingPortal` deprecation warning. The 21 tests pass; dependency upgrade was not attempted.
+- No Gateway desktop UI, Windows Service, IPC/control plane, EXE, installer, Windows run, or PLC test exists. Python terminal/core is not the requested deployable Windows application.
+- Tokyo region remains. No Turkey-factory latency measurement, legal/data residency decision or European comparison exists; no new project or region move occurred.
+- No production deployment, PR, release or artifact is claimed. CI passes exist for prior commits; latest docs follow-up has to be checked separately.

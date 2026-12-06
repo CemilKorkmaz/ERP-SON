@@ -1,29 +1,33 @@
-# Mimari — Phase 2 kapsamı
+# ERP-SON architecture — Phase 2.1 implementation and evidence
 
-## Veri ve uygulama akışı
+## Intended data flow
 
-1. PLC ile gateway arasındaki tek veri toplama yönü OPC UA read'dir. Node ID'ler konfigüre edilir; gerçek PLC adresleri/etiketleri veya tarifler varsayılmaz.
-2. Gateway ölçümleri yerel SQLite WAL/full-sync kuyruğuna yazar. HTTP veya MQTT QoS 1 ile iletir; kuyruktan yalnız uygulama ACK'si (backend DB commit sonrası) geldiğinde siler. Aynı message ID yeniden gelirse receipt/unique key ile idempotent kabul edilir.
-3. API `DATABASE_URL` üzerinden SQLite/PostgreSQL kullanır. SQLAlchemy modelleri `backend/app/models.py`, canonical history Alembic `backend/alembic` altındadır. Pushed initial revision `fbaabff3dbfd` has a minimal `uq_tags_tenant_id` repair found by a rolled-back live PostgreSQL attempt; tenant-integrity/receipt-binding changes are in follow-up `91485b87d171` after `769f6b8ac412`. Inspect every deployed DB because the pushed revision changed. Existing legacy telemetry is not automatically imported into the current tenant-scoped table. Compose `migrate` service runs `alembic upgrade head`.
-4. MQTT worker `v1/{tenant}/{factory}/{gateway}/telemetry` abone olur; strict allowlist/topic/payload identity checks and transaction persistence run before signed HMAC `.../ingestion-ack`. Exact duplicate receipts get signed duplicate ACKs; mismatched or unverified legacy receipt IDs are not ACKed. Gateway validates ACK topic, tenant/factory/gateway, message ID, accepted flag and signature against its pending SQLite queue before deletion. This is unit-tested only; real broker/TLS/ACL/DB E2E remains unverified.
-5. API canlı WebSocket'i yalnız ilgili tenant/fabrika kapsamındaki doğrulanmış kullanıcıya yayınlar; MQTT ACK listener, DB'de mevcut kayıtla eşleşen ACK'leri yayınlar.
-6. React dashboard yerel/demo modda demo token kullanır; cloud modda Supabase session (publishable key) ile giriş, MFA challenge ve bearer token sağlar.
+`Read-only PLC or OPC UA Simulator → OPC UA Gateway → durable SQLite queue → HTTP commit-ACK or MQTT QoS 1 → FastAPI / ingestion worker → PostgreSQL → REST/FastAPI WebSocket → React UI`.
 
-## Güvenlik sınırları
-- Tenant, rol ve fabrika erişim kararları backend `UserContext` üzerinden; frontend filtrelemesi güvenlik sınırı değildir.
-- Supabase JWT yalnız ES256/RS256, JWKS `kid`, issuer, audience, expiry/iat/sub doğrulaması sonrası kabul edilir. Uygulama profili, aktif tenant üyeliği ve fabrika erişimi DB'den yüklenir. JWT'nin imzası tek başına müşteri yetkisi değildir.
-- PostgreSQL direct connection does not automatically enforce end-user RLS. Revision `769f6b8ac412` is applied to the intended Supabase project; all app tables have RLS and 12 SELECT policies. A simulated authenticated-role SQL isolation test passed and rolled back; real signed JWT/PostgREST behavior remains untested. Backend authorization remains mandatory.
-- Gateway credential veritabanında SHA-256 hash olarak tutulur; HTTP token rotation/secret manager setup remains operational work. MQTT production requires TLS, credentials, strict broker topic ACL, allowlisting and per-gateway ACK secrets.
-- PLC output/write/control API bulunmaz. Alarm ACK yalnız yazılım kaydıdır, fiziksel alarmı resetlemez.
-- Simülatör senaryo kontrolü sadece local/demo ortamına ait olmalıdır; gerçek PLC'ye yönlendirilmemeli ve üretim ağına/İnternet'e açılmamalıdır.
+- Simulator exposes deterministic sample machines/nodes; real PLC endpoint/node map and certificates remain site-specific.
+- Gateway core in `gateway/core.py` polls configured nodes and stores messages locally. HTTP route is used by fast demo; MQTT worker/gateway ACK code exists for broker profile.
+- `backend/app/main.py::persist_sync` validates tenant/factory/gateway/machine binding and persists telemetry, receipt, snapshot and alarm changes transactionally. Identical ID/payload can be idempotent; changed identity/payload must not be acknowledged.
+- MQTT worker accepts strict gateway/topic identity and publishes HMAC-signed application ACK after persistence. Gateway removes a queued row only after validating pending message, identity, accepted status and signature.
+- React uses relative `/api` and WebSocket URLs. Vite development proxy forwards API to local FastAPI and simulator requests to local simulator.
 
-## Veri modeli özeti
-29 çekirdek tablo; tenant, profile, role/permission/membership/factory access, factory/production line, gateway, PLC device, machine, tag/tag mapping, telemetry/receipt/latest snapshot, status history, alarm rule/event/ack, enerji, production order/batch, maintenance order/record, notification, audit, gateway health. Birçok ilişki composite tenant/factory FK ile çapraz tenant/fabrika referansını engeller. Cascade davranışı bağımlı operasyon/telemetri kayıtlarında veri saklama gereksinimine göre tekrar gözden geçirilmelidir; production retention/backups henüz tasarlanmadı.
+## Evidence distinction
 
-## Çalıştırma topolojileri
-- Yerel demo: SQLite API + Vite + OPC UA simulator; `start-demo.sh`/`start-demo.ps1` korunur.
-- Compose demo: Postgres, Mosquitto demo, API, ingestion worker, simulator, frontend. Demo parola/token ve anonim broker üretime uygun değildir. Migration servisi API öncesinde başlar.
-- Cloud: `APP_ENV=production`, Supabase URL/JWT issuer/audience, PostgreSQL `DATABASE_URL`, broker TLS/ACL and managed secret injection are required. Intended project ref `dycumykhciwzplyiqftz` is in Tokyo. Auth self-signup was disabled remotely after ref confirmation; core/RLS/integrity migrations are applied, with no persistent test rows, user invite, or secret. Site URL is still localhost and redirect allowlist empty.
+The local regression suite, SQLite migration checks and Vite build passed. Supabase migrations are already applied to the authorized project and current schema metadata has been read-only verified. A synthetic database role/claim RLS test passed transactionally and rolled back. This does **not** prove the complete data flow. Supabase telemetry tables currently contain no test/real telemetry rows. No real project token, PostgREST session, API cloud deployment, MQTT broker, offline outage, Windows service or PLC test has been performed.
 
-## Açık mimari riskleri
-Gerçek PostgreSQL/Compose/RLS/Auth invite integration has not been run. Backend invite/accept and privileged AAL2 code exists but is not live-tested; a first platform-admin provisioning procedure and actual deployed invite redirect remain open. MQTT worker broker TLS/topic ACL behavior is unmeasured. Simulator isolation, retention, backups, capacity and deployment controls require separate proof.
+## Persistence and security
+
+SQLAlchemy models are in `backend/app/models.py`; canonical migration history is Alembic under `backend/alembic`. `public` currently has 29 app tables; RLS enabled on all 29 with 12 policies; 50 FKs and 73 public indexes observed. Backend API queries use a server database connection and must enforce tenant/factory access independently; a direct connection does not automatically run as the end-user's JWT role.
+
+Cloud JWT code accepts asymmetric ES256/RS256 with JWKS, key ID and issuer/audience/time checks. Context loads profile, active membership and factory grants from DB. Local tests use mock keys. Supabase invite/AAL2 code exists but is not live tested.
+
+## Realtime, Auth and operations
+
+The application transport is FastAPI WebSocket. Supabase Realtime is not required by the current design; platform metadata showed `db_connected=false` and `replication_connected=false` despite top-level health. Do not enable replication or replace WebSocket without an architectural need/test. Supabase Auth signup is disabled; the current configured URL is localhost:3000, while Vite uses localhost:5173 and reset path `/reset-password`; callback remains unconfigured. No app file Storage workflow or bucket policy has been set up.
+
+## Deployment topology
+
+Supabase DB/Auth do not host continuous FastAPI, MQTT broker, or ingestion worker automatically. Production topology requires separate frontend host, API, worker, authenticated TLS broker, reverse proxy, secret manager, monitoring and tested backup/restore. Compose describes a local demo only and was not run because Docker is absent. For full project status, see `docs/PHASE2_1_TECHNICAL_REPORT.md`.
+
+## Safety and scope
+
+No PLC write/control/reset/physical output or safety bypass is included. Simulator controls must stay isolated to simulation. Real PLC endpoints must stay segmented and off public internet. MES, maintenance, inventory and Storage modules are not the current reliability priority.

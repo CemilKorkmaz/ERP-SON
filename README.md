@@ -39,11 +39,11 @@ cp .env.example .env
 docker compose up --build
 ```
 
-Compose MQTT anonim ayarı yalnızca host loopback'e map edilmiş izole demo içindir. MQTT Gateway'i Compose profilinde açmak için `gateway/config.example.json` dosyasını `transport=mqtt`, `mqtt_host=127.0.0.1` ile kullanıp Gateway'i host'ta başlatın. Compose backend şemayı başlangıçta oluşturur; Alembic migration henüz eklenmedi. Yerel script profili broker gerektirmeyen HTTP aktarımını kullanır. Canlı sistemde TLS, broker kullanıcı/sertifika kimliği ve tenant topic ACL zorunludur.
+Compose PostgreSQL, demo Mosquitto, FastAPI, ingestion worker, simulator ve frontend servislerini tanımlar; `migrate` one-shot servisi Alembic `upgrade head` çalıştırır. Bu Compose profili bu oturumda çalıştırılmadı (Docker CLI mevcut değildi). Mosquitto anonymous yapılandırması yalnız loopback'e map edilmiş izole demo içindir. MQTT Gateway'i local profilde açmak için `gateway/config.example.json` dosyasını `transport=mqtt`, `mqtt_host=127.0.0.1` ile kullanıp Gateway'i host'ta başlatın. Yerel script profili broker gerektirmeyen HTTP aktarımını kullanır. Canlı sistemde TLS, broker kullanıcı/sertifika kimliği ve tenant topic ACL zorunludur.
 
 ## Demo kullanıcıları ve güvenlik sınırı
 
-Demo erişim belirteçleri README'yi kolaylaştırmak için gösterilmiştir; gerçek parola/kimlik doğrulama yerine geçmez. Üretim kurulumu öncesi OIDC/MFA, veritabanı RLS, tenant ve fabrika bazlı erişim matrisi, secret vault, TLS, broker ACL, rate limit ve audit kayıtları uygulanmalıdır. Fiziksel PLC yazma endpoint'i yoktur. Simulator kontrol endpoint'leri yalnızca test içindir; üretimde `SIM_CONTROL_ENABLED=false` ile kapatılmalıdır. PLC doğrudan internete açılmaz.
+Demo erişim belirteçleri README'yi kolaylaştırmak için gösterilmiştir; gerçek parola/kimlik doğrulama yerine geçmez. Bu branch'in hedef Supabase projesinde invite-only Auth ve PostgreSQL RLS/grants migration'ları uygulanmıştır; gerçek imzalı JWT/PostgREST/API akışı henüz kanıtlanmamıştır. Üretim kurulumu öncesi canlı Auth/MFA/JWT, tenant/fabrika yetki testleri, secret vault, TLS, broker ACL, rate limit, audit ve backup/restore doğrulanmalıdır. Fiziksel PLC yazma endpoint'i yoktur. Simulator kontrol endpoint'leri yalnızca test içindir; üretimde `SIM_CONTROL_ENABLED=false` ile kapatılmalıdır. PLC doğrudan internete açılmaz.
 
 ## Mimari ve dokümantasyon
 

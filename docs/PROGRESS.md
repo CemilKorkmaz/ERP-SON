@@ -1,46 +1,52 @@
-# Phase 2.1 progress status
+# Phase 2.1 progress — verified status
 
-**Updated:** 2026-12-05 (UTC)
-**Repo/branch:** `CemilKorkmaz/ERP-SON` / `arena/4f3d5417-erp-son`
-This status is specific to the existing repository and branch. Do not infer deployment readiness from a passing local suite.
+**Updated:** 2026-12-05 UTC
+**Repository/branch:** `CemilKorkmaz/ERP-SON` / `arena/4f3d5417-erp-son`
 
-## Implemented in the repository
+This is not a production-readiness declaration. Evidence levels are kept distinct.
 
-- Retained SQLAlchemy's 29-table application model and made Alembic the canonical schema history. The pushed initial revision `fbaabff3dbfd` has a minimal repair adding `uq_tags_tenant_id`: a first PostgreSQL migration attempt was rolled back because `tag_mappings` referenced non-unique `(tags.tenant_id, tags.id)`. Follow-up revisions `769f6b8ac412` (PostgreSQL RLS/grants) and `91485b87d171` (tenant integrity and receipt binding, including conditional key addition for already-stamped DBs) extend the history. Inspect all deployed environments because the initial revision changed after push.
-- Added composite tenant/factory FKs and indexes for notification membership, alarm acknowledgements, maintenance records, PLC devices, and production-order batches. Migration preflight aborts on existing mismatched rows without deleting or rewriting them.
-- Added payload-hash-bound telemetry receipts, fail-closed legacy receipt sentinel handling, idempotency identity/payload checks, 64 KiB values limit, production simulation rejection, and active tenant/factory/gateway/machine consistency checks.
-- Kept persistence of telemetry, receipt, latest snapshot, and alarm edges atomic; out-of-order source timestamps do not overwrite a newer snapshot.
-- Added HMAC-SHA256 identity-bound MQTT acknowledgements. Gateway removes only a currently pending row after verifying topic, identity, accepted status, and signature. Production startup requires TLS/credentials/allowlist and per-gateway ACK secrets.
-- Added Supabase Auth invite/accept backend path, pending membership context, and cloud AAL2 checks for privileged provisioning actions. Server role key is a placeholder only and must never be exposed to the browser.
-- Added/generated PostgreSQL SQL snapshots under `infrastructure/supabase/migrations/` from the Alembic history.
-- Preserved the monitoring-only/read-only PLC boundary. Alarm ACK is an application audit record and does not reset physical equipment.
+## Implemented and pushed
 
-## Local verification completed
+- Alembic schema revisions for PostgreSQL RLS/grants and tenant/factory/receipt integrity; canonical history remains `backend/alembic`.
+- Receipt payload identity, duplicate conflict rules, commit-transaction telemetry/latest/alarm persistence, strict MQTT topic identity and signed application ACK code.
+- Supabase invite/accept and asymmetric JWT/JWKS/AAL2 code path.
+- Frontend Supabase login/reset/MFA UI path; no real Auth session proof.
+- Read-only PLC boundary preserved.
+- Main code commit: `d90ae09`; subsequent documentation/status commits are on the same feature branch.
 
-- `.venv/bin/pytest -q`: **21 passed**, 1 Starlette/AnyIO deprecation warning.
+## Fresh checks in this continuation
+
+- `.venv/bin/pytest -q`: 21 passed, one Starlette/AnyIO deprecation warning.
 - `python -m compileall -q backend gateway tests`: passed.
-- Fresh SQLite `alembic upgrade head` and `alembic check`: passed; `No new upgrade operations detected`.
-- PostgreSQL dialect offline SQL generation: passed for core, RLS/grants, and Phase 2.1 integrity revisions.
-- Offline SQL generation is not live PostgreSQL execution. Unit tests and fakes are not a real MQTT broker/TLS/ACL E2E.
+- Fresh disposable SQLite `alembic upgrade head` then `alembic check`: passed, no model drift.
+- `npm run build` in `frontend/`: passed; 576.36 kB minified JS, 165.52 kB gzip, warning above 500 kB.
+- Secret-pattern and migration destructive-token scans: no hit; only tracked environment file is `.env.example`.
+- Docker/Mosquitto/PostgreSQL local executables not present in environment; no live Compose test.
 
-## Supabase / cloud status
+## Live Supabase observation
 
-The intended project was re-confirmed as ref `dycumykhciwzplyiqftz` (`ERP-SON`, `ap-northeast-1`, PostgreSQL 17.12). Before remote schema work its public application schema and migration history were empty. DB/Auth/REST/Realtime reported top-level healthy, but Realtime metadata showed `db_connected:false` and `replication_connected:false`.
+The latest `list_projects` response confirmed exact target ref `dycumykhciwzplyiqftz`, name ERP-SON, Tokyo `ap-northeast-1`, PostgreSQL 17.12, `ACTIVE_HEALTHY`. No write was made in this continuation. Read-only query confirmed Alembic head `91485b87d171`, migrations `phase2_core_schema_repaired`, `phase2_rls_grants`, `phase2_1_integrity_receipt_binding`, 29 application tables, 50 FKs, 73 public indexes, 29 RLS-enabled tables, 12 policies, 12 authenticated SELECT grants and 0 anon table grants. Estimated app rows and telemetry rows are zero. DB system health was healthy; Realtime health metadata says `db_connected=false`, `replication_connected=false`.
 
-After confirming exact ref, Auth `disable_signup` was changed to `true` (invite-only). Email remains on, auto-confirm off, TOTP enrollment/verification enabled, site URL `http://localhost:3000`, redirect allowlist empty; no production URL was invented. The initial migration attempt was rolled back after a missing tag unique key was detected. Three corrected migrations then succeeded: core (`phase2_core_schema_repaired`), RLS/grants (`phase2_rls_grants`), and integrity (`phase2_1_integrity_receipt_binding`). Remote Alembic head is `91485b87d171`; 30 public tables, 29/29 app tables RLS-enabled, 12 SELECT policies, expected composite constraints. Synthetic two-tenant authenticated-role RLS check passed inside a rolled-back transaction; read-back confirmed no fixtures remain. No persistent synthetic records, service-role secret, Auth user/invite, or database credential was added.
+Earlier completed work applied those migrations and changed Auth `disable_signup=true` after exact ref confirmation. A synthetic two-tenant transaction using PostgreSQL `authenticated` role and simulated JWT subject claim passed and rolled back. These are not real JWT, PostgREST, application API, Auth invitation or telemetry E2E tests.
 
-## Not verified / not complete
+## Not complete
 
-- Live migration now applied; however real signed JWT/PostgREST access, Supabase Auth invite/email callback/JWKS flow, production backend authorization, and full RLS via an actual Supabase session remain untested. A synthetic role/claim SQL test is not a real user session.
-- Real MQTT broker with TLS/auth/topic ACL, QoS retry, offline recovery, DB/network outage, and end-to-end application ACK/queue deletion.
-- Windows executable/service build and actual Windows install/run; real PLC polling/read-only commissioning.
-- API/UI/database load targets, retention/partitioning, backup/restore/PITR, capacity, deployment and DR runbooks.
-- No Phase 2.1 PR, release, CI result, application deployment, or production result is claimed.
+- Live Auth invitation, login, password reset, refresh/logout, TOTP and signed JWT/JWKS.
+- Real Data API/PostgREST RLS negative tests and production backend tenant revocation.
+- Simulator/Gateway → Supabase receipt/telemetry/snapshot/UI and ACK correlation.
+- Real MQTT TLS/auth/topic ACL, broker/DB outage, commit-before-ACK crash, measured offline/10-minute recovery.
+- Persistent alarm lifecycle against remote PostgreSQL.
+- Windows desktop/service/EXE/installer or any real PLC test.
+- Backup restore, capacity/load/latency, retention and production deployment.
 
-## Next work
+## GitHub
 
-1. Reconfirm CI/PR state for latest branch head. CI `47647200841` passed for implementation SHA `7b9751b` and `47647250831` passed for docs-only SHA `c7de719`; later commits are documentation-only. No PR was open at last check.
-2. Re-check applied remote history/schema read-only; any future remote mutation requires exact ref confirmation, backup/preflight review, and no destructive SQL.
-3. Test real Supabase invite/JWT/JWKS/AAL2 and PostgREST user-scoped RLS after the owner supplies actual callback and first-admin provisioning details; preserve backend authorization.
-4. Establish real broker/TLS/ACL and Windows build infrastructure; report each level of test evidence separately.
-5. Measure Turkey-to-region latency and validate data residency before considering Tokyo vs Europe. Do not create a project or move region without separate approval.
+At start of this continuation, worktree was clean and `HEAD` equalled origin at `b96cd4f`. Prior visible CI passes: `47647200841` for `7b9751b`, `47647250831` for `c7de719`, `47647290415` for `e7bc036`. No PR was open at the last check. The later documentation changes from this continuation still require commit/push/CI check before asserting delivery status.
+
+## Next gates
+
+1. Commit/push reviewed documentation and inspect CI for resulting HEAD.
+2. With owner-approved callback and secret-managed runtime role: real Auth/JWKS/AAL2/PostgREST and API multi-tenant tests.
+3. Provision an isolated authenticated TLS broker with gateway ACL; then test HTTP and MQTT commit→receipt→snapshot→ACK and retries.
+4. Measure outage, duplicate, loss, delay and queue-drain metrics before deciding Windows Gateway design/build.
+5. Test alarm persistence, backup/restore, latency/capacity, and approved Turkey-vs-Europe decision.

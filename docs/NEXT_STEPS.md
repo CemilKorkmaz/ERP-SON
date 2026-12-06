@@ -1,35 +1,30 @@
-# Phase 2.1 next steps
+# Next steps — Phase 2.1 completion gates
 
-Updated 2026-12-05 (UTC). Continue on `arena/4f3d5417-erp-son` only.
+Continue on `arena/4f3d5417-erp-son` only. Do not call Phase 2 complete until integration and resilience evidence exists.
 
-## Immediate — repository quality and delivery
+## Immediate repo delivery
 
-1. Review complete committed diff, migration snapshots, invitation/AAL2 code, MQTT ACK changes, and verify no real secret is present.
-2. Run pytest, compileall, SQLite Alembic upgrade/check, PostgreSQL offline SQL generation, and `git diff --check` again after the final edits.
-3. Verify latest CI/PR state. CI run `47647200841` passed for implementation SHA `7b9751b` and `47647250831` passed for docs-only SHA `c7de719`; later commits are documentation-only. No PR existed at last check.
+1. Inspect `git status`, review report/docs changes, and run `git diff --check`.
+2. Commit on current branch, push only to `origin/arena/4f3d5417-erp-son`, then verify remote HEAD, CI for that exact SHA, PR list and worktree.
+3. Do not state that newest docs commit passed CI until the run is visible and successful.
 
-## Database/auth rollout — exact project and non-destructive plan
+## Auth/JWT/tenant RLS — use authorized test setup
 
-1. Immediately before each remote write, list projects and verify target ref exactly `dycumykhciwzplyiqftz`. Do not use another project.
-2. Re-read migration history, public schema, roles/grants and Auth settings. Three migrations are applied on `ERP-SON`; Alembic head is `91485b87d171`, all app tables have RLS, and Auth signup is disabled.
-3. Compare applied remote objects to Alembic/generated snapshots and inspect constraint/index definitions. Migration preflight aborts on inconsistent data. Never delete or “clean up” rows automatically; verify backup/recovery before any future production schema change.
-4. Keep Supabase-managed schemas untouched. Reconfirm exact project ref before every future remote mutation.
-5. Configure only the actual approved deployed invitation redirect URL. The current site URL is localhost and allowlist empty; do not invent a domain.
-6. Run Supabase invited-user/JWKS/JWT, membership activation, factory scope, signed-token/PostgREST RLS, AAL2 and revoked-user tests. Provision a first platform administrator by a reviewed, audited method.
+- Target remains `dycumykhciwzplyiqftz`; remote migration history/head already show the expected schema. No migration repeat is needed.
+- Owner supplies exact callback and email delivery config; keep signup off and add only the exact approved URI.
+- Provision an auditable temporary admin/test identity, secret-managed DB runtime credentials and least-privilege role. Test invite/accept/login/reset/refresh/logout/TOTP, AAL2, real JWKS signing algorithm, wrong/expired/foreign token, revocation, PostgREST policies, backend API/WebSocket scopes and privilege escalation negative cases.
+- Never expose secret/service role key to frontend or commit credentials.
 
-## Reliability and integration
+## Telemetry/MQTT/offline
 
-- Extend live PostgreSQL/RLS verification from applied schema and the synthetic `authenticated`-role claim test to a real signed Supabase JWT/PostgREST/API session.
-- Add authenticated TLS MQTT broker with per-gateway users/topic ACLs. Measure QoS duplicates, offline queue durability, retry latency, DB outage behavior, and commit-before-ACK/queue deletion end-to-end.
-- Exercise payload replay/size/rate controls, alarm duplicate/concurrency edges, timestamp ordering, API/WebSocket scopes, and graceful DB/network failure.
-- Benchmark API, database pool, telemetry writes/history, frontend load and WebSocket scale. Set measured SLOs, retention/partitioning, backup/PITR and restore plan.
+- First run HTTP OPC UA simulator→Gateway→FastAPI→Supabase path and correlate OPC source timestamp/quality, gateway ID, receipt, telemetry, snapshot, UI and ACK.
+- Then configure isolated real MQTT TLS/auth/ACL broker and run worker E2E; validate ACK after committed receipt, QoS duplicates and ACK spoof denial.
+- Measure backend/broker/DB outages, restart durability, commit-before-ACK crash, late data/snapshot ordering and at least 10-minute queue/recovery. Record generated/queued/unique/duplicate/lost counts, delay and drain time. No current measurements exist.
+- Test persistent alarms in PostgreSQL: lifecycle, restart, idempotent active state, late samples and BAD/STALE quality behavior.
 
-## Platform and site work
+## Platform and deployment
 
-- Add a repeatable Windows build pipeline and record build vs. install/run separately.
-- Test OPC UA only against approved read-only lab/simulator targets before any site commissioning. No PLC write/control/reset or internet exposure.
-- Measure Turkey-to-region p50/p95 network latency and obtain data-residency guidance before considering Tokyo vs Europe. Do not create a new project or change region without separate approval.
-
-## Completion gates
-
-Do not call Phase 2.1 production-ready until live Postgres/RLS/Auth, real MQTT TLS/ACL/outage E2E, backup/restore, measured capacity, deployment security, and Windows/site evidence have been reviewed and recorded. Keep mocks and local SQLite results clearly labeled.
+- After cloud and broker gates, design Gateway desktop/service/IPC single-writer queue, credential vault, Windows build pipeline and manual installer build. Test actual Windows service/GUI/OPC UA simulator/queue/MQTT/uninstall. No implementation/build currently exists.
+- Review frontend 576.36 kB JS chunk warning for lazy loading without hiding it; diagnose upstream AnyIO deprecation without risky dependency upgrade.
+- Establish backup/restore, retention/partitioning, measured capacity, connection pool and monitoring. Evaluate Turkey→Tokyo/Europe RTT and data-residency requirements; no project creation/region change without approval.
+- Build deployment for frontend, FastAPI, worker and MQTT broker separately from Supabase DB/Auth; seek approval before paid hosting.

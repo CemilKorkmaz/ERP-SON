@@ -1,3 +1,9 @@
+# Current status notice (2026-12-05)
+
+This file is the historical Phase 2 report. For current Phase 2.1 status and evidence, use [the Phase 2.1 technical report](PHASE2_1_TECHNICAL_REPORT.md), which supersedes status claims below. This historical document is retained for context and is not the current delivery status.
+
+---
+
 # Phase 2 teknik durum raporu
 
 > Historical Phase 2 snapshot. Current Phase 2.1 code, Supabase Auth setting, applied schema/RLS state, and test evidence are documented in [`PHASE2_1_TECHNICAL_REPORT.md`](PHASE2_1_TECHNICAL_REPORT.md); this earlier report's read-only/no-migration status is superseded.
