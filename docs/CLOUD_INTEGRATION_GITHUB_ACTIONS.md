@@ -4,21 +4,21 @@
 
 Yeni `.github/workflows/cloud-integration.yml` yalnızca `workflow_dispatch` ile, korumalı `supabase-integration-test` environment'ında çalışır. Normal push ve pull request workflow'ları bu environment'ı kullanmaz ve Supabase secret'larını almaz. Bulut hedefi sabit `dycumykhciwzplyiqftz` project ref'idir; kod başka projeye karşı çalışmayı reddeder.
 
-Bulut işi önce TLS doğrulaması, `erp_runtime` rolü, migration revision ve uygulama şeması için read-only preflight yapar. Bulut yazma seçeneği ayrıca 600 saniyelik doğrudan HTTP/API telemetri benchmark'ıdır; yalnız `phase22-int-tenant-a` içindeki ayrı `phase231-ci-factory-a` / `phase231-ci-gateway-a` ve üç yeni CI machine ID'sine gider. Bunlar bir defa owner'ın açıkça çalıştırdığı `backend/scripts/seed_phase231_ci_fixture.py` ile hazırlanır; mevcut Phase 2.2 Mac factory/gateway/machine kayıtları ve Mac Gateway SQLite kuyruğu kullanılmaz veya değiştirilmez. CI gateway heartbeat'i son 120 saniyede görülürse benchmark yazmadan durur.
+Bulut işi önce TLS doğrulaması, dedicated `erp_cloud_ci_runtime` rolü, migration revision, pg_catalog üzerinden tam şema nesnesi varlığı, role-specific erişim profili, RLS, efektif table grants ve gerekli sequence izinleri için read-only preflight yapar. Şema nesnesi varlığı ile rolün tablo görünürlüğü ayrı denetlenir; sınırlı CI rolüne erişmediği tüm uygulama tabloları için grant verilmez. `erp_runtime` legacy profili tüm app-table SELECT erişimini denetler; `erp_cloud_ci_runtime` ise yalnız fixed CI table/RLS/grant allowlist'ini doğrular. İki ayrı, varsayılanı kapalı write selection vardır: 600 saniyelik doğrudan HTTP/API benchmark'ı ve kısa OPC UA simulator → Gateway → runner-temp SQLite → FastAPI → Supabase E2E. İkisi de yalnız `phase22-int-tenant-a` içindeki ayrı `phase231-ci-factory-a` / `phase231-ci-gateway-a` ve üç yeni CI machine ID'sine gider. Bunlar bir defa owner'ın açıkça çalıştırdığı `backend/scripts/seed_phase231_ci_fixture.py` ile hazırlanır; mevcut Phase 2.2 Mac factory/gateway/machine kayıtları ve Mac Gateway SQLite kuyruğu kullanılmaz veya değiştirilmez. CI gateway heartbeat'i son 120 saniyede görülürse benchmark yazmadan durur.
 
-Bu iş, **OPC UA → Gateway → SQLite → Supabase uçtan uca performans testi değildir**. Doğrudan API benchmark'ı o yolun yerine geçmez; Supabase üzerinde 3,500-history+live fairness, Gateway SQLite restart/connection-interruption queue drain ve gerçek MQTT broker/application ACK henüz çalıştırılmaz. Workflow'un secret kullanmayan yerel regression işi disposable PostgreSQL'de backlog/fairness testlerini, OPC UA simülatörünü, Gateway SQLite restart/ACK ve MQTT ACK logic testlerini çalıştırır; bunlar gerçek bulut/broker sonuçları değildir.
+Doğrudan API benchmark'ı OPC UA/Gateway yolunun yerine geçmez. Ayrı, checkbox ile açıkça seçilen kısa synthetic E2E eklendi; bu üretim PLC veya 600 saniye performans testi değildir. Supabase üzerinde 3,500-history+live fairness, Gateway SQLite restart/connection-interruption queue drain ve gerçek MQTT broker/application ACK bu E2E'de çalıştırılmaz. Workflow'un secret kullanmayan yerel regression işi disposable PostgreSQL'de backlog/fairness testlerini, OPC UA simülatörünü, Gateway SQLite restart/ACK ve MQTT ACK logic testlerini çalıştırır; bunlar gerçek bulut/broker sonuçları değildir.
 
 Playwright seçeneği gerçek Supabase Auth ile Chromium'da sentetik tenant A hesabını açıp ERP ekranının çizildiğini sınar; bu bir render p50/p95 ölçümü değildir. A/B Auth smoke seçeneği gerçek Supabase password-grant/JWT ve tenant izolasyonunu `/api/tenants` üzerinden sınar. Auth kullanıcıları önceden var olmalıdır; workflow kullanıcı oluşturmaz, güncellemez veya silmez.
 
-Rapor JSON/Markdown olarak 14 gün saklanan Actions Artifact'e yüklenir. Yalnız allowlist'teki metrikler yazılır; DSN, CA içeriği, parola, key, JWT, ham servis logu veya ekran görüntüsü Artifact'e konmaz. Herhangi bir bulut testi başarısızsa `failed_tests` ve cleanup sonucu raporlanır. Gateway queue sayıları bu HTTP testinde `null`/ölçülmedi olarak kalır.
+Rapor JSON/Markdown olarak 14 gün saklanan Actions Artifact'e yüklenir. Yalnız allowlist'teki metrikler yazılır; DSN, CA içeriği, parola, key, JWT, ham servis logu veya ekran görüntüsü Artifact'e konmaz. Herhangi bir bulut testi başarısızsa `failed_tests` ve cleanup sonucu raporlanır. Gateway queue sayıları doğrudan HTTP benchmark'ında `null` kalır; yalnız E2E'nin yeni runner-temp SQLite kuyruğu ölçülür.
 
 > Mevcut proje gerçek ERP Supabase projesidir; ayrı bir ücretsiz/ücretli test projesi oluşturulmadı. En güçlü izolasyon ayrı test projesidir. Mevcut projede kullanmak, GitHub runner'a runtime DB erişimi açar ve yalnızca review edilmiş kod + zorunlu environment reviewer onayıyla yapılmalıdır. Bu doküman veya workflow ücretli servis/proje oluşturmaz.
 
 ## Son read-only kurulum kontrolü (cloud run değildir)
 
-Supabase connector ile bu projede salt-okunur katalog kontrolü yapıldı: proje `dycumykhciwzplyiqftz` / `ap-northeast-1`, DB/REST/Auth sağlıklı, PostgreSQL 17, Alembic head `91485b87d171`. Seed'in kullandığı yedi public tablonun şeması mevcut; hepsinde RLS etkin, sahibi `postgres`; `erp_fixture_phase22_scope` mevcut ve `phase22-int-tenant-a` ile tenant B değerlerini kapsıyor. `erp_fixture` ve `erp_runtime` katalog rolleri non-superuser ve non-BYPASSRLS. Seed kodu yalnız sabit CI-A satırlarını hedefler; mevcut satır/credential uyuşmazlığında durur. **Seed çalıştırılmadı**; owner yine de additive etkiyi gözden geçirip bir defa kendisi çalıştırmalıdır.
+Supabase connector ile bu projede salt-okunur katalog kontrolü yapıldı: proje `dycumykhciwzplyiqftz` / `ap-northeast-1`, DB/REST/Auth sağlıklı, PostgreSQL 17, Alembic head `91485b87d171`. Seed'in kullandığı yedi public tablonun şeması mevcut; hepsinde RLS etkin, sahibi `postgres`; `erp_fixture_phase22_scope` mevcut ve tenant A/B sentetik değerlerini kapsıyor. `erp_fixture` ve `erp_runtime` katalog rolleri non-superuser ve non-BYPASSRLS. `erp_runtime` için mevcut `erp_runtime_trusted_backend` policy ve geniş app-table CRUD grant'leri nedeniyle bu role GitHub'tan erişim vermek CI runner'a Phase 2.2 Mac test factory/telemetry'ni de SQL düzeyinde okuma/yazma olanağı verir. Yeni `erp_cloud_ci_runtime` sabit policy'leri bu riski azaltmak için hazırlandı; Supabase'e henüz oluşturulmadı veya bağlanarak test edilmedi. Seed kodu yalnız sabit CI-A IDs'i hedefler; mevcut row/credential mismatch'te durur. **Seed çalıştırılmadı**; owner additive etkiyi gözden geçirip sonra çalıştırmalıdır.
 
-`erp_cloud_ci_cleanup` rolü henüz mevcut değil; workflow'daki 600 saniyelik cloud benchmark için owner'ın ayrı/least-privilege olarak kurması ve effective grants/RLS'yi kontrol etmesi gerekir. Connector'ın read-only SQL oturumu `postgres`/BYPASSRLS olarak çalıştı; bu, GitHub runner'ın `erp_runtime` veya cleanup DSN'iyle bağlantı doğrulaması değildir. GitHub environment/reviewer/branch restrictions ve Actions values API erişim engeli nedeniyle **doğrulanamadı**; var/yok varsaymayın. Bu kontroller Supabase test workflow dispatch'i, seed, Auth login veya benchmark değildir.
+`erp_cloud_ci_runtime` ve `erp_cloud_ci_cleanup` rolleri son katalog kontrolünde mevcut değildi; setup wizard bunları ayrı explicit step'te oluşturabilir. Connector'ın read-only SQL oturumu `postgres`/BYPASSRLS olarak çalıştı; bu, GitHub runner'ın herhangi bir rol DSN'iyle bağlantı doğrulaması değildir. GitHub environment/reviewer/branch restrictions ve Actions values API erişim engeli nedeniyle **doğrulanamadı**; var/yok varsaymayın. Bu kontroller Supabase test workflow dispatch'i, seed, Auth login veya benchmark değildir.
 
 ## GitHub Actions Environment ayarı
 
@@ -27,8 +27,9 @@ Repository → **Settings → Environments → New environment**:
 1. Adı tam olarak `supabase-integration-test` olsun.
 2. Required reviewers'a workflow'u tetikleyen kişiden ayrı, güvenilir bir repository yöneticisi ekleyin; **Prevent self-review** ve admin bypass'ı kapatma seçeneklerini açın (arayüzde mevcutsa). Tek kişilik repository'de tek reviewer kendini onaylayamaz; ikinci yetkili reviewer ayarlanmadan cloud job'ı kullanılabilir kabul etmeyin.
 3. Deployment branches/tags'i **Selected branches** yapıp sadece `arena/4f3d5417-erp-son` ve testler main'e alındıktan sonra gerekiyorsa `main` seçin. Workflow da yalnız bu ref'lerde dispatch kabul eder.
-4. Aşağıdaki test secret'larını ve environment variable'larını bu environment'a girin. Bunları repo-level secrets'a taşımayın.
-5. Ayrıca Repository → Settings → Secrets and variables → Actions → **Variables** altında `ERPSON_CLOUD_TEST_ENABLED=true` ekleyin. Bu değişken kapı anahtarıdır; `true` olmadan cloud job atlanır. Testi kapatmak için değişkeni silin veya `false` yapın.
+4. Aşağıdaki test Secret'larını ve `ERPSON_CLOUD_TEST_ENABLED` dışındaki Variables değerlerini bu environment'a girin. Secret'ları repository-level'a taşımayın; yalnız dispatch kapı değişkeni repository-level'dır.
+5. `ERPSON_CLOUD_TEST_ENABLED=true` değerini Repository → Settings → Secrets and variables → Actions → **Variables** (repository-level) altında tanımlayın. Bu workflow `vars.ERPSON_CLOUD_TEST_ENABLED` değerini cloud job'ın `jobs.<job_id>.if` koşulunda okuyor; GitHub job `if` değerlendirmesinde environment-level vars henüz kullanılabilir olmadığından bu anahtar environment scope'unda çalışmaz. Korumalı environment'ta aynı adlı değişkeni çoğaltmayın. `true` olmadan cloud job atlanır; kapatmak için repository variable'ı silin veya `false` yapın.
+6. E2E write adımı ayrıca Environment variable `ERPSON_CLOUD_OPCUA_E2E_ENABLED=true` ister. İlk read-only preflight aşamasında bunu eklemeyin/`false` bırakın; yalnız CI runtime, fixture ve cleanup role doğrulandıktan sonra E2E kullanırken açın.
 
 Environment reviewer/branch koruması YAML dosyasından kurulamaz; GitHub ayarlarında zorunlu olarak siz etkinleştirmelisiniz. Environment ilk kez var olmadan workflow'u dispatch etmeyin; GitHub environment'ı otomatik açarsa varsayılanı approval'sız olabilir.
 
@@ -41,9 +42,10 @@ Environment reviewer/branch koruması YAML dosyasından kurulamaz; GitHub ayarla
 | **Variable** `ERPSON_CLOUD_TEST_ENABLED` | Repository Settings → Variables; manuel aç/kapat | Bulut job için bağımsız kapı (`true`) | Bulut işi için zorunlu | `ERPSON_CLOUD_TEST_ENABLE=1` | Secret değildir. `true` yapılmadan cloud job atlanır. |
 | **Variable** `ERPSON_EXPECTED_DB_HOST` | Supabase Dashboard → Project → Database/Connect; kullandığınız direct/pooler host'unu aynen alın | DSN host'unun beklenen proje host'u ile eşleşmesini zorunlu kılar | Zorunlu | `ERPSON_EXPECTED_DB_HOST` | Port değil sadece hostname. Yanlış projeyi engeller. |
 | **Variable** `ERPSON_SUPABASE_CA_B64` | Güvendiğiniz Supabase CA PEM dosyasını kendi Mac'inizde base64'e çevirip GitHub'a girin; sertifika gizli anahtar değildir | Runner'da kısa ömürlü `0600` CA dosyası yaratır; DSN'lere `sslmode=verify-full` ekler | Zorunlu | `sslrootcert` dosya yolu / mevcut SSL CA | Maksimum 64 KiB decode boyutu. Özel key değil, CA certificate bundle. Sohbete yapıştırmayın. |
-| **Secret** `ERPSON_CLOUD_RUNTIME_DATABASE_URL` | Aynı Supabase projesinin DB connect bilgisi; yalnız `erp_runtime` DB login'i, PostgreSQL DSN kabul edilir (workflow psycopg v3 sürücüsünü, CA ve SSL ayarını kendi ekler) | FastAPI runtime ve read-only preflight | Zorunlu | `DATABASE_URL` | Yalnız dedicated `erp_runtime` rolü. PostgreSQL `postgres` admin, `service_role`, Supabase Secret Key veya `BYPASSRLS` rolü kullanmayın. Runtime rolü mevcut tasarımda backend için trusted service rolüdür; bu nedenle code review + reviewer gate şarttır. |
-| **Secret**, yalnız benchmark seçilirse `ERPSON_CLOUD_CLEANUP_DATABASE_URL` | Supabase DB; yalnız yeni/dedicated `erp_cloud_ci_cleanup` login rolü | Fixture ön kontrolü ve yalnız run'ın ürettiği ID'leri silmek, snapshot'i koşullu geri almak | Benchmark için zorunlu, diğer modlarda gereksiz | `ERPSON_FIXTURE_DATABASE_URL` (ancak mevcut `erp_fixture` rolü yerine daha dar CI rolü) | `SELECT` sadece 8 sabit sentetik tablo/scope; `DELETE` sadece `telemetry`, `telemetry_ingestion_receipts`; `INSERT/UPDATE/DELETE` sadece `machine_latest_values`. `SUPERUSER`, `BYPASSRLS`, tablo sahipliği, role üyeliği veya başka efektif SELECT/DML yok. Script hepsini test etmeden hiçbir benchmark mesajı göndermez. Aşağıdaki rol kurulumunu ve RLS politikalarını inceleyin. |
-| **Secret**, yalnız benchmark seçilirse `ERPSON_CLOUD_TEST_GATEWAY_TOKEN` | Dedicated `phase231-ci-gateway-a` kaydına karşılık gelen CI-only gateway credential. Bir defa seed sırasında kullandığınız password-manager değerini kendiniz girin; sohbete koymayın | API'nin gerçek gateway token kontrolü | Benchmark için zorunlu, diğer modlarda gereksiz | `ERPSON_CLOUD_TEST_GATEWAY_TOKEN` | En az 32 karakterli random token, sentetik gateway hash'iyle eşleşmeli. Workflow gateway kaydını değiştirmez. PLC/Gateway cihaz hesabı değildir. |
+| **Secret** `ERPSON_CLOUD_RUNTIME_DATABASE_URL` | Sihirbazın ürettiği dedicated `erp_cloud_ci_runtime` login'li DB DSN | FastAPI runtime ve read-only preflight | Zorunlu | `DATABASE_URL` | GitHub'a mevcut geniş `erp_runtime` DSN'ini koymayın. CI rolü yalnız A/B sentetik membership/profiles ve CI factory/gateway/machines/data erişimine scope'ludur; verified TLS zorunlu. PostgreSQL `postgres` admin, `service_role`, Supabase Secret Key veya `BYPASSRLS` kullanmayın. |
+| **Secret**, yalnız benchmark/E2E seçilirse `ERPSON_CLOUD_CLEANUP_DATABASE_URL` | Sihirbazın ürettiği `erp_cloud_ci_cleanup` DSN | Fixed fixture preflight; run-generated telemetry/receipt/heartbeat cleanup; conditional latest snapshot compensation | Benchmark/E2E için zorunlu, read-only preflight için kullanılmaz | `ERPSON_FIXTURE_DATABASE_URL` | `SELECT` yalnız 8 fixed CI tables; `DELETE` telemetry, receipts, gateway_health and latest snapshot; latest snapshot `INSERT/UPDATE` yalnız CI machine scope. RLS predicates grant'lardan daha dar. No role inheritance/owner/BYPASSRLS. |
+| **Variable**, yalnız E2E seçilirse `ERPSON_CLOUD_OPCUA_E2E_ENABLED` | Environment-scoped variable, owner-controlled opt-in | Independent second gate for the real-path E2E | Only when `run_opcua_gateway_supabase_e2e` is selected | None | Default absent/false; not needed for first read-only preflight. |
+| **Secret**, yalnız benchmark/E2E seçilirse `ERPSON_CLOUD_TEST_GATEWAY_TOKEN` | Sihirbazın yerel private file'a ürettiği CI-only token; additive seed aynı token hash'ini `phase231-ci-gateway-a` kaydına yazar | API'nin gerçek gateway token kontrolü | Benchmark/E2E için zorunlu, read-only preflight için gereksiz | `ERPSON_CLOUD_TEST_GATEWAY_TOKEN` | 48-byte `secrets` token; en az 32 karakter. Password manager/private file'dan stdin ile GH secret'a aktarılır. Phase 2.2 Gateway token'ından ayrıdır. |
 | **Variable**, Auth/Playwright için `ERPSON_CLOUD_TEST_PUBLISHABLE_KEY` | Supabase Project API Keys / Publishable key | Gerçek Auth sign-in isteğinin `apikey` header'ı; Playwright frontend build'i | Auth veya Playwright seçeneğinde zorunlu; diğer modlarda gereksiz | `VITE_SUPABASE_PUBLISHABLE_KEY` | Publishable/anon key; Secret Key veya service-role değildir. Frontend'e açıkça uygundur. |
 | **Secret**, Auth/Playwright için `ERPSON_CLOUD_TEST_A_EMAIL` | Önceden provision edilmiş sentetik tenant A test kullanıcısı | Auth ve UI smoke | Auth/Playwright seçeneğinde zorunlu | Sabit kullanıcı (ör. mevcut `phase22-tenant-a-admin@erp-son.example.com`) | Kullanıcı zaten var olmalı, aktif tenant A üyeliği olmalı; workflow kullanıcı yaratmaz/değiştirmez. |
 | **Secret**, Auth/Playwright için `ERPSON_CLOUD_TEST_A_PASSWORD` | Aynı sentetik tenant A hesabı için sizin parola yöneticiniz / mevcut yerel test ayarınız | Auth ve UI sign-in | Auth/Playwright seçeneğinde zorunlu | `PHASE22_TENANT_A_ADMIN_PASSWORD` | Sohbete girmeyin; GH environment secret'a ekleyin. |
@@ -64,79 +66,69 @@ base64 -i /your/local/path/supabase-ca.pem | tr -d '\n'
 
 Bu çıktı public CA sertifika verisidir; yine de dosya yolunu/çıktıyı sohbete göndermeyin. Workflow geçici CA dosyasını run sonunda siler. DSN'deki mevcut mutlak CA path'i GitHub'a kopyalamayın; workflow path'i runner'a göre yeniden kurar.
 
-### Cleanup login / RLS sözleşmesi
+### CI runtime / cleanup rolü ve sihirbaz
 
-Mac benchmark'ındaki mevcut `erp_fixture` rolü daha fazla tabloya yazma yetkisine sahip olabileceği ve DELETE yetkisi yoksa bu otomasyon için uygun değildir. Kullanıcı onayı ve DB yöneticisinin kendi güvenli Supabase SQL oturumunda, mevcut rolleri değiştirmeden yeni, ayrı `erp_cloud_ci_cleanup` login rolü oluşturun. Aşağıdaki SQL yalnız şablondur; password placeholder'ını güçlü, benzersiz bir değerle **yalnız Supabase SQL Editor'da** değiştirin. Bu rolün DSN'sini Actions secret'ına siz girin. Hiçbir SQL otomatik çalıştırılmaz.
+Mevcut `erp_runtime` backend rolü uygulama tablolarında geniş `SELECT/INSERT/UPDATE/DELETE` yetkileri ve trusted backend RLS policy kullanır. Bu yüzden aynı Supabase projesindeki mevcut Phase 2.2 Mac factory/telemetry kayıtlarına SQL seviyesinde erişebilir; GitHub CI için uygun dar kimlik değildir. GitHub `ERPSON_CLOUD_RUNTIME_DATABASE_URL` secret'ı **yeni `erp_cloud_ci_runtime` login'ine** ait olmalı. Bu rol API'nin küçük E2E/tenant-smoke gereksinimlerini karşılar, fakat `factories`, `gateways`, `machines`, telemetry/snapshot/heartbeat satırlarını yalnız `phase231-ci-factory-a`, `phase231-ci-gateway-a` ve üç `phase231-ci-*` machine ile sınırlar. Auth kontrolü için yalnız A/B sentetik tenant üyeliği ve iki sabit sentetik profile e-postasını okuyabilir. Hiçbir DML yetkisi yoktur, `telemetry`/receipt/latest snapshot/heartbeat için gereken CI write yetkileri hariç; `erp_runtime` veya Phase 2.2 Mac kayıtlarına grant/policy eklemez.
 
-```sql
--- Önce mevcut rol/policy/grant durumunu inceleyin; çakışma varsa durun, DROP/ALTER ile geçmeyin.
-CREATE ROLE erp_cloud_ci_cleanup LOGIN PASSWORD '<generate-and-enter-here>'
-  NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 2;
-GRANT CONNECT ON DATABASE postgres TO erp_cloud_ci_cleanup;
-GRANT USAGE ON SCHEMA public TO erp_cloud_ci_cleanup;
-GRANT SELECT ON TABLE public.tenants, public.factories, public.gateways, public.machines,
-  public.gateway_health, public.telemetry, public.telemetry_ingestion_receipts,
-  public.machine_latest_values TO erp_cloud_ci_cleanup;
-GRANT DELETE ON TABLE public.telemetry, public.telemetry_ingestion_receipts TO erp_cloud_ci_cleanup;
-GRANT INSERT, UPDATE, DELETE ON TABLE public.machine_latest_values TO erp_cloud_ci_cleanup;
+`erp_cloud_ci_cleanup` ayrı login'dir: yalnız sabit CI fixture satırlarını okuyabilir; yalnız run-ID ile seçilen telemetry/receipt satırlarını ve E2E'nin kendi GatewayHealth ID'lerini silebilir; `machine_latest_values` için yalnız CI machine scope içinde koşullu restore/delete/insert/update yapabilir. `SUPERUSER`, `BYPASSRLS`, owner olma, role membership, schema/table create veya `erp_fixture`'a erişim verilmez. Cleanup kodu kendi oluşturduğu message/heartbeat ID'lerini kaydeder; Mac factory/gateway ID'lerini predicate ve fixture profilinde reddeder. Rollerin policy/grant değerleri `backend/scripts/cloud_ci_roles.py` içindeki sabitlerden üretilir ve cloud preflight efektif yetki/policy sapmasında write öncesi fail-closed olur.
 
--- RLS zaten enabled olmalı. Tabloların sahibini değiştirmeyin; role membership vermeyin.
--- Policy adları mevcutsa durup inceleyin; DROP/REPLACE etmeyin.
-CREATE POLICY erp_cloud_ci_cleanup_scope ON public.tenants FOR ALL TO erp_cloud_ci_cleanup
-  USING (id = 'phase22-int-tenant-a') WITH CHECK (id = 'phase22-int-tenant-a');
-CREATE POLICY erp_cloud_ci_cleanup_scope ON public.factories FOR ALL TO erp_cloud_ci_cleanup
-  USING (tenant_id = 'phase22-int-tenant-a' AND id = 'phase231-ci-factory-a')
-  WITH CHECK (tenant_id = 'phase22-int-tenant-a' AND id = 'phase231-ci-factory-a');
-CREATE POLICY erp_cloud_ci_cleanup_scope ON public.gateways FOR ALL TO erp_cloud_ci_cleanup
-  USING (tenant_id = 'phase22-int-tenant-a' AND factory_id = 'phase231-ci-factory-a' AND id = 'phase231-ci-gateway-a')
-  WITH CHECK (tenant_id = 'phase22-int-tenant-a' AND factory_id = 'phase231-ci-factory-a' AND id = 'phase231-ci-gateway-a');
-CREATE POLICY erp_cloud_ci_cleanup_scope ON public.machines FOR ALL TO erp_cloud_ci_cleanup
-  USING (tenant_id = 'phase22-int-tenant-a' AND factory_id = 'phase231-ci-factory-a' AND gateway_id = 'phase231-ci-gateway-a'
-    AND id IN ('phase231-ci-furnace-melt-01','phase231-ci-furnace-hold-01','phase231-ci-furnace-homo-01'))
-  WITH CHECK (tenant_id = 'phase22-int-tenant-a' AND factory_id = 'phase231-ci-factory-a' AND gateway_id = 'phase231-ci-gateway-a'
-    AND id IN ('phase231-ci-furnace-melt-01','phase231-ci-furnace-hold-01','phase231-ci-furnace-homo-01'));
-CREATE POLICY erp_cloud_ci_cleanup_scope ON public.gateway_health FOR ALL TO erp_cloud_ci_cleanup
-  USING (tenant_id = 'phase22-int-tenant-a' AND gateway_id = 'phase231-ci-gateway-a')
-  WITH CHECK (tenant_id = 'phase22-int-tenant-a' AND gateway_id = 'phase231-ci-gateway-a');
-CREATE POLICY erp_cloud_ci_cleanup_scope ON public.telemetry FOR ALL TO erp_cloud_ci_cleanup
-  USING (tenant_id = 'phase22-int-tenant-a' AND factory_id = 'phase231-ci-factory-a' AND gateway_id = 'phase231-ci-gateway-a'
-    AND machine_id IN ('phase231-ci-furnace-melt-01','phase231-ci-furnace-hold-01','phase231-ci-furnace-homo-01'))
-  WITH CHECK (tenant_id = 'phase22-int-tenant-a' AND factory_id = 'phase231-ci-factory-a' AND gateway_id = 'phase231-ci-gateway-a'
-    AND machine_id IN ('phase231-ci-furnace-melt-01','phase231-ci-furnace-hold-01','phase231-ci-furnace-homo-01'));
-CREATE POLICY erp_cloud_ci_cleanup_scope ON public.telemetry_ingestion_receipts FOR ALL TO erp_cloud_ci_cleanup
-  USING (tenant_id = 'phase22-int-tenant-a' AND factory_id = 'phase231-ci-factory-a' AND gateway_id = 'phase231-ci-gateway-a')
-  WITH CHECK (tenant_id = 'phase22-int-tenant-a' AND factory_id = 'phase231-ci-factory-a' AND gateway_id = 'phase231-ci-gateway-a');
-CREATE POLICY erp_cloud_ci_cleanup_scope ON public.machine_latest_values FOR ALL TO erp_cloud_ci_cleanup
-  USING (tenant_id = 'phase22-int-tenant-a' AND machine_id IN ('phase231-ci-furnace-melt-01','phase231-ci-furnace-hold-01','phase231-ci-furnace-homo-01'))
-  WITH CHECK (tenant_id = 'phase22-int-tenant-a' AND machine_id IN ('phase231-ci-furnace-melt-01','phase231-ci-furnace-hold-01','phase231-ci-furnace-homo-01'));
+Mac'te `./setup-cloud-ci.sh` varsayılan olarak **yalnız read-only `cloud_preflight.py`** çalıştırır. Sihirbaz hiçbir zaman implicit olarak rol oluşturmaz veya seed yapmaz. Gelecek provisioning aşamaları:
+
+```sh
+# 1) Yalnız yerel, owner-only (0700/0600) CI token/DSN/parolaları üretir; DB bağlantısı/yazımı yok.
+./setup-cloud-ci.sh --prepare-secrets
+
+# 2) İlk-stage için yalnız CI runtime rolünü hazırlayın; hidden prompt ile DB owner/CREATEROLE DSN ister.
+#    Cleanup role bu aşamada OLUŞMAZ. RLS, grants ve table-owner guard'ları fail-closed'dur.
+./setup-cloud-ci.sh --apply-runtime-role
+./setup-cloud-ci.sh --verify-runtime
+
+# Yalnız --verify-runtime sequence stage'inde USAGE eksiği bildirirse,
+# mevcut rolü değiştirmeden yalnız telemetry_id_seq USAGE repair'ini inceleyin:
+./setup-cloud-ci.sh --repair-runtime-sequence
+./setup-cloud-ci.sh --verify-runtime
+
+# 3) İlk cloud dispatch yalnız read-only preflight olmalı. Sonra ayrı owner approval ile:
+#    cleanup rolünü kurun/doğrulayın ve additive CI fixture seed edin.
+./setup-cloud-ci.sh --apply-cleanup-role
+./setup-cloud-ci.sh --verify-cleanup
+./setup-cloud-ci.sh --seed-fixture
 ```
 
-Before entering the cleanup DSN into GitHub, independently review effective grants and policies. At workflow startup the Python guard checks: exact DB role; not owner/superuser/BYPASSRLS; no inherited DB roles; RLS enabled and exactly one role-specific applicable policy per each of the eight fixed tables; fixed tenant/factory/gateway/machine IDs in both `USING` and `WITH CHECK`; no broad `OR`/`true`; and the exact effective SELECT/DML privilege set. Any mismatch stops before synthetic API write. PostgreSQL default database name/port/username format may differ for Session Pooler; use the project's exact connection details and ensure the driver username resolves to `erp_cloud_ci_cleanup` (pooler suffix is permitted).
+Sihirbazın varsayılanı ve ilk workflow çalıştırması yalnız read-only preflight'tir. Runtime rolü cleanup rolünden bağımsızdır; `--apply-runtime-role` yalnız `erp_cloud_ci_runtime` oluşturur. Cleanup role, fixture seed, Auth smoke, E2E ve benchmark ilk read-only run sonrasına ve ayrı owner approval'a bırakılmıştır. `--verify-runtime` başarısız olursa güvenli JSON `stage` ve `category` gösterir; ham exception/DSN basılmaz. `--repair-runtime-sequence` yalnız `public.telemetry_id_seq` üzerinde `USAGE` grant'ini idempotent ekler; mevcut role/şifreyi değiştirmez, başka sequence/table grant vermez ve hiçbir grant'i revoke etmez. Kullanıcı tarafından bildirilen mevcut Mac/Supabase kurulumu için `--prepare-secrets` veya `--apply-runtime-role` tekrar çalıştırmayın; zaten hazırlanmış local Secret dosyalarını ve runtime rolünü koruyun. Apply-role deadlock için transaction rollback sonrası en çok iki sınırlı retry yapar; persistent deadlock'ta competing local ERP/Gateway process'lerini durdurup daha sonra tekrar deneyin. Hiçbir işlem DROP/ALTER ya da mevcut rol/şifre rotasyonu yapmaz; policy çakışmasında durur. Bu implementasyon oturumunda `--prepare-secrets`, herhangi bir `--apply-*`, `--seed-fixture`, Supabase connection/DDL, cloud dispatch, Auth smoke, E2E veya benchmark çalıştırılmamıştır. Admin DSN yalnız gizli yerel prompt'tadır; komut satırına, shell history'ye veya log'a yazılmaz. CI rol parolaları için yerelde SCRAM verifier üretilir; rol DDL'ine plaintext password konmaz. CI rol parolaları ve Gateway token'ı kriptografik RNG ile üretilir; secret değerleri `~/.config/erp-son/cloud-ci/` altındaki yerel özel dosyalara yazılır, ekrana basılmaz ve repo'ya girmez. Bu dizini kullanıcı güvenli biçimde saklamalıdır; GitHub secret upload'dan sonra dahi kendi parola yöneticisi yedeğini tutmalıdır.
 
-This cleanup login is not a seed/auth provisioning role. Existing test Auth users and the base Phase 2.2 tenant must already exist. Do not run `setup_cloud.py`, fixture seed, or Auth provisioner in Actions.
+`setup-cloud-ci.sh --prepare-secrets` sonrası GitHub CLI kullanarak değerleri **secret stdin** ile yükleyin; komutlar içeriği terminal history'ye koymaz ve yalnız GitHub'ın success mesajını verir:
+
+```sh
+gh secret set ERPSON_CLOUD_RUNTIME_DATABASE_URL --env supabase-integration-test \
+  < "$HOME/.config/erp-son/cloud-ci/ERPSON_CLOUD_RUNTIME_DATABASE_URL"
+gh secret set ERPSON_CLOUD_TEST_GATEWAY_TOKEN --env supabase-integration-test \
+  < "$HOME/.config/erp-son/cloud-ci/ERPSON_CLOUD_TEST_GATEWAY_TOKEN"
+gh secret set ERPSON_CLOUD_CLEANUP_DATABASE_URL --env supabase-integration-test \
+  < "$HOME/.config/erp-son/cloud-ci/ERPSON_CLOUD_CLEANUP_DATABASE_URL"
+```
+
+`gh secret set` için GitHub CLI login yetkisi ve Environment secret yazma izni gerekir. İlk read-only dispatch'ten önce yalnız `ERPSON_CLOUD_RUNTIME_DATABASE_URL` Secret'ını ve host/CA/enable Variables değerlerini ekleyin; cleanup DSN/token'ı eklemeyin veya kullanmayın. `--apply-cleanup-role`, `--verify-cleanup`, `--seed-fixture` ve GitHub'a cleanup Secret upload'ı ilk başarılı preflight'tan sonra, ayrı owner approval ile yapın. `run_600s_http_benchmark` ve yeni `run_opcua_gateway_supabase_e2e` varsayılanı `false` kalır. E2E seçeneği ayrıca `ERPSON_CLOUD_OPCUA_E2E_ENABLED=true` ister ve CI fixture + runtime + cleanup rolü hazır olmadan başlamaz.
+
+### OPC UA → Gateway → SQLite → FastAPI → Supabase E2E
+
+Yeni isteğe bağlı GitHub Actions adımı sentetik `asyncua` server'dan yalnız CI machine ID'lerini okur; ayrı Gateway child process'i yalnız `RUNNER_TEMP` altındaki yeni SQLite dosyasına yazar, FastAPI'ye gerçek HTTP ACK alır ve Supabase'deki CI fixture'a `source=opcua` kayıtları gönderir. Run-generated telemetry/receipt ID'leri ve GatewayHealth UUID'leri kaydedilir; yalnız bu ID'ler cleanup rolüyle silinir, latest snapshot yalnız hâlâ test message ID'sini gösteriyorsa geri alınır. Rapor allowlist'tir; ham ID, config, credentials ve process logları eklenmez. Bu kısa akış PLC bağlantısı/komutu içermez; gerçek PLC read-only kalır.
+
+Bu smoke **600 saniyelik kapasite testi değildir** ve Gateway restart/bağlantı kesintisi, history fairness, MQTT broker/application ACK veya browser render latency kanıtlamaz. Checkbox kapalıyken hiçbir OPC UA/Gateway process veya Supabase write başlamaz. İlk onaylı cloud çalıştırmasını yalnız tüm checkboxes kapalı/read-only preflight ile yapın; E2E/benchmark daha sonra ayrı onayla seçilir.
 
 ### One-time CI fixture (owner-run, additive)
 
 Before selecting the cloud benchmark, create the dedicated CI factory/gateway/machines once on your own Mac using the existing local fixture credentials. This is not an Actions step and does not touch the Phase 2.2 Mac gateway/config/SQLite. The seed refuses project/role/TLS/schema mismatches, refuses to alter any existing row or token hash, writes only the fixed new factory/gateway/PLC/machine/tag IDs under the existing synthetic tenant A, and creates no Auth users or telemetry. The new factory is visible to existing synthetic tenant A users; review that additive UI effect before proceeding.
 
-Generate a new random CI-only gateway token and keep it in your password manager. In Terminal enter it without echo, then run:
-
-```sh
-read -s -p 'CI-only gateway token: ' ERPSON_CLOUD_TEST_GATEWAY_TOKEN; echo
-export ERPSON_CLOUD_TEST_GATEWAY_TOKEN
-export ERPSON_ALLOW_FIXTURE_WRITES=YES
-python backend/scripts/seed_phase231_ci_fixture.py
-unset ERPSON_CLOUD_TEST_GATEWAY_TOKEN
-```
-
-The script uses existing `.env.cloud.local` for project ref, expected host, TLS-verified `ERPSON_FIXTURE_DATABASE_URL`, and `ERPSON_FIXTURE_DB_ROLE=erp_fixture`; it will not print that file or the token. Do not reuse the Phase 2.2 gateway's token. After successful one-time seeding, enter this dedicated token as the Actions secret `ERPSON_CLOUD_TEST_GATEWAY_TOKEN` yourself. The workflow never seeds or changes gateway credentials.
+Bu fixture adımı **ilk read-only preflight'ın parçası değildir**. Sonraki, ayrıca onayladığınız provisioning aşamasında `--prepare-secrets` token'ı private local file'a üretir; `--apply-runtime-role` ilk read-only erişim için ayrı çalışır, `--apply-cleanup-role` yalnız sonraki owner approval ile cleanup identity kurar; `--seed-fixture` token'ı dosyadan alıp yalnız fixed CI factory/gateway/PLC/machine/tag kayıtlarını ekler. Script mevcut `.env.cloud.local` içinden proje ref'i, host, TLS-verified restricted `erp_fixture` DSN'i kullanır; dosya/token ekrana basılmaz. Eski Phase 2.2 Mac token/config/SQLite hiçbir zaman kullanılmaz veya değişmez. Sihirbaz mevcut CI ID'leriyle çakışırsa stop eder; kayıt silmez veya credential rotate etmez. Workflow bu işlemleri asla yapmaz.
 
 ## Kullanım
 
-1. Workflow ve Python/Node değişikliklerini önce review edin; bu aktif branch'te cloud workflow dosyası default `main`'e henüz girmediyse GitHub bazı ayarlarda `workflow_dispatch`'ı UI'da göstermeyebilir. Önce mevcut branch'in review/merge prosedürünüzü tamamlayın; workflow'u `main`'den önce Supabase erişimine açmayın.
-2. Environment reviewer/branch restriction ve yukarıdaki variables/secrets'i siz ekleyin. Secret değerlerini bana iletmeyin.
-3. **Actions → Authorized Supabase integration tests → Run workflow**. Branch olarak `arena/4f3d5417-erp-son` (ya da review/merge sonrası `main`) seçin.
-4. Sadece read-only preflight/local regression için bütün checkbox'ları kapalı bırakın. Auth tenant smoke; Playwright; 600-second HTTP benchmark checkbox'larını ayrı ayrı, gerçekten gerekli ve fixture heartbeat'i sessizken seçin. Cloud job environment reviewer onayından sonra başlar.
-5. Run Summary / Artifact içindeki JSON ve Markdown'ı indirin. Runner'ın cloud logları Artifact'e eklenmez. Cleanup `false` ise Phase kabul etmeyin; generated report/run ID ile ayrı, kontrollü cleanup incelemesi gerekir.
+1. `.github/workflows/cloud-integration.yml` şu anda default `main` branch'indedir ve `workflow_dispatch` trigger tanımlı; branch'in ayrıca merge edilmesini beklemeden GitHub UI workflow seçeneğini sunabilir.
+2. Environment reviewer/branch restriction ve host/CA/runtime DSN değerlerini ekleyin. Secret değerlerini bana iletmeyin. İlk read-only run için **yalnız CI-specific runtime DSN** gerekir; cleanup role/token ve CI fixture daha sonra hazırlanır.
+3. **Actions → Authorized Supabase integration tests → Run workflow** seçip branch olarak `main` kullanın (isterseniz aynı workflow mevcut feature branch'ten de dispatch edilir).
+4. İlk run için `run_auth_tenant_smoke`, `run_playwright_browser_smoke`, `run_600s_http_benchmark` ve `run_opcua_gateway_supabase_e2e` seçeneklerinin tümünü kapalı bırakın. Bu mod yalnız local disposable PostgreSQL regression + read-only Supabase preflight yapar.
+5. Sonraki provisioning sonrası E2E için Environment variable `ERPSON_CLOUD_OPCUA_E2E_ENABLED=true` ekleyin; ayrı run'da yalnız E2E checkbox'ını seçebilirsiniz. 600-second benchmark checkbox'ı bağımsız seçimdir ve 10 dakika sürer.
+6. Run Summary / Artifact JSON ve Markdown'ı indirin. Runner cloud logları Artifact'e eklenmez. E2E veya benchmark'ta cleanup `false` ise yeni run başlatmayın; rapordaki run bilgisiyle yalnız fixed fixture cleanup'ını ayrıca inceleyin.
 
 Actions Environment'ın approval'ı her bulut çağrısı için kullanıcı onayı sağlar. Bu özellik GitHub tarafından korunan kod/deployment kararı içindir, Supabase'e yeni hizmet/ücret eklemez.

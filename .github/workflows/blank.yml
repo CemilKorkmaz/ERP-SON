@@ -17,6 +17,8 @@ jobs:
       ERPSON_PG_TEST_ENABLE: '1'
       ERPSON_PG_TEST_LOAD: ${{ github.event_name == 'workflow_dispatch' && inputs.run_ten_minute_load == true && '1' || '0' }}
       ERPSON_PG_TEST_URL: postgresql+psycopg://postgres:postgres@localhost:5432/erp_phase231
+      ERPSON_CI_ROLE_SETUP_E2E: '1'
+      ERPSON_CI_ROLE_TEST_URL: postgresql+psycopg://postgres:postgres@localhost:5432/erp_phase231
     services:
       postgres:
         image: postgres:17-alpine
