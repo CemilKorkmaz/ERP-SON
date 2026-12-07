@@ -52,6 +52,14 @@ def payload(mid:str,machine_id:str,stamp:datetime,alarm:bool=False,temp:float=70
         "values":{"temperature_actual":temp,"temperature_target":750,"alarm_active":alarm}}
 
 
+def emit_profile(label:str,data):
+    encoded=json.dumps(data,sort_keys=True,separators=(",",":"))
+    print(f"PHASE231_{label} {encoded}")
+    if os.getenv("GITHUB_ACTIONS")=="true":
+        safe=encoded.replace("%","%25").replace("\r","%0D").replace("\n","%0A").replace(":","%3A")
+        print(f"::notice title=Phase 2.3.1 {label}::{safe}")
+
+
 def test_postgresql_former_lookup_pattern_vs_bulk_statements(pg_schema):
     main=pg_schema["main"];Session=pg_schema["session"]
     base=datetime(2026,12,1,10,0,tzinfo=timezone.utc)
@@ -88,17 +96,46 @@ def test_postgresql_former_lookup_pattern_vs_bulk_statements(pg_schema):
     assert all(x["accepted"] and x["status"]=="inserted" for x in outcomes)
     assert bulk["sql_statements"]<=10 and bulk["executemany_calls"]==2
     assert legacy["sql_statements"]>bulk["sql_statements"]*4
-    print("PHASE231_PG_SQL_PROFILE "+json.dumps({"records":len(messages),"former_pattern_statement_calls":legacy["sql_statements"],
+    emit_profile("PG_SQL_PROFILE",{"records":len(messages),"former_pattern_statement_calls":legacy["sql_statements"],
         "bulk_statement_calls":bulk["sql_statements"],"bulk_executemany_calls":bulk["executemany_calls"],
-        "former_db_execute_ms":round(legacy["db_execute_ms"],2),"bulk_db_execute_ms":round(bulk["db_execute_ms"],2)},sort_keys=True))
+        "former_db_execute_ms":round(legacy["db_execute_ms"],2),"bulk_db_execute_ms":round(bulk["db_execute_ms"],2)})
+
+
+def _legacy_pattern_profile(main,Session,rows):
+    stats={"sql_statements":0,"executemany_calls":0,"db_execute_ms":0.0,"db_transaction_ms":0.0}
+    base=datetime.now(timezone.utc)
+    token=main._ingest_sql_stats.set(stats)
+    with Session() as db:
+        try:
+            for item in rows:
+                db.get(main.Tenant,item["tenant_id"]);db.get(main.Factory,item["factory_id"])
+                db.get(main.Gateway,item["gateway_id"]);db.get(main.Machine,item["machine_id"])
+                db.get(main.TelemetryIngestionReceipt,item["message_id"])
+                snapshot=db.get(main.MachineLatestValue,(item["tenant_id"],item["machine_id"]))
+                db.scalar(select(main.AlarmEvent).where(main.AlarmEvent.tenant_id==item["tenant_id"],
+                    main.AlarmEvent.factory_id==item["factory_id"],main.AlarmEvent.machine_id==item["machine_id"],
+                    main.AlarmEvent.alarm_code=="alarm_active",main.AlarmEvent.status=="active"))
+                if snapshot is None:
+                    db.add(main.MachineLatestValue(tenant_id=item["tenant_id"],machine_id=item["machine_id"],
+                        factory_id=item["factory_id"],gateway_id=item["gateway_id"],timestamp=base,
+                        message_id="legacy-probe",quality="GOOD",source="simulation",values_json={}))
+                db.add(main.Telemetry(message_id=item["message_id"],tenant_id=item["tenant_id"],factory_id=item["factory_id"],
+                    gateway_id=item["gateway_id"],machine_id=item["machine_id"],timestamp=datetime.fromisoformat(item["timestamp"]),
+                    gateway_received_at=datetime.now(timezone.utc),source=item["source"],quality=item["quality"],values_json=item["values"]))
+                db.add(main.TelemetryIngestionReceipt(message_id=item["message_id"],tenant_id=item["tenant_id"],
+                    factory_id=item["factory_id"],gateway_id=item["gateway_id"],payload_hash="a"*64,disposition="inserted"))
+            db.flush();db.rollback()
+        finally:main._ingest_sql_stats.reset(token)
+    return stats
 
 
 def test_postgresql_statement_counts_for_25_50_100_message_batches(pg_schema):
-    main=pg_schema["main"]
+    main=pg_schema["main"];Session=pg_schema["session"]
     profiles=[];base=datetime.now(timezone.utc)+timedelta(hours=1)
     for count in (25,50,100):
         rows=[payload(str(uuid.uuid4()),("furnace-melt-01","furnace-hold-01","furnace-homo-01")[i%3],
             base+timedelta(seconds=i),temp=720+i/100) for i in range(count)]
+        legacy=_legacy_pattern_profile(main,Session,rows)
         stats={"sql_statements":0,"executemany_calls":0,"db_execute_ms":0.0,"db_transaction_ms":0.0}
         token=main._ingest_sql_stats.set(stats);started=time.perf_counter()
         try:outcomes=main.persist_batch_sync([main.TelemetryIn.model_validate(row) for row in rows])
@@ -106,10 +143,12 @@ def test_postgresql_statement_counts_for_25_50_100_message_batches(pg_schema):
         total_ms=(time.perf_counter()-started)*1000
         assert all(row["accepted"] for row in outcomes)
         assert stats["sql_statements"]<=10 and stats["executemany_calls"]==2
-        profiles.append({"messages":count,"sql_statement_calls":stats["sql_statements"],
-            "executemany_calls":stats["executemany_calls"],"db_execute_ms":round(stats["db_execute_ms"],2),
-            "transaction_total_ms":round(stats["db_transaction_ms"],2),"wall_ms":round(total_ms,2)})
-    print("PHASE231_PG_BATCH_SIZE_PROFILE "+json.dumps(profiles,sort_keys=True))
+        assert legacy["sql_statements"]>stats["sql_statements"]*4
+        profiles.append({"messages":count,"former_sql_calls":legacy["sql_statements"],
+            "bulk_sql_calls":stats["sql_statements"],"bulk_executemany_calls":stats["executemany_calls"],
+            "former_db_execute_ms":round(legacy["db_execute_ms"],2),"bulk_db_execute_ms":round(stats["db_execute_ms"],2),
+            "bulk_transaction_ms":round(stats["db_transaction_ms"],2),"bulk_wall_ms":round(total_ms,2)})
+    emit_profile("PG_BATCH_SIZE_COMPARISON",profiles)
 
 
 def test_postgresql_duplicate_receipt_conflict_and_transaction_failure_never_ack(pg_schema):
@@ -219,7 +258,7 @@ def test_postgresql_artificial_50_150_250ms_per_statement_profiles(pg_schema):
             measurements.append({"artificial_statement_delay_ms":delay,"sql_statements":stats["sql_statements"],
                 "db_execute_ms":round(stats["db_execute_ms"],2),"total_ms":round(total_ms,2)})
         assert measurements[0]["total_ms"]<measurements[1]["total_ms"]<measurements[2]["total_ms"]
-        print("PHASE231_ARTIFICIAL_DB_DELAY_PROFILE "+json.dumps(measurements,sort_keys=True))
+        emit_profile("ARTIFICIAL_DB_DELAY_PROFILE",measurements)
     finally:
         main._test_db_rtt_ms=original_rtt;main.APP_ENV=original_env
         if os.getenv("APP_ENV")=="benchmark":os.environ.pop("APP_ENV",None)
