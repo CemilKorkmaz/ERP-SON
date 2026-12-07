@@ -7,7 +7,7 @@
 | Local `pytest -q` | **44 passed, 9 skipped, 1 warning** | Local PostgreSQL/psql/Docker/Podman absent; opt-in PG tests skip. |
 | Python compile / JSON / whitespace | PASS | Includes benchmark tool compile and `git diff --check`. |
 | Frontend `npm run build` | PASS | Vite emits >500 kB JS chunk warning. |
-| Latest PG 17 CI run `47808577834` | PASS, exact SHA `14f88a9360d3c4c53c63465ed3328873a4488885` | Real PostgreSQL service container; 3500 backlog, lane ACK, ID, transaction/auth tests pass. |
+| Latest PG 17 CI run `47808904217` | PASS, exact SHA `36d951dbf3ae08256c35994f9ec88da28e8042ed` | Real PostgreSQL service container; 3500 backlog, lane ACK, ID, transaction/auth tests pass. |
 | Manual 10-minute PG CI `47806038466` | PASS, exact SHA `22a2484698bd7f6eaa6ca607ae2bbe54760f159a` | 900/900 normal samples (1.5 msg/s), API p50/p95/max 11.67/13.05/65.66 ms; isolated API/PG only. Separate 600-message burst: 1839.41 msg/s. Backend code unchanged afterward. |
 | 3500 history + 3 live CI profile | PASS | 3500 drained in 2.552 s; live enqueue→API ACK 92.67 ms (one sample only); 0 duplicate/retry/reject/error, exact IDs. Not browser p95. |
 | Old/bulk SQL profile (25/50/100) | PASS | 227/450/900 old calls vs 9 bulk calls; 2 executemany. Cursor calls are not round-trips. Exact times in technical report. |

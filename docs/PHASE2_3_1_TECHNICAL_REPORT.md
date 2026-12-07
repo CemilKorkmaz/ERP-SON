@@ -1,6 +1,6 @@
 # Phase 2.3.1 — canlı kuyruk ve batch ingestion teknik raporu
 
-**Durum: geliştirme/test sürüyor; faz kabul edilmedi.** Aktif branch: `arena/4f3d5417-erp-son`. Commit `14f88a9360d3c4c53c63465ed3328873a4488885` push edildi; exact-SHA CI run `47808577834` passed. Bu son commit'ten sonra dokümantasyon düzeltmeleri eklenecekse onların SHA'sı da CI'da kontrol edilmelidir. Eski kullanıcı ölçümleri aşağıdaki CI/yerel sonuçlardan ayrıdır.
+**Durum: geliştirme/test sürüyor; faz kabul edilmedi.** Aktif branch: `arena/4f3d5417-erp-son`. Commit `36d951dbf3ae08256c35994f9ec88da28e8042ed` push edildi; exact-SHA CI run `47808904217` passed (PostgreSQL tests + frontend build). Bu rapordaki son değerler bu başarılı run'dan alınmıştır. Eski kullanıcı ölçümleri aşağıdaki CI/yerel sonuçlardan ayrıdır.
 
 ## Kullanıcı başlangıç ölçümü
 
@@ -26,9 +26,9 @@ Aynı PostgreSQL CI koşusunda eski N+1 benzetimi, aynı mesajlar ve rollback il
 
 | Batch | Eski SQL call | Yeni SQL call | Yeni executemany | Eski DB execute ms | Yeni DB execute ms | Yeni transaction ms | Yeni wall ms |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 25 | 227 | 9 | 2 | 62.88 | 9.67 | 15.17 | 16.05 |
-| 50 | 450 | 9 | 2 | 122.45 | 14.31 | 21.02 | 22.64 |
-| 100 | 900 | 9 | 2 | 245.95 | 24.24 | 31.36 | 34.36 |
+| 25 | 227 | 9 | 2 | 47.42 | 4.98 | 9.56 | 10.21 |
+| 50 | 450 | 9 | 2 | 67.51 | 6.36 | 11.80 | 12.97 |
+| 100 | 900 | 9 | 2 | 151.17 | 11.11 | 16.91 | 18.99 |
 
 Bu CI servisindeki tek run'ın mikro saniye/ms değerleri runner/PG yerel profiline aittir; Supabase/Tokyo RTT veya üretim kapasitesi değildir. Gerçek DB network round-trip sayısı ölçülmedi. Eski örüntü testte her mesaj için ORM select/flush/insert simüle etti; eski/yeni transaction toplamı tamamen eşdeğer benchmark değildir (eski sütun driver execute toplamı, yeni `wall` sütunu baştan sona batch fonksiyonu).
 
@@ -38,9 +38,9 @@ Ayrı CI PostgreSQL testinde SQLAlchemy cursor execute başına `sleep()` enjekt
 
 | Yapay statement gecikmesi | SQL call | DB execute toplamı | Fonksiyon toplamı |
 |---:|---:|---:|---:|
-| 50 ms | 7 | 355.44 ms | 359.82 ms |
-| 150 ms | 7 | 1056.23 ms | 1061.00 ms |
-| 250 ms | 7 | 1756.75 ms | 1761.72 ms |
+| 50 ms | 7 | 358.45 ms | 363.13 ms |
+| 150 ms | 7 | 1058.46 ms | 1063.29 ms |
+| 250 ms | 7 | 1758.67 ms | 1763.77 ms |
 
 ### 3500 history + eşzamanlı live — CI PostgreSQL
 
@@ -48,8 +48,8 @@ Ayrı CI PostgreSQL testinde SQLAlchemy cursor execute başına `sleep()` enjekt
 
 - History: 3500/3500 ACK; live: 3/3 ACK.
 - History kalan 0, live kalan 0, error queue 0; unique ID set'i telemetry ve receipt kümeleriyle eşitti; duplicate/retry/reject 0.
-- Son exact-SHA normal CI drain toplamı 2.371 sn; history ACK hızı 1476.38 msg/s.
-- Live SQLite enqueue→API ACK gözlemi: 81.22 ms. Bu tek gözlemdir, p95 değildir; browser render/network latency değildir.
+- Son exact-SHA normal CI drain toplamı 1.264 sn; history ACK hızı 2769.78 msg/s.
+- Live SQLite enqueue→API ACK gözlemi: 75.22 ms. Bu tek gözlemdir, p95 değildir; browser render/network latency değildir.
 - Bu, runner içinde FastAPI TestClient ve geçici PG schema'sıdır; Mac/Supabase gerçek RTT'si değildir.
 
 ### 10 dakika normal yük + kapasite burst — CI PostgreSQL manuel yük çalıştırması
@@ -65,7 +65,7 @@ Manuel `workflow_dispatch` input `run_ten_minute_load=true` ile 600 sn boyunca 3
 ## Test, CI ve commit durumu
 
 - Yerel son tam suite (PostgreSQL kurulu olmadığı için opt-in PG testleri skip): **44 passed, 9 skipped, 1 warning**. Python compile, gateway example JSON ve `git diff --check` başarılı. `npm run build` başarılı; JS chunk >500 kB uyarısı var.
-- Son teknik kod + Mac runner SHA `14f88a9360d3c4c53c63465ed3328873a4488885` / exact-SHA CI run `47808577834`: PostgreSQL 17 tests, `npm ci` ve frontend build **success**. Bu run'ın SQL/latency profilleri yukarıdaki exact values.
+- Current report SHA `36d951dbf3ae08256c35994f9ec88da28e8042ed` / exact-SHA CI run `47808904217`: PostgreSQL 17 tests, `npm ci` ve frontend build **success**. Bu run'ın SQL/latency profilleri yukarıdaki exact values.
 - Manual `run_ten_minute_load=true` / run `47806038466` SHA `22a2484698bd7f6eaa6ca607ae2bbe54760f159a`: 11 dakikalık job **success** ve 10 dakika sonuçları. Backend/Gateway code was unchanged by later Mac-script/docs-only commits.
 - CI eski başarısız ara denemede WebSocket queue loop ownership test hatası bulundu ve düzeltildi; 3500 profile'dan önce eşzamanlı snapshot sample'ları testte eski timestamp seçmişti, test timestamps düzeltildi. En son yukarıdaki CI run'lar başarılı.
 - Son rapor ekleme ve Mac aracı exact-SHA CI sonrası değişikliktir; rapor commit'i için yeni SHA/CI takip edilmelidir.

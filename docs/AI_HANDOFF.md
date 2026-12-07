@@ -2,7 +2,7 @@
 
 ## Phase 2.3.1 continuation update
 
-Current phase remains **not accepted**. Latest exact-SHA CI on `14f88a9360d3c4c53c63465ed3328873a4488885` passed PostgreSQL 17 tests and frontend build (run `47808577834`); manual 10-minute PG load CI (run `47806038466` on the same backend code) passed. Actual profiles, including SQL 25/50/100, synthetic per-statement delays, 3500 backlog drain and 10-minute API/PG load, are recorded in `docs/PHASE2_3_1_TECHNICAL_REPORT.md`.
+Current phase remains **not accepted**. Latest exact-SHA CI on `36d951dbf3ae08256c35994f9ec88da28e8042ed` passed PostgreSQL 17 tests and frontend build (run `47808904217`); manual 10-minute PG load CI (run `47806038466` on the same backend code) passed. Actual profiles, including SQL 25/50/100, synthetic per-statement delays, 3500 backlog drain and 10-minute API/PG load, are recorded in `docs/PHASE2_3_1_TECHNICAL_REPORT.md`.
 
 Measured caveat: CI normal-load API ACK p95 was 13.05 ms only inside FastAPI TestClient + disposable PostgreSQL; it is not Gateway-to-screen latency, not Supabase/Tokyo RTT, and does not validate ≤5 s real live p95. The concurrent backlog CI drain was 3500 history in 2.552 s with three live ACKs and exact ID integrity; no actual gateway OPC-UA or browser was part of it. CI batch SQL calls were 227/450/900 (former lookup pattern) vs 9 (bulk) for 25/50/100. Driver calls are not network round-trips.
 
