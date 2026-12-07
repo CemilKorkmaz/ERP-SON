@@ -64,9 +64,22 @@ class FixtureCleanup:
         self.engine=create_engine(raw,pool_pre_ping=True)
         self.Session=sessionmaker(bind=self.engine,expire_on_commit=False)
         with self.engine.connect() as conn:
-            role,is_superuser=conn.execute(text("SELECT current_user, rolsuper FROM pg_roles WHERE rolname=current_user")).one()
+            role,is_superuser,*permissions=conn.execute(text("""
+                SELECT current_user, rolsuper,
+                    has_table_privilege(current_user,'public.telemetry','SELECT'),
+                    has_table_privilege(current_user,'public.telemetry','DELETE'),
+                    has_table_privilege(current_user,'public.telemetry_ingestion_receipts','SELECT'),
+                    has_table_privilege(current_user,'public.telemetry_ingestion_receipts','DELETE'),
+                    has_table_privilege(current_user,'public.machine_latest_values','SELECT'),
+                    has_table_privilege(current_user,'public.machine_latest_values','INSERT'),
+                    has_table_privilege(current_user,'public.machine_latest_values','UPDATE'),
+                    has_table_privilege(current_user,'public.machine_latest_values','DELETE')
+                FROM pg_roles WHERE rolname=current_user
+            """)).one()
         if role!=expected_role or is_superuser:
             self.engine.dispose();raise RuntimeError("Cleanup DB role is not the configured non-superuser fixture role.")
+        if not all(permissions):
+            self.engine.dispose();raise RuntimeError("Cleanup role lacks one or more narrowly required SELECT/DELETE/snapshot compensation grants; no write sent.")
         self.tenant_id=config["tenant_id"];self.factory_id=config["factory_id"];self.gateway_id=config["gateway_id"]
         self.machine_ids=sorted(machine_ids);self.backup={};self.message_ids=set();self.cleaned=False
         with self.Session() as db:
