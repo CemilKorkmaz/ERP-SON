@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime, timezone, timedelta
 from fastapi.testclient import TestClient
 
-from backend.app.main import app, SessionLocal, Telemetry, MachineLatestValue
+from backend.app.main import app, SessionLocal, Telemetry, MachineLatestValue, Hub
 from gateway.core import StoreAndForward, HttpDelivery
 from sqlalchemy import select
 
@@ -143,6 +143,20 @@ def test_batch_sql_statement_count_is_bounded_and_reports_timings():
     assert stats["sql_statements"] <= 10
     assert stats["executemany_calls"] == 2
     assert stats["db_transaction_ms"] >= 0 and stats["persistence_ms"] >= stats["db_transaction_ms"]
+
+def test_websocket_fanout_rebinds_queue_when_embedded_event_loop_changes():
+    import asyncio
+    fanout=Hub();first_loop=None
+    async def publish_and_yield(stop=False):
+        nonlocal first_loop
+        await fanout.publish({"type":"telemetry_batch","data":[]})
+        await asyncio.sleep(0)
+        if first_loop is None:first_loop=fanout.loop
+        else:assert fanout.loop is not first_loop
+        assert fanout.queue.qsize()==0 and fanout.worker is not None and not fanout.worker.done()
+        if stop:await fanout.stop()
+    asyncio.run(publish_and_yield())
+    asyncio.run(publish_and_yield(stop=True))
 
 def test_gateway_heartbeat_is_authenticated_and_dashboard_scoped():
     body = {"tenant_id": "demo-tenant", "factory_id": "demo-factory", "gateway_id": "demo-gateway",

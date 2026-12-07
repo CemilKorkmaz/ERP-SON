@@ -37,12 +37,13 @@ def test_naive_timestamp_is_rejected():
 
 def test_websocket_receives_durable_telemetry():
     item=payload()
-    with client.websocket_connect('/api/ws/telemetry?token=demo-viewer-token') as ws:
-        result=client.post('/api/telemetry/ingest',json=item,headers={'X-Gateway-Token':'demo-gateway-token'})
-        assert result.status_code==200
-        message=ws.receive_json()
-        assert message['type']=='telemetry'
-        assert message['data']['message_id']==item['message_id']
+    with TestClient(app) as persistent_client:
+        with persistent_client.websocket_connect('/api/ws/telemetry?token=demo-viewer-token') as ws:
+            result=persistent_client.post('/api/telemetry/ingest',json=item,headers={'X-Gateway-Token':'demo-gateway-token'})
+            assert result.status_code==200
+            message=ws.receive_json()
+            assert message['type']=='telemetry'
+            assert message['data']['message_id']==item['message_id']
 
 def test_tenant_scoped_read_and_authentication():
     item=payload()

@@ -79,7 +79,16 @@ class Hub:
         self.queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=2048)
         self.dropped_events = 0
         self.worker: asyncio.Task | None = None
+        self.loop: asyncio.AbstractEventLoop | None = None
     def start(self) -> None:
+        loop = asyncio.get_running_loop()
+        if self.loop is not loop:
+            # TestClient and embedded callers may create/close a loop per request. Production
+            # normally has one lifespan loop; never reuse an asyncio.Queue across loop owners.
+            self.worker = None
+            self.queue = asyncio.Queue(maxsize=2048)
+            self.clients.clear()
+            self.loop = loop
         if self.worker is None or self.worker.done(): self.worker = asyncio.create_task(self._dispatch())
     async def stop(self) -> None:
         if self.worker:
