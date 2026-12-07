@@ -67,5 +67,11 @@ jobs:
           exit "$result"
       - run: npm ci --no-audit --no-fund
         working-directory: frontend
+      - name: Install headless Chromium for secret-free browser regression
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+      - name: Verify Playwright import, Chromium, local login fixture, and sanitized reports
+        working-directory: frontend
+        run: node tests/cloud_playwright_regression.mjs
       - run: npm run build
         working-directory: frontend

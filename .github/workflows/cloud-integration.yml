@@ -68,30 +68,9 @@ jobs:
         if: always()
         run: echo "These tests use disposable CI PostgreSQL and local simulation fixtures; they do not contact Supabase, a factory PLC, or a production MQTT broker." >> "$GITHUB_STEP_SUMMARY"
 
-  playwright-regression:
-    if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/arena/4f3d5417-erp-son' || github.ref == 'refs/heads/main') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-      - name: Install frontend dependencies
-        working-directory: frontend
-        run: npm ci --no-audit --no-fund
-      - name: Install headless Chromium
-        working-directory: frontend
-        run: npx playwright install --with-deps chromium
-      - name: Verify Playwright import, Chromium, local login fixture, and sanitized reports
-        working-directory: frontend
-        run: node tests/cloud_playwright_regression.mjs
-
   cloud-integration:
-    needs: [local-regression, playwright-regression]
-    if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/arena/4f3d5417-erp-son' || github.ref == 'refs/heads/main') && vars.ERPSON_CLOUD_TEST_ENABLED == 'true' && needs.local-regression.result == 'success' && needs.playwright-regression.result == 'success' }}
+    needs: local-regression
+    if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/arena/4f3d5417-erp-son' || github.ref == 'refs/heads/main') && vars.ERPSON_CLOUD_TEST_ENABLED == 'true' && needs.local-regression.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: supabase-integration-test
