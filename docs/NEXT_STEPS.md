@@ -10,3 +10,13 @@
 8. Only after HTTP gate: start real TLS/auth/ACL MQTT broker; verify topic denial, QoS duplicate and signed application ACK after DB commit.
 9. Measure backend/broker/DB interruptions, restart, 600-second queue behavior and ID-set equality; then test live PostgreSQL alarm lifecycle.
 10. Do not begin Windows Desktop/real PLC stage until cloud reliability gates pass. Keep PLC read-only.
+
+## Phase 2.3 operator verification next
+
+1. Review `docs/PHASE2_3_TECHNICAL_REPORT.md`; verify exact commit and CI status after current-branch push.
+2. On the existing operator machine, retain `.env.cloud.local`, CA, generated gateway JSON and SQLite. Back up SQLite while gateway is stopped; upgrade in place using `docs/GATEWAY_SETUP.md`.
+3. Run the scoped sequence permission repair against the existing `erp_runtime` role only if required. Confirm role is neither superuser nor BYPASSRLS; do not share DSNs or credentials.
+4. Start API/gateway and validate `/live`, `/ready`, one existing single-message request, small batch, duplicate retry, per-message rejection and late timestamp behavior. Check queue IDs before/after; make sure no old SQLite rows disappear.
+5. After a controlled local check, measure actual cloud batch latency and queue drain using the provided benchmark/monitoring tools. Label measurements by environment and avoid synthetic production records without explicit authorization.
+6. Perform a supervised 10-minute offline/recovery test, compare queued/ACKed message ID sets, inspect error queue and verify manual requeue. Then test on macOS and Windows; those are not validated in this agent run.
+7. Keep PLC access read-only; preserve MQTT transport and verify broker QoS/signed-ACK path separately. Do not raise poll interval to hide lag; identify true source of throughput bottleneck.

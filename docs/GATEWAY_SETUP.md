@@ -21,3 +21,17 @@ Outside local/demo/test mode, HTTP Gateway now requires explicit `GATEWAY_TOKEN`
 ## MQTT order and status
 
 Do not start MQTT until the HTTP cloud path produces correlated receipt, telemetry, snapshot, UI value and application ACK. No real broker/TLS/ACL/QoS test occurred; no `start-mqtt-demo` script is claimed. Current local Compose anonymous broker remains demo-only.
+
+## Phase 2.3 upgrade — preserve existing operator files (macOS/Windows)
+
+**Do not replace or delete** `.env.cloud.local`, the configured TLS CA, `gateway/config.phase22-cloud.json` / your generated gateway JSON, or the current SQLite database. Do not create a new Supabase project or change database region/role passwords. The gateway SQLite change is additive and retains all rows; keep the same `sqlite_path` in the same config. Back up the existing DB before maintenance.
+
+1. Stop the current gateway/API using the existing project stop script (macOS/Linux: `bash stop-cloud-demo.sh`; Windows PowerShell: `./stop-cloud-demo.ps1`). Confirm the gateway process has stopped before touching files.
+2. Update the code in place on the same checkout/branch. Keep the ignored cloud env file, CA file and machine-specific config untouched; do not overwrite them with `config.example.json`. Keep the existing configured DB `sqlite_path`; do not point to a new empty file.
+3. Make a filesystem backup/copy of that SQLite DB using the OS file manager or a local copy command while the gateway is stopped. Never send the DB or secrets to chat.
+4. Review the existing gateway JSON locally: `poll_interval_seconds` defaults to 2; `http_timeout_seconds` 8, `batch_size` 100 (maximum 500), `max_concurrency` 2 (bounded to 8), `flush_interval_seconds` 1. Merge only desired values into the existing config; preserve IDs, URL, TLS CA path and SQLite path. `timeout_seconds` remains OPC UA connection timeout, distinct from HTTP timeout.
+5. Start via the existing cloud demo script (`bash start-cloud-demo.sh` or `./start-cloud-demo.ps1`). First open of the same SQLite file adds columns/tables in place; no queued messages are cleared. Check gateway log queue metrics. Readiness is `/ready` and liveness `/live`; `/health` remains available.
+6. For retained permanent rejects, inspect the local gateway error queue under your own operational process, then deliberately requeue with `python -m gateway.requeue_errors --sqlite <same-path> --limit 100`. Requeue does not delete payloads; retrying can repeat a request, and backend receipt idempotency protects accepted IDs.
+7. Optional sequence permission repair: securely load the existing runtime DB URL into `DATABASE_URL`, set `ERP_RUNTIME_ROLE=erp_runtime` if needed, then run `python -m backend.scripts.repair_telemetry_sequence`. It refuses superuser/BYPASSRLS roles and changes only USAGE/SELECT on the telemetry ID sequence. Never put DSN/password in command history, logs or chat; use your existing secret manager/environment workflow.
+
+This release has local regression coverage only; no macOS/Windows or live Supabase run was performed by the agent. Preserve the original DB and revert by stopping the gateway and restoring the backup if local validation fails.

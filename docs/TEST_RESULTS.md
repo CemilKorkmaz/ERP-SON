@@ -26,3 +26,12 @@
 These local checks do not prove Supabase connectivity, Auth, MQTT, Windows, or cloud E2E. The preflight remains blocked before connection because the runtime DSN is absent.
 
 Cloud preflight test is in `tests/integration/test_supabase_runtime_preflight.py`, marked `cloud_db` and module-skipped unless `ERPSON_CLOUD_TEST_ENABLE=1`. Manual CI workflow is `.github/workflows/phase22-cloud-preflight.yml`; it stays skipped until explicitly enabled and secret-managed DSN/host are configured.
+
+## Phase 2.3 local test results (2026-12-05 UTC)
+
+- `./.venv/bin/python -m pytest -q` → **39 passed, 1 skipped** in 5.17s. Skip is opt-in remote cloud preflight; one Starlette/AnyIO deprecation warning.
+- New `tests/test_phase23_batch_gateway.py` exercises: per-message inserted/duplicate/conflict results, gateway identity constraints, legacy single endpoint, old timestamp snapshot protection, lossless legacy SQLite schema upgrade, retained error queue and requeue.
+- `npm run build` → TypeScript/Vite passed; 577.73 kB minified JS chunk warning remains.
+- `python -m json.tool gateway/config.example.json` and `py_compile` on changed backend/gateway/scripts → passed.
+- Cloud PostgreSQL/Supabase sequence repair and ingestion, physical PLC, MQTT broker, Windows/macOS, and 10-minute queue/load/latency benchmark → **not run**. No cloud performance result claimed.
+- User's reported baseline (~7.6 queued messages/min net drain; 46m16s dashboard age) is separately labeled as user-observed in the Phase 2.3 report, not a local test.

@@ -168,22 +168,23 @@ try:
 except json.JSONDecodeError as exc:
     raise RuntimeError("AUTHORIZED_GATEWAYS must be a JSON object") from exc
 
-async def authorize_gateway(payload: TelemetryIn, token: str | None) -> bool:
+async def authorize_gateway_identity(tenant_id: str, factory_id: str, gateway_id: str, token: str | None) -> bool:
     if not token: return False
-    identity = f"{payload.tenant_id}/{payload.factory_id}/{payload.gateway_id}"
+    identity = f"{tenant_id}/{factory_id}/{gateway_id}"
     if APP_ENV in {"local", "demo", "test"}:
         return hmac.compare_digest(str(AUTHORIZED_GATEWAYS.get(identity, "")), token)
     token_hash = hashlib.sha256(token.encode()).hexdigest()
     def lookup() -> bool:
         with SessionLocal() as db:
-            row = db.scalar(select(Gateway).where(Gateway.id == payload.gateway_id,
-                Gateway.tenant_id == payload.tenant_id, Gateway.factory_id == payload.factory_id,
-                Gateway.revoked_at.is_(None)))
-            tenant = db.get(Tenant, payload.tenant_id)
-            factory = db.get(Factory, payload.factory_id)
+            row = db.scalar(select(Gateway).where(Gateway.id == gateway_id, Gateway.tenant_id == tenant_id,
+                Gateway.factory_id == factory_id, Gateway.revoked_at.is_(None)))
+            tenant = db.get(Tenant, tenant_id); factory = db.get(Factory, factory_id)
             return bool(row and row.credential_hash and hmac.compare_digest(row.credential_hash, token_hash)
-                        and tenant and tenant.is_active and factory and factory.tenant_id == payload.tenant_id and factory.is_active)
+                        and tenant and tenant.is_active and factory and factory.tenant_id == tenant_id and factory.is_active)
     return await asyncio.to_thread(lookup)
+
+async def authorize_gateway(payload: TelemetryIn, token: str | None) -> bool:
+    return await authorize_gateway_identity(payload.tenant_id, payload.factory_id, payload.gateway_id, token)
 
 def require_aal2(user: UserContext) -> None:
     if APP_ENV not in {"local", "demo", "test"} and user.assurance_level != "aal2":
@@ -290,13 +291,139 @@ def persist_sync(payload: TelemetryIn) -> bool:
 async def persist(payload: TelemetryIn) -> bool:
     return await asyncio.to_thread(persist_sync, payload)
 
+
+def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
+    """Validate a batch, then use executemany inserts and one DB commit for new telemetry/receipts."""
+    results: list[dict[str, Any] | None] = [None] * len(payloads)
+    hashes: list[str] = []
+    normalized: list[dict[str, Any]] = []
+    for i, payload in enumerate(payloads):
+        try:
+            canonical = json.dumps(payload.model_dump(mode="json"), sort_keys=True, separators=(",", ":"), allow_nan=False)
+            hashes.append(hashlib.sha256(canonical.encode()).hexdigest())
+            values_text = json.dumps(payload.values, sort_keys=True, allow_nan=False, separators=(",", ":"))
+            if len(values_text.encode()) > 65536:
+                normalized.append(None)
+            else:
+                normalized.append(json.loads(values_text))
+        except (TypeError, ValueError):
+            hashes.append(""); normalized.append(None)
+            results[i] = {"message_id": str(payload.message_id), "accepted": False, "duplicate": False,
+                          "status": "rejected", "error": "Telemetry values are not finite JSON data"}
+    new_indexes: list[int] = []
+    intra_batch_alias: dict[int, int] = {}
+    # Exact duplicates within one request are resolved in input order; conflicting reuse is rejected.
+    seen: dict[str, tuple[str, int]] = {}
+    for i, payload in enumerate(payloads):
+        if results[i] is not None: continue
+        mid = str(payload.message_id)
+        if mid in seen:
+            old_hash, _ = seen[mid]
+            if old_hash == hashes[i]:
+                intra_batch_alias[i] = seen[mid][1]
+                results[i] = None  # Resolve only after the owner row commits (or is found as a committed receipt).
+            else:
+                results[i] = {"message_id": mid, "accepted": False, "duplicate": False, "status": "rejected", "error": "Message ID reused with different payload"}
+        else:
+            seen[mid] = (hashes[i], i)
+            new_indexes.append(i)
+    try:
+        with SessionLocal() as db:
+            valid: list[int] = []
+            for i in new_indexes:
+                p = payloads[i]; mid = str(p.message_id)
+                if normalized[i] is None:
+                    results[i] = {"message_id": mid, "accepted": False, "duplicate": False, "status": "rejected", "error": "Telemetry values exceed 64 KiB limit"}; continue
+                tenant = db.get(Tenant, p.tenant_id); factory = db.get(Factory, p.factory_id)
+                gateway = db.get(Gateway, p.gateway_id); machine = db.get(Machine, p.machine_id)
+                if not (tenant and tenant.is_active and factory and factory.is_active and factory.tenant_id == tenant.id
+                        and gateway and gateway.revoked_at is None and gateway.tenant_id == tenant.id and gateway.factory_id == factory.id
+                        and machine and machine.is_active and machine.tenant_id == tenant.id and machine.factory_id == factory.id and machine.gateway_id == gateway.id):
+                    results[i] = {"message_id": mid, "accepted": False, "duplicate": False, "status": "rejected", "error": "Gateway, tenant, factory and assigned machine are not active or do not match"}; continue
+                if APP_ENV == "production" and p.source == "simulation":
+                    results[i] = {"message_id": mid, "accepted": False, "duplicate": False, "status": "rejected", "error": "Simulation telemetry is disabled in production"}; continue
+                receipt = db.get(TelemetryIngestionReceipt, mid)
+                if receipt:
+                    identity_ok = (receipt.tenant_id, receipt.factory_id, receipt.gateway_id) == (p.tenant_id, p.factory_id, p.gateway_id)
+                    same = identity_ok and receipt.payload_hash == hashes[i]
+                    results[i] = {"message_id": mid, "accepted": same, "duplicate": same, "status": "duplicate" if same else "rejected", **({} if same else {"error": "Message ID was previously accepted with a different identity or payload"})}
+                    continue
+                valid.append(i)
+            # True bulk operations: executemany on both append-only tables, one commit for the batch.
+            if valid:
+                telemetry_rows = []
+                receipt_rows = []
+                for i in valid:
+                    p = payloads[i]; mid = str(p.message_id)
+                    telemetry_rows.append({"message_id": mid, "tenant_id": p.tenant_id, "factory_id": p.factory_id,
+                        "gateway_id": p.gateway_id, "machine_id": p.machine_id, "timestamp": p.timestamp,
+                        "gateway_received_at": p.gateway_received_at or datetime.now(timezone.utc), "received_at": datetime.now(timezone.utc),
+                        "source": p.source, "quality": p.quality, "values_json": normalized[i]})
+                    receipt_rows.append({"message_id": mid, "tenant_id": p.tenant_id, "factory_id": p.factory_id,
+                        "gateway_id": p.gateway_id, "payload_hash": hashes[i], "accepted_at": datetime.now(timezone.utc), "disposition": "inserted"})
+                db.execute(Telemetry.__table__.insert(), telemetry_rows)
+                db.execute(TelemetryIngestionReceipt.__table__.insert(), receipt_rows)
+                snapshots: dict[tuple[str, str], MachineLatestValue | None] = {}
+                for i in valid:
+                    p = payloads[i]; key = (p.tenant_id, p.machine_id)
+                    if key not in snapshots: snapshots[key] = db.get(MachineLatestValue, key)
+                    snapshot = snapshots[key]
+                    latest = snapshot is None or (_aware(p.timestamp) or datetime.min.replace(tzinfo=timezone.utc)) > (_aware(snapshot.timestamp) or datetime.min.replace(tzinfo=timezone.utc))
+                    if snapshot is None:
+                        snapshot = MachineLatestValue(tenant_id=p.tenant_id, machine_id=p.machine_id, factory_id=p.factory_id,
+                            gateway_id=p.gateway_id, timestamp=p.timestamp, message_id=str(p.message_id), quality=p.quality,
+                            source=p.source, values_json=normalized[i])
+                        db.add(snapshot); snapshots[key] = snapshot
+                    elif latest:
+                        snapshot.factory_id=p.factory_id; snapshot.gateway_id=p.gateway_id; snapshot.timestamp=p.timestamp
+                        snapshot.message_id=str(p.message_id); snapshot.quality=p.quality; snapshot.source=p.source; snapshot.values_json=normalized[i]
+                    if latest: _update_alarm_lifecycle(db, p)
+                    results[i] = {"message_id": str(p.message_id), "accepted": True, "duplicate": False, "status": "inserted"}
+                db.commit()
+            # An identical ID repeated within this request is ACKable only if the owner was committed
+            # or matched an already-committed receipt; failed/rejected owners propagate their outcome.
+            for alias, owner in intra_batch_alias.items():
+                owner_result = results[owner]
+                if owner_result and owner_result.get("accepted"):
+                    results[alias] = {"message_id": str(payloads[alias].message_id), "accepted": True, "duplicate": True, "status": "duplicate"}
+                else:
+                    results[alias] = {"message_id": str(payloads[alias].message_id), "accepted": False, "duplicate": False,
+                                      "status": (owner_result or {}).get("status", "retry"),
+                                      "error": (owner_result or {}).get("error", "Owner message was not committed")}
+            return [r or {"message_id": str(p.message_id), "accepted": False, "duplicate": False, "status": "rejected", "error": "Not processed"} for p, r in zip(payloads, results)]
+    except IntegrityError:
+        # A concurrent writer may race a receipt. Re-run through the single-message idempotent path;
+        # only committed inserts or exact committed duplicates are ACKed.
+        fallback = []
+        for i, p in enumerate(payloads):
+            if results[i] is not None and results[i].get("status") != "inserted" and not (i in intra_batch_alias and results[intra_batch_alias[i]] and results[intra_batch_alias[i]].get("status") == "inserted"):
+                fallback.append(results[i]); continue
+            try:
+                created = persist_sync(p)
+                fallback.append({"message_id": str(p.message_id), "accepted": True, "duplicate": not created, "status": "inserted" if created else "duplicate"})
+            except ValueError as exc:
+                fallback.append({"message_id": str(p.message_id), "accepted": False, "duplicate": False, "status": "rejected", "error": str(exc)[:300]})
+            except Exception:
+                fallback.append({"message_id": str(p.message_id), "accepted": False, "duplicate": False, "status": "retry", "error": "Persistence failure; retry"})
+        return fallback
+    except Exception:
+        return [({"message_id": str(p.message_id), "accepted": False, "duplicate": False, "status": "retry", "error": "Batch persistence failure; retry"}
+                 if r is None or r.get("status") == "inserted" or (i in intra_batch_alias and results[intra_batch_alias[i]] and results[intra_batch_alias[i]].get("status") == "inserted") else r)
+                for i, (p, r) in enumerate(zip(payloads, results))]
+
 async def ingest(payload: TelemetryIn) -> dict[str, Any]:
     created = await persist(payload)
     if created: await hub.publish({"type": "telemetry", "data": payload.model_dump(mode="json")})
     return {"accepted": True, "duplicate": not created, "message_id": str(payload.message_id)}
 
+@app.get("/live")
+def liveness() -> dict[str, str]:
+    return {"status": "ok"}
+
+@app.get("/ready")
 @app.get("/health")
 def health() -> dict[str, str]:
+    """Readiness probe: reports ready only after the configured database answers."""
     try:
         with engine.connect() as conn: conn.execute(text("SELECT 1"))
     except Exception as exc: raise HTTPException(503, "Database unavailable") from exc
@@ -307,6 +434,69 @@ async def ingest_rest(payload: TelemetryIn, x_gateway_token: str | None = Header
     if not await authorize_gateway(payload, x_gateway_token):
         raise HTTPException(401, "Gateway kimlik doğrulaması başarısız")
     return await ingest(payload)
+
+class TelemetryBatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    messages: list[TelemetryIn] = Field(min_length=1, max_length=500)
+
+class GatewayHeartbeatIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tenant_id: str = Field(min_length=1, max_length=100)
+    factory_id: str = Field(min_length=1, max_length=100)
+    gateway_id: str = Field(min_length=1, max_length=100)
+    pending_count: int = Field(ge=0, le=10_000_000)
+    live_pending: int = Field(default=0, ge=0, le=10_000_000)
+    history_pending: int = Field(default=0, ge=0, le=10_000_000)
+    error_queue: int = Field(default=0, ge=0, le=10_000_000)
+
+@app.post("/api/gateway/heartbeat")
+async def gateway_heartbeat(payload: GatewayHeartbeatIn, x_gateway_token: str | None = Header(default=None)) -> dict[str, Any]:
+    if not await authorize_gateway_identity(payload.tenant_id, payload.factory_id, payload.gateway_id, x_gateway_token):
+        raise HTTPException(401, "Gateway kimlik doğrulaması başarısız")
+    def save() -> str:
+        with SessionLocal() as db:
+            row = GatewayHealth(tenant_id=payload.tenant_id, gateway_id=payload.gateway_id, online=True,
+                pending_count=payload.pending_count, details_json={"live_pending": payload.live_pending,
+                "history_pending": payload.history_pending, "error_queue": payload.error_queue})
+            db.add(row); db.commit(); return _utc_iso(row.observed_at) or ""
+    observed_at = await asyncio.to_thread(save)
+    return {"accepted": True, "observed_at": observed_at}
+
+@app.get("/api/gateway/health")
+def gateway_health(user: UserContext = Depends(current_user)) -> list[dict[str, Any]]:
+    """Latest authorized heartbeat per gateway; stale heartbeat is not reported online."""
+    with SessionLocal() as db:
+        rows = db.scalars(select(GatewayHealth).order_by(GatewayHealth.observed_at.desc()).limit(1000)).all()
+        latest: dict[str, GatewayHealth] = {}
+        for row in rows:
+            if row.gateway_id not in latest:
+                gateway = db.get(Gateway, row.gateway_id)
+                if gateway and user.can_access_factory(row.tenant_id, gateway.factory_id): latest[row.gateway_id] = row
+        now = datetime.now(timezone.utc); output = []
+        for row in latest.values():
+            observed = _aware(row.observed_at) or now
+            age = max(0, int((now - observed).total_seconds()))
+            output.append({"gateway_id": row.gateway_id, "tenant_id": row.tenant_id, "observed_at": _utc_iso(row.observed_at),
+                "age_seconds": age, "online": bool(row.online and age < 90), "pending_count": row.pending_count,
+                "details": row.details_json or {}})
+        return output
+
+@app.post("/api/telemetry/ingest/batch")
+async def ingest_batch(payload: TelemetryBatch, x_gateway_token: str | None = Header(default=None)) -> dict[str, Any]:
+    # A batch is scoped to one gateway principal; mixed identities are never authorized by one token.
+    first = payload.messages[0]
+    if any((m.tenant_id, m.factory_id, m.gateway_id) != (first.tenant_id, first.factory_id, first.gateway_id) for m in payload.messages):
+        raise HTTPException(422, "Batch must contain one tenant, factory and gateway identity")
+    if not await authorize_gateway(first, x_gateway_token):
+        raise HTTPException(401, "Gateway kimlik doğrulaması başarısız")
+    outcomes = await asyncio.to_thread(persist_batch_sync, payload.messages)
+    inserted_ids = {r["message_id"] for r in outcomes if r["accepted"] and r["status"] == "inserted"}
+    # Realtime publish is best-effort and strictly follows the successful DB commit.
+    for message in payload.messages:
+        if str(message.message_id) in inserted_ids:
+            await hub.publish({"type": "telemetry", "data": message.model_dump(mode="json")})
+    return {"results": outcomes, "accepted_count": sum(bool(r["accepted"]) for r in outcomes),
+            "rejected_count": sum(not bool(r["accepted"]) for r in outcomes)}
 
 class TenantCreate(BaseModel):
     name: str = Field(min_length=2, max_length=200)

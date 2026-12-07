@@ -10,6 +10,11 @@
   "topic_prefix": "v1/demo-tenant/demo-factory/demo-gateway",
   "poll_interval_seconds": 2,
   "timeout_seconds": 5,
+  "http_timeout_seconds": 8,
+  "batch_size": 100,
+  "max_concurrency": 2,
+  "flush_interval_seconds": 1,
+  "heartbeat_interval_seconds": 30,
   "sqlite_path": "gateway-data/gateway.sqlite3",
   "machines": [
     {

@@ -36,3 +36,9 @@ Current local suite: `pytest -q` → 31 passed, 1 cloud DB test skipped by expli
 Coded/tested locally: safe preflight guards, fixture idempotency, no cloud fake fallback, no demo gateway token in cloud mode, process supervisor wrappers. Configured but not read-back: local Auth URLs. Not verified: actual Supabase DB connection/write, Auth login/JWT/JWKS, HTTP telemetry, dashboard session, real tenant/PostgREST, MQTT, ACK, offline, alarm PG, Windows and PLC.
 
 Next gate: securely configure exact runtime/fixture connection and Auth admin test secret locally, re-check current project/ref/config, execute guarded scripts, then run HTTP E2E before any MQTT work. See `docs/PHASE2_2_TECHNICAL_REPORT.md`.
+
+## Phase 2.3 progress update
+
+Backend batch path and gateway durability/performance changes are implemented; local regression status is **39 passed, 1 skipped**, and the frontend build passed. The code includes batched SQL inserts/one commit for new messages, per-message statuses, sequence repair, bounded concurrent batch delivery, fair live/history service, persistent retry/error queue, and trend selection/data-age fixes. Full report: `docs/PHASE2_3_TECHNICAL_REPORT.md`.
+
+Remote testing is still pending. No real Supabase/PLC/10-minute test was run. Earlier operator measurements (2356→2305 queue in 402s and 46m16s data age) remain user-reported only. The old gateway queue is preserved by additive in-place schema changes; retain the current SQLite file and configuration during upgrade.

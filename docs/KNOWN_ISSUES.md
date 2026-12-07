@@ -11,3 +11,11 @@
 - No offline, 10-minute, duplicate, late telemetry, persistent alarm or cross-process WebSocket test.
 - No Windows/macOS run; cloud scripts are not yet validated on either OS.
 - GitHub manual cloud workflow remains gated until repository variable and environment secrets are configured. Latest commit/CI status to be confirmed after final Phase 2.2 push.
+
+## Phase 2.3 remaining verification
+
+- No real Supabase transaction/sequence repair or cloud load check has been performed from this checkout. The user previously reported a manual `USAGE` grant was necessary; use `backend/scripts/repair_telemetry_sequence.py` only after securely setting the existing runtime DSN and confirming the restricted role. Never paste its DSN into logs/chat.
+- No PLC, 10-minute load/drain, Windows/macOS, broker-level MQTT, or outage/restart test was performed. Queue throughput and cloud latency remain unmeasured here. User-reported 7.6/min drain and 46m16s data age are not agent measurements.
+- Heartbeat/queue reporting is implemented for HTTP Gateway (`/api/gateway/heartbeat`, `/api/gateway/health`); MQTT transport does not currently publish that HTTP heartbeat. Cloud reporting has local tests only; verify deployed end-to-end freshness and authorized user scope.
+- Existing ~577 kB minified JS chunk warning is unresolved.
+- A failed/permanently rejected HTTP message is retained in SQLite `error_queue`; operator requeue tool: `python -m gateway.requeue_errors --sqlite <existing-path>`. Preserve/backup the original DB.

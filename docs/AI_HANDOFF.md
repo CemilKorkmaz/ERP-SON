@@ -28,3 +28,11 @@ Use only Supabase ref `dycumykhciwzplyiqftz`, re-confirm before every remote mut
 5. Only after preflight passes, continue fixtures/Auth tests and HTTP OPC UA→Gateway→SQLite→FastAPI→Supabase→UI. Trace three messages/≥100 IDs; only then MQTT TLS/ACL/ACK/outage tests.
 
 No real JWT, login, HTTP cloud telemetry, MQTT, offline, Windows or PLC result exists yet. Do not claim Phase 2.2 complete.
+
+## Phase 2.3 handoff (2026-12-05)
+
+- Implemented and locally tested batch ingestion, additive gateway SQLite queue migration, batch HTTP drain with per-message post-commit ACK, live/history fairness, backoff/jitter and retained dead-letter/requeue, liveness/readiness, sequence-grant repair helper, benchmark script, and machine-consistent trend selector. Full details: `docs/PHASE2_3_TECHNICAL_REPORT.md`.
+- Exact local validation: 39 passed, 1 skipped; frontend build passed with existing large-chunk warning. No live Supabase, PLC, 10-minute load, Windows/macOS, or MQTT broker run. Do not represent local test output as cloud performance.
+- User-observed but not agent-reproduced: 51 messages net drained in 402s (2356→2305; ~7.6/min), dashboard age 46m16s; user manually granted sequence USAGE to restore inserts.
+- Upgrade instructions must preserve `.env.cloud.local`, CA, `gateway/config.phase22-cloud.json` (if present), and existing SQLite file. No secrets should enter Git/chat. Sequence repair is opt-in and narrowly scoped.
+- Next: run tests/build, inspect diff and ignored config paths, commit/push only current branch `arena/4f3d5417-erp-son`; read exact SHA CI. Then operator validates against existing Supabase and PLC without changing tenant/project or deleting queue data.
