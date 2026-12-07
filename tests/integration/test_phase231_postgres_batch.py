@@ -56,7 +56,7 @@ def test_postgresql_former_lookup_pattern_vs_bulk_statements(pg_schema):
     main=pg_schema["main"];Session=pg_schema["session"]
     base=datetime(2026,12,1,10,0,tzinfo=timezone.utc)
     messages=[payload(str(uuid.uuid4()),"furnace-melt-01",base+timedelta(seconds=i),temp=700+i) for i in range(40)]
-    # Reproduce the former per-message ORM lookups and append writes under the same PostgreSQL driver.
+    # Reproduce former per-message ORM lookups and append writes under the same PostgreSQL driver.
     legacy={"sql_statements":0,"executemany_calls":0,"db_execute_ms":0.0,"db_transaction_ms":0.0}
     token=main._ingest_sql_stats.set(legacy)
     with Session() as db:
@@ -93,6 +93,56 @@ def test_postgresql_former_lookup_pattern_vs_bulk_statements(pg_schema):
         "former_db_execute_ms":round(legacy["db_execute_ms"],2),"bulk_db_execute_ms":round(bulk["db_execute_ms"],2)},sort_keys=True))
 
 
+def test_postgresql_statement_counts_for_25_50_100_message_batches(pg_schema):
+    main=pg_schema["main"]
+    profiles=[];base=datetime.now(timezone.utc)+timedelta(hours=1)
+    for count in (25,50,100):
+        rows=[payload(str(uuid.uuid4()),("furnace-melt-01","furnace-hold-01","furnace-homo-01")[i%3],
+            base+timedelta(seconds=i),temp=720+i/100) for i in range(count)]
+        stats={"sql_statements":0,"executemany_calls":0,"db_execute_ms":0.0,"db_transaction_ms":0.0}
+        token=main._ingest_sql_stats.set(stats);started=time.perf_counter()
+        try:outcomes=main.persist_batch_sync([main.TelemetryIn.model_validate(row) for row in rows])
+        finally:main._ingest_sql_stats.reset(token)
+        total_ms=(time.perf_counter()-started)*1000
+        assert all(row["accepted"] for row in outcomes)
+        assert stats["sql_statements"]<=10 and stats["executemany_calls"]==2
+        profiles.append({"messages":count,"sql_statement_calls":stats["sql_statements"],
+            "executemany_calls":stats["executemany_calls"],"db_execute_ms":round(stats["db_execute_ms"],2),
+            "transaction_total_ms":round(stats["db_transaction_ms"],2),"wall_ms":round(total_ms,2)})
+    print("PHASE231_PG_BATCH_SIZE_PROFILE "+json.dumps(profiles,sort_keys=True))
+
+
+def test_postgresql_duplicate_receipt_conflict_and_transaction_failure_never_ack(pg_schema):
+    main=pg_schema["main"];Session=pg_schema["session"]
+    base=datetime.now(timezone.utc)+timedelta(hours=2);mid=str(uuid.uuid4())
+    original=payload(mid,"furnace-melt-01",base,temp=733)
+    persist=lambda row:main.persist_batch_sync([main.TelemetryIn.model_validate(row)])[0]
+    first=persist(original);retry=persist(original)
+    conflicting={**original,"values":{**original["values"],"temperature_actual":734}}
+    conflict=persist(conflicting)
+    assert first["accepted"] and first["status"]=="inserted"
+    assert retry["accepted"] and retry["duplicate"] and retry["status"]=="duplicate"
+    assert not conflict["accepted"] and conflict["status"]=="rejected"
+    with Session() as db:
+        assert db.scalar(select(func.count()).select_from(main.Telemetry).where(main.Telemetry.message_id==mid))==1
+        assert db.scalar(select(func.count()).select_from(main.TelemetryIngestionReceipt).where(
+            main.TelemetryIngestionReceipt.message_id==mid))==1
+
+    failed_id=str(uuid.uuid4());failed_row=payload(failed_id,"furnace-hold-01",base+timedelta(seconds=1))
+    def fail_before_commit(_session):raise RuntimeError("injected test-only commit failure")
+    original_session=main.SessionLocal;main.SessionLocal=Session
+    event.listen(Session.class_,"before_commit",fail_before_commit)
+    try:failed=persist(failed_row)
+    finally:
+        event.remove(Session.class_,"before_commit",fail_before_commit)
+        main.SessionLocal=original_session
+    assert not failed["accepted"] and failed["status"]=="retry"
+    with Session() as db:
+        assert db.scalar(select(func.count()).select_from(main.Telemetry).where(main.Telemetry.message_id==failed_id))==0
+        assert db.scalar(select(func.count()).select_from(main.TelemetryIngestionReceipt).where(
+            main.TelemetryIngestionReceipt.message_id==failed_id))==0
+
+
 def test_postgresql_concurrent_old_sample_cannot_erase_snapshot_or_active_alarm(pg_schema):
     main=pg_schema["main"];Session=pg_schema["session"]
     base=datetime.now(timezone.utc)+timedelta(minutes=1)
@@ -120,20 +170,57 @@ def test_postgresql_concurrent_old_sample_cannot_erase_snapshot_or_active_alarm(
         assert latest.message_id==cleared["message_id"] and active==0 and ended==1
 
 
+def test_postgresql_gateway_authorization_and_http_ack_only_after_commit(pg_schema):
+    from fastapi.testclient import TestClient
+    main=pg_schema["main"];Session=pg_schema["session"]
+    client=TestClient(main.app);stamp=datetime.now(timezone.utc)+timedelta(hours=3)
+    denied=payload(str(uuid.uuid4()),"furnace-melt-01",stamp)
+    response=client.post("/api/telemetry/ingest/batch",json={"messages":[denied]},headers={"X-Gateway-Token":"not-the-token"})
+    assert response.status_code==401
+    accepted=payload(str(uuid.uuid4()),"furnace-melt-01",stamp+timedelta(seconds=1))
+    response=client.post("/api/telemetry/ingest/batch",json={"messages":[accepted]},headers={"X-Gateway-Token":"demo-gateway-token"})
+    assert response.status_code==200 and response.json()["results"][0]["accepted"] is True
+    with Session() as db:
+        assert db.scalar(select(func.count()).select_from(main.Telemetry).where(
+            main.Telemetry.message_id==accepted["message_id"]))==1
+
+    failed=payload(str(uuid.uuid4()),"furnace-hold-01",stamp+timedelta(seconds=2))
+    def fail_before_commit(_session):raise RuntimeError("injected test-only commit failure")
+    event.listen(Session.class_,"before_commit",fail_before_commit)
+    try:
+        response=client.post("/api/telemetry/ingest/batch",json={"messages":[failed]},
+            headers={"X-Gateway-Token":"demo-gateway-token"})
+    finally:event.remove(Session.class_,"before_commit",fail_before_commit)
+    assert response.status_code==200
+    body=response.json()
+    assert body["accepted_count"]==0 and body["results"][0]["status"]=="retry"
+    with Session() as db:
+        assert db.scalar(select(func.count()).select_from(main.Telemetry).where(
+            main.Telemetry.message_id==failed["message_id"]))==0
+        assert db.scalar(select(func.count()).select_from(main.TelemetryIngestionReceipt).where(
+            main.TelemetryIngestionReceipt.message_id==failed["message_id"]))==0
+
+
 def test_postgresql_artificial_50_150_250ms_per_statement_profiles(pg_schema):
     main=pg_schema["main"];measurements=[]
-    for delay in (50,150,250):
-        main.APP_ENV="benchmark";main._test_db_rtt_ms=delay;os.environ["APP_ENV"]="benchmark";os.environ["ERPSON_TEST_DB_RTT_MS"]=str(delay)
-        stats={"sql_statements":0,"executemany_calls":0,"db_execute_ms":0.0,"db_transaction_ms":0.0}
-        token=main._ingest_sql_stats.set(stats);start=time.perf_counter()
-        row=payload(str(uuid.uuid4()),"furnace-homo-01",datetime.now(timezone.utc)+timedelta(seconds=delay),False,710+delay/1000)
-        try:outcome=main.persist_batch_sync([main.TelemetryIn.model_validate(row)])[0]
-        finally:main._ingest_sql_stats.reset(token)
-        total_ms=(time.perf_counter()-start)*1000
-        assert outcome["accepted"] and stats["sql_statements"]>=5
-        assert stats["db_execute_ms"]>=stats["sql_statements"]*delay*.95
-        measurements.append({"artificial_statement_delay_ms":delay,"sql_statements":stats["sql_statements"],
-            "db_execute_ms":round(stats["db_execute_ms"],2),"total_ms":round(total_ms,2)})
-    assert measurements[0]["total_ms"]<measurements[1]["total_ms"]<measurements[2]["total_ms"]
-    print("PHASE231_ARTIFICIAL_DB_DELAY_PROFILE "+json.dumps(measurements,sort_keys=True))
-    main._test_db_rtt_ms=0;main.APP_ENV="test";os.environ["APP_ENV"]="test";os.environ.pop("ERPSON_TEST_DB_RTT_MS",None)
+    original_env,original_rtt=main.APP_ENV,main._test_db_rtt_ms
+    try:
+        for delay in (50,150,250):
+            main.APP_ENV="benchmark";main._test_db_rtt_ms=delay
+            os.environ["APP_ENV"]="benchmark";os.environ["ERPSON_TEST_DB_RTT_MS"]=str(delay)
+            stats={"sql_statements":0,"executemany_calls":0,"db_execute_ms":0.0,"db_transaction_ms":0.0}
+            token=main._ingest_sql_stats.set(stats);start=time.perf_counter()
+            row=payload(str(uuid.uuid4()),"furnace-homo-01",datetime.now(timezone.utc)+timedelta(seconds=delay),False,710+delay/1000)
+            try:outcome=main.persist_batch_sync([main.TelemetryIn.model_validate(row)])[0]
+            finally:main._ingest_sql_stats.reset(token)
+            total_ms=(time.perf_counter()-start)*1000
+            assert outcome["accepted"] and stats["sql_statements"]>=5
+            assert stats["db_execute_ms"]>=stats["sql_statements"]*delay*.95
+            measurements.append({"artificial_statement_delay_ms":delay,"sql_statements":stats["sql_statements"],
+                "db_execute_ms":round(stats["db_execute_ms"],2),"total_ms":round(total_ms,2)})
+        assert measurements[0]["total_ms"]<measurements[1]["total_ms"]<measurements[2]["total_ms"]
+        print("PHASE231_ARTIFICIAL_DB_DELAY_PROFILE "+json.dumps(measurements,sort_keys=True))
+    finally:
+        main._test_db_rtt_ms=original_rtt;main.APP_ENV=original_env
+        if os.getenv("APP_ENV")=="benchmark":os.environ.pop("APP_ENV",None)
+        os.environ.pop("ERPSON_TEST_DB_RTT_MS",None)
