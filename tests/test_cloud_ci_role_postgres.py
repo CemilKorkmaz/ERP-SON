@@ -39,6 +39,10 @@ def test_full_ci_cleanup_preflight_cli_benchmark_profile_and_fixture_isolation(t
         TENANT_A,
         expected_privileges,
     )
+    import sys
+    if str(Path(__file__).resolve().parents[1]) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
     from backend.scripts.setup_cloud_ci import (
         postgres_scram_verifier,
         provision_role,
