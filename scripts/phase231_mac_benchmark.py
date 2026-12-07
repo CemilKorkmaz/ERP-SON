@@ -6,7 +6,7 @@ phase22-int-tenant-a fixture, then removes exactly the generated message IDs and
 snapshots only when they still point at this run's own records. Use the shell wrapper locally.
 """
 from __future__ import annotations
-import argparse, concurrent.futures, json, os, subprocess, sys, time, uuid
+import argparse, concurrent.futures, hashlib, json, os, subprocess, sys, time, uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -45,21 +45,45 @@ def generated_row(config,machine_id,run_id,stamp,sequence):
         "temperature_target":750,"phase231_run_id":run_id}}
 
 
+def generate_profile_rows(config,machine_ids,run_id,stamp,start_sequence,count=None,interval_ms=0):
+    """Generate only for the already-validated fixture's machines (normal or burst)."""
+    machine_ids=tuple(machine_ids)
+    if not machine_ids:
+        raise ValueError("validated fixture has no machine IDs")
+    count=len(machine_ids) if count is None else count
+    return [generated_row(config,machine_ids[index % len(machine_ids)],run_id,
+                          stamp+timedelta(milliseconds=index*interval_ms),start_sequence+index)
+            for index in range(count)]
+
+
 class FixtureCleanup:
     """Validates one synthetic fixture and compensates only rows this run inserted."""
-    def __init__(self,config,token,profile):
+    def __init__(self,config,token,profile,preflight_only=False):
         from backend.app.models import (AlarmEvent,Factory,Gateway,GatewayHealth,Machine,MachineLatestValue,
             Telemetry,TelemetryIngestionReceipt,Tenant)
         self.models=(AlarmEvent,Factory,Gateway,GatewayHealth,Machine,MachineLatestValue,Telemetry,TelemetryIngestionReceipt,Tenant)
         self.AlarmEvent,self.Factory,self.Gateway,self.Health,self.Machine,self.Snapshot,self.Telemetry,self.Receipt,self.Tenant=self.models
         self.profile=profile
-        expected=FIXTURE_PROFILES[profile]
-        if profile!="phase231_ci":
-            raise RuntimeError("The dedicated CI cleanup identity is confined to phase231_ci; it cannot access the Phase 2.2 Mac fixture.")
+        from scripts.cloud_cleanup_preflight import CleanupPreflightError, verify_cleanup_readonly
+        expected=FIXTURE_PROFILES.get(profile)
+        if profile!="phase231_ci" or expected is None:
+            raise CleanupPreflightError("cleanup_fixture","fixture_missing")
         if (config.get("tenant_id"),config.get("factory_id"),config.get("gateway_id"))!=(expected["tenant_id"],expected["factory_id"],expected["gateway_id"]):
-            raise RuntimeError("Cloud write refused: config does not match the selected fixed synthetic fixture profile.")
+            raise CleanupPreflightError("cleanup_fixture","fixture_missing")
         machine_ids={str(m.get("machine_id")) for m in config.get("machines",[]) if m.get("machine_id")}
-        if machine_ids!=expected["machines"]:raise RuntimeError("Cloud write refused: fixture must contain exactly the three profile-specific synthetic machines.")
+        if machine_ids!=expected["machines"]:raise CleanupPreflightError("cleanup_fixture","fixture_missing")
+        self.preflight_result=verify_cleanup_readonly(
+            config,token,os.getenv("ERPSON_FIXTURE_DATABASE_URL",""),
+            os.getenv("ERPSON_EXPECTED_DB_HOST","").strip(),
+            os.getenv("ERPSON_FIXTURE_DB_ROLE","").strip())
+        if preflight_only:
+            self.tenant_id=expected["tenant_id"]
+            self.factory_id=expected["factory_id"]
+            self.gateway_id=expected["gateway_id"]
+            self.machine_ids=sorted(machine_ids)
+            self.backup={};self.message_ids=set();self.health_ids=set();self.cleaned=True
+            self.engine=None;self.Session=None
+            return
         raw=os.getenv("ERPSON_FIXTURE_DATABASE_URL","")
         expected_host=os.getenv("ERPSON_EXPECTED_DB_HOST","").strip()
         expected_role=os.getenv("ERPSON_FIXTURE_DB_ROLE","").strip()
@@ -69,11 +93,13 @@ class FixtureCleanup:
         if not parsed.drivername.startswith("postgresql") or parsed.host!=expected_host:
             raise RuntimeError("Cleanup DSN does not match the explicitly expected PostgreSQL host.")
         ca=query.get("sslrootcert")
-        if query.get("sslmode")!="verify-full" or not ca or not Path(str(ca)).is_file():
+        tls_verified=query.get("sslmode")=="verify-full" and bool(ca) and Path(str(ca)).is_file()
+        from backend.scripts.local_pg_test_security import is_disposable_ci_pg_url
+        if not tls_verified and not is_disposable_ci_pg_url(parsed,expected_role):
             raise RuntimeError("Cleanup DSN requires sslmode=verify-full and an existing CA file.")
         self.engine=create_engine(raw,pool_pre_ping=True)
         self.Session=sessionmaker(bind=self.engine,expire_on_commit=False)
-        from backend.scripts.cloud_ci_roles import CLEANUP_POLICIES, normalize_policy_expression
+        from backend.scripts.cloud_ci_roles import CLEANUP_POLICIES, ROLE_POLICY_NAMES, normalize_policy_expression
         with self.engine.connect() as conn:
             role,is_superuser,bypass_rls,can_create_db,can_create_role,can_replicate,can_inherit,*permissions=conn.execute(text("""
                 SELECT current_user, r.rolsuper, r.rolbypassrls, r.rolcreatedb, r.rolcreaterole,
@@ -150,7 +176,7 @@ class FixtureCleanup:
                     for table,name,cmd,qual,check,roles in policies}
         for table,expected_predicate in CLEANUP_POLICIES.items():
             row=policy_map.get(table)
-            if (not row or row[0]!='erp_cloud_ci_cleanup_scope' or row[1]!='ALL'
+            if (not row or row[0]!=ROLE_POLICY_NAMES[expected_role] or row[1]!='ALL'
                 or set(row[4])!={expected_role}
                 or normalize_policy_expression(row[2])!=normalize_policy_expression(expected_predicate)
                 or normalize_policy_expression(row[3])!=normalize_policy_expression(expected_predicate)):
@@ -161,7 +187,7 @@ class FixtureCleanup:
             tenant=db.get(self.Tenant,self.tenant_id);factory=db.get(self.Factory,self.factory_id);gateway=db.get(self.Gateway,self.gateway_id)
             if not (tenant and tenant.is_active and factory and factory.is_active and factory.tenant_id==self.tenant_id
                 and gateway and gateway.tenant_id==self.tenant_id and gateway.factory_id==self.factory_id and gateway.revoked_at is None
-                and gateway.credential_hash and gateway.credential_hash==__import__("hashlib").sha256(token.encode()).hexdigest()):
+                and gateway.credential_hash and gateway.credential_hash==hashlib.sha256(token.encode()).hexdigest()):
                 raise RuntimeError("Configured synthetic tenant/factory/gateway is absent, inactive, or token-mismatched; no write sent.")
             machines=db.scalars(select(self.Machine).where(self.Machine.id.in_(self.machine_ids),
                 self.Machine.tenant_id==self.tenant_id,self.Machine.factory_id==self.factory_id,
@@ -179,6 +205,8 @@ class FixtureCleanup:
 
     def record(self,rows):self.message_ids.update(str(row["message_id"]) for row in rows)
     def record_health_ids(self,ids):self.health_ids.update(str(value) for value in ids)
+    def close(self):
+        if self.engine is not None:self.engine.dispose()
 
     def cleanup(self):
         if self.cleaned:return True
@@ -264,9 +292,10 @@ def main():
         health=client.get(target+"/ready")
         if health.status_code!=200:raise RuntimeError("Local API is not ready; no synthetic message sent.")
         started=time.monotonic();base=datetime.now(timezone.utc);deadline=started+args.duration_seconds;next_sample=started;sequence=0
+        machine_ids=tuple(guard.machine_ids)
         while next_sample<deadline:
-            stamp=datetime.now(timezone.utc);batch=[generated_row(config,machine,run_id,stamp,sequence+i) for i,machine in
-                enumerate(("furnace-melt-01","furnace-hold-01","furnace-homo-01"))]
+            stamp=datetime.now(timezone.utc)
+            batch=generate_profile_rows(config,machine_ids,run_id,stamp,sequence)
             guard.record(batch);all_ids.extend(row["message_id"] for row in batch)
             sent_at=datetime.now(timezone.utc);t0=time.perf_counter()
             response=client.post(target+"/api/telemetry/ingest/batch",json={"messages":batch},headers=headers)
@@ -290,11 +319,8 @@ def main():
             if wait>0:time.sleep(wait)
         normal_elapsed=time.monotonic()-started
         # Capacity burst uses same dedicated machines/run ID, still cleaned with exact generated IDs.
-        burst=[];burst_stamp=datetime.now(timezone.utc)
-        for i in range(600):
-            row=generated_row(config,("furnace-melt-01","furnace-hold-01","furnace-homo-01")[i%3],run_id,
-                burst_stamp+timedelta(milliseconds=i),sequence+i)
-            burst.append(row)
+        burst_stamp=datetime.now(timezone.utc)
+        burst=generate_profile_rows(config,machine_ids,run_id,burst_stamp,sequence,count=600,interval_ms=1)
         chunks=[burst[i:i+50] for i in range(0,len(burst),50)]
         guard.record(burst);all_ids.extend(row["message_id"] for row in burst)
         burst_start=time.perf_counter()

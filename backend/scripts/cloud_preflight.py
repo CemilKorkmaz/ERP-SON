@@ -28,7 +28,7 @@ def verify_ci_runtime_scope(conn) -> dict[str, str] | None:
     """Verify exact effective grants, role attributes, RLS policies and required sequence scope."""
     from backend.scripts.cloud_ci_roles import (
         RUNTIME_DELETE, RUNTIME_INSERT, RUNTIME_POLICIES, RUNTIME_SELECT, RUNTIME_UPDATE,
-        RUNTIME_SEQUENCE_PRIVILEGES, expected_privileges, normalize_policy_expression,
+        RUNTIME_SEQUENCE_PRIVILEGES, ROLE_POLICY_NAMES, expected_privileges, normalize_policy_expression,
     )
     from sqlalchemy import text
 
@@ -93,7 +93,7 @@ def verify_ci_runtime_scope(conn) -> dict[str, str] | None:
                 "error": "CI runtime needs exactly one applicable fixed-scope RLS policy per allowed table."}
     for table,name,command,qual,check,roles in policies:
         expected_predicate = RUNTIME_POLICIES.get(table)
-        if (expected_predicate is None or name!='runtime_scope' or command!='ALL'
+        if (expected_predicate is None or name!=ROLE_POLICY_NAMES["erp_cloud_ci_runtime"] or command!='ALL'
                 or set(roles or [])!={'erp_cloud_ci_runtime'}
                 or normalize_policy_expression(qual) != normalize_policy_expression(expected_predicate)
                 or normalize_policy_expression(check) != normalize_policy_expression(expected_predicate)):

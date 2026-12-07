@@ -27,7 +27,7 @@ if str(ROOT) not in sys.path:
 
 from backend.scripts.cloud_ci_roles import (  # noqa: E402
     CLEANUP_DELETE, CLEANUP_INSERT, CLEANUP_POLICIES, CLEANUP_SELECT, CLEANUP_UPDATE,
-    PROJECT_REF, RUNTIME_DELETE, RUNTIME_INSERT, RUNTIME_POLICIES, RUNTIME_SELECT,
+    PROJECT_REF, ROLE_POLICY_NAMES, RUNTIME_DELETE, RUNTIME_INSERT, RUNTIME_POLICIES, RUNTIME_SELECT,
     RUNTIME_SEQUENCE_PRIVILEGES, RUNTIME_UPDATE,
 )
 
@@ -221,7 +221,7 @@ def provision_role(conn, role: str, password: str) -> None:
     is_runtime = role == "erp_cloud_ci_runtime"
     policy_map = role_policy_catalog()[role]
     targets = target_tables(policy_map)
-    policy_name = f"{role.removeprefix('erp_cloud_ci_')}_scope"
+    policy_name = ROLE_POLICY_NAMES[role]
     from psycopg import sql
 
     current_user, is_superuser, can_create_role, current_database = conn.execute("""
@@ -467,18 +467,19 @@ def verify_runtime() -> int:
 
 
 def verify_cleanup() -> int:
-    _fixture, expected_host, _ca = load_local_configuration()
-    token = read_private("gateway_token")
-    cleanup_dsn = read_private("cleanup_dsn")
-    env = os.environ.copy()
-    env.update({
-        "ERPSON_EXPECTED_DB_HOST": expected_host,
-        "ERPSON_FIXTURE_DATABASE_URL": cleanup_dsn,
-        "ERPSON_FIXTURE_DB_ROLE": "erp_cloud_ci_cleanup",
-    })
-    old = {key: os.environ.get(key) for key in ("ERPSON_EXPECTED_DB_HOST", "ERPSON_FIXTURE_DATABASE_URL", "ERPSON_FIXTURE_DB_ROLE")}
-    os.environ.update({key: value for key, value in env.items() if key in old})
+    """Read-only cleanup verification with safe, stage/category-specific diagnostics."""
+    keys = ("ERPSON_EXPECTED_DB_HOST", "ERPSON_FIXTURE_DATABASE_URL", "ERPSON_FIXTURE_DB_ROLE")
+    old = {key: os.environ.get(key) for key in keys}
+    checker = None
     try:
+        _fixture, expected_host, _ca = load_local_configuration()
+        token = read_private("gateway_token")
+        cleanup_dsn = read_private("cleanup_dsn")
+        os.environ.update({
+            "ERPSON_EXPECTED_DB_HOST": expected_host,
+            "ERPSON_FIXTURE_DATABASE_URL": cleanup_dsn,
+            "ERPSON_FIXTURE_DB_ROLE": "erp_cloud_ci_cleanup",
+        })
         import importlib.util
         path = ROOT / "scripts/phase231_mac_benchmark.py"
         spec = importlib.util.spec_from_file_location("phase231_ci_cleanup_preflight", path)
@@ -489,18 +490,52 @@ def verify_cleanup() -> int:
         config = {"tenant_id": profile["tenant_id"], "factory_id": profile["factory_id"],
                   "gateway_id": profile["gateway_id"], "machines": [{"machine_id": item, "tags": []}
                   for item in sorted(profile["machines"])]}
-        checker = module.FixtureCleanup(config, token, "phase231_ci")
-        checker.cleanup()  # With no run IDs this only closes its read-only verification connection.
+        checker = module.FixtureCleanup(config, token, "phase231_ci", preflight_only=True)
+        verification = checker.preflight_result
+        checker.close()  # Verification owns no run IDs and never calls the cleanup DML path.
+        checker = None
+        print(json.dumps({
+            "ok": True,
+            "stage": "cleanup_readonly_verification",
+            "category": "passed",
+            "read_only_transaction": bool(verification["read_only_transaction"]),
+            "writes_performed": False,
+        }, indent=2))
+        return 0
     except Exception as exc:
-        raise SetupBlocked(f"Cleanup role/fixture preflight failed ({type(exc).__name__}); no cleanup action was run.") from None
+        safe_categories = {
+            "tls_or_connection_error", "role_attributes_mismatch", "effective_grants_mismatch",
+            "rls_policy_name_mismatch", "rls_predicate_mismatch", "fixture_missing",
+            "gateway_token_mismatch", "machine_ownership_mismatch", "recent_gateway_heartbeat",
+            "readonly_transaction_failed",
+        }
+        category = getattr(exc, "category", "tls_or_connection_error")
+        if category not in safe_categories:
+            category = "tls_or_connection_error"
+        stage = getattr(exc, "stage", "cleanup_configuration")
+        if not isinstance(stage, str) or not stage.replace("_", "").isalnum():
+            stage = "cleanup_preflight"
+        safe_message = getattr(exc, "safe_message", "Cleanup verification failed; connection details were suppressed.")
+        print(json.dumps({
+            "ok": False,
+            "stage": stage[:80],
+            "category": category,
+            "error": safe_message,
+            "read_only_transaction": bool(getattr(exc, "read_only_transaction", False)),
+            "writes_performed": False,
+        }, indent=2), file=sys.stderr)
+        return 2
     finally:
+        if checker is not None:
+            try:
+                checker.close()
+            except Exception:
+                pass
         for key, value in old.items():
             if value is None:
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
-    print("Cleanup role passed the benchmark's fixed-scope RLS/grant/fixture preflight; no rows were changed.")
-    return 0
 
 
 def main() -> int:
