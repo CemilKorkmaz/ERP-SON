@@ -36,7 +36,24 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: python -m pip install -r backend/requirements.txt
-      - run: pytest -q -s
+      - name: Run PostgreSQL-enabled test suite
+        shell: bash
+        run: |
+          set +e
+          pytest -q -s --tb=short > "$RUNNER_TEMP/pytest.log" 2>&1
+          result=$?
+          cat "$RUNNER_TEMP/pytest.log"
+          if [ "$result" -ne 0 ]; then
+            python - "$RUNNER_TEMP/pytest.log" <<'PY'
+          from pathlib import Path
+          import sys
+          lines=Path(sys.argv[1]).read_text(errors="replace").splitlines()[-40:]
+          for line in lines:
+              safe=line.replace("%","%25").replace("\r","%0D").replace("\n","%0A").replace(":","%3A")
+              print(f"::error title=pytest failure::{safe}")
+          PY
+          fi
+          exit "$result"
       - run: npm ci --no-audit --no-fund
         working-directory: frontend
       - run: npm run build
