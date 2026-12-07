@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""One-command, bounded Supabase benchmark scoped to existing Phase 2.2 synthetic fixtures.
+
+It never opens the Gateway SQLite queue. It sends only generated telemetry for the isolated
+phase22-int-tenant-a fixture, then removes exactly the generated message IDs and restores
+snapshots only when they still point at this run's own records. Use the shell wrapper locally.
+"""
+from __future__ import annotations
+import argparse, concurrent.futures, json, os, subprocess, sys, time, uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+import httpx
+from sqlalchemy import create_engine, delete, select, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.orm import sessionmaker
+
+ROOT=Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:sys.path.insert(0,str(ROOT))
+EXPECTED_REF="dycumykhciwzplyiqftz"
+SAFE_TENANT="phase22-int-tenant-a"
+SAFE_FACTORY="phase22-int-factory-a"
+SAFE_GATEWAY="phase22-sim-gateway-a"
+SAFE_MACHINES={"furnace-melt-01","furnace-hold-01","furnace-homo-01"}
+SNAPSHOT_FIELDS=("factory_id","gateway_id","timestamp","message_id","quality","source","values_json")
+
+
+def percentile(values:list[float],p:float)->float:
+    if not values:return 0.0
+    ordered=sorted(values)
+    return round(ordered[min(len(ordered)-1,int((len(ordered)-1)*p))],2)
+
+
+def generated_row(config,machine_id,run_id,stamp,sequence):
+    return {"schema_version":1,"message_id":str(uuid.uuid4()),"tenant_id":config["tenant_id"],
+        "factory_id":config["factory_id"],"gateway_id":config["gateway_id"],"machine_id":machine_id,
+        "timestamp":stamp.isoformat(),"gateway_received_at":datetime.now(timezone.utc).isoformat(),
+        "source":"simulation","quality":"GOOD","values":{"temperature_actual":700+sequence%40,
+        "temperature_target":750,"phase231_run_id":run_id}}
+
+
+class FixtureCleanup:
+    """Validates one synthetic fixture and compensates only rows this run inserted."""
+    def __init__(self,config,token):
+        from backend.app.models import (AlarmEvent,Factory,Gateway,Machine,MachineLatestValue,
+            Telemetry,TelemetryIngestionReceipt,Tenant)
+        self.models=(AlarmEvent,Factory,Gateway,Machine,MachineLatestValue,Telemetry,TelemetryIngestionReceipt,Tenant)
+        self.AlarmEvent,self.Factory,self.Gateway,self.Machine,self.Snapshot,self.Telemetry,self.Receipt,self.Tenant=self.models
+        if (config.get("tenant_id"),config.get("factory_id"),config.get("gateway_id"))!=(SAFE_TENANT,SAFE_FACTORY,SAFE_GATEWAY):
+            raise RuntimeError("Cloud write refused: config must target only the existing phase22-int-tenant-a synthetic fixture.")
+        machine_ids={str(m.get("machine_id")) for m in config.get("machines",[]) if m.get("machine_id")}
+        if machine_ids!=SAFE_MACHINES:raise RuntimeError("Cloud write refused: synthetic fixture must contain exactly the three test machines.")
+        raw=os.getenv("ERPSON_FIXTURE_DATABASE_URL","")
+        expected_host=os.getenv("ERPSON_EXPECTED_DB_HOST","").strip()
+        expected_role=os.getenv("ERPSON_FIXTURE_DB_ROLE","").strip()
+        if not raw or not expected_host or not expected_role:
+            raise RuntimeError("Cloud cleanup DSN/expected host/fixture role are not configured; no write was sent.")
+        parsed=make_url(raw);query=dict(parsed.query)
+        if not parsed.drivername.startswith("postgresql") or parsed.host!=expected_host:
+            raise RuntimeError("Cleanup DSN does not match the explicitly expected PostgreSQL host.")
+        ca=query.get("sslrootcert")
+        if query.get("sslmode")!="verify-full" or not ca or not Path(str(ca)).is_file():
+            raise RuntimeError("Cleanup DSN requires sslmode=verify-full and an existing CA file.")
+        self.engine=create_engine(raw,pool_pre_ping=True)
+        self.Session=sessionmaker(bind=self.engine,expire_on_commit=False)
+        with self.engine.connect() as conn:
+            role,is_superuser=conn.execute(text("SELECT current_user, rolsuper FROM pg_roles WHERE rolname=current_user")).one()
+        if role!=expected_role or is_superuser:
+            self.engine.dispose();raise RuntimeError("Cleanup DB role is not the configured non-superuser fixture role.")
+        self.tenant_id=config["tenant_id"];self.factory_id=config["factory_id"];self.gateway_id=config["gateway_id"]
+        self.machine_ids=sorted(machine_ids);self.backup={};self.message_ids=set();self.cleaned=False
+        with self.Session() as db:
+            tenant=db.get(self.Tenant,self.tenant_id);factory=db.get(self.Factory,self.factory_id);gateway=db.get(self.Gateway,self.gateway_id)
+            if not (tenant and tenant.is_active and factory and factory.is_active and factory.tenant_id==self.tenant_id
+                and gateway and gateway.tenant_id==self.tenant_id and gateway.factory_id==self.factory_id and gateway.revoked_at is None
+                and gateway.credential_hash and gateway.credential_hash==__import__("hashlib").sha256(token.encode()).hexdigest()):
+                raise RuntimeError("Configured synthetic tenant/factory/gateway is absent, inactive, or token-mismatched; no write sent.")
+            machines=db.scalars(select(self.Machine).where(self.Machine.id.in_(self.machine_ids),
+                self.Machine.tenant_id==self.tenant_id,self.Machine.factory_id==self.factory_id,
+                self.Machine.gateway_id==self.gateway_id,self.Machine.is_active.is_(True))).all()
+            if {m.id for m in machines}!=machine_ids:raise RuntimeError("Synthetic fixture machine ownership check failed; no write sent.")
+            for mid in self.machine_ids:
+                row=db.get(self.Snapshot,(self.tenant_id,mid))
+                self.backup[mid]=({field:getattr(row,field) for field in SNAPSHOT_FIELDS} if row else None)
+            # Avoid racing an already-running simulator/gateway on the same synthetic fixture.
+            latest=db.scalar(select(text("max(observed_at)")).select_from(text("gateway_health"))
+                .where(text("tenant_id=:tenant AND gateway_id=:gateway")).params(tenant=self.tenant_id,gateway=self.gateway_id))
+            if latest is not None and (datetime.now(timezone.utc)-latest.replace(tzinfo=timezone.utc)
+                if latest.tzinfo is None else datetime.now(timezone.utc)-latest).total_seconds()<120:
+                raise RuntimeError("Synthetic fixture heartbeat is recent; stop its gateway before this isolated benchmark.")
+
+    def record(self,rows):self.message_ids.update(str(row["message_id"]) for row in rows)
+
+    def cleanup(self):
+        if self.cleaned:return True
+        self.cleaned=True
+        if not self.message_ids:
+            self.engine.dispose();return True
+        ids=sorted(self.message_ids)
+        try:
+            with self.Session.begin() as db:
+                db.execute(delete(self.Receipt).where(self.Receipt.message_id.in_(ids)))
+                db.execute(delete(self.Telemetry).where(self.Telemetry.message_id.in_(ids)))
+                for machine_id,previous in self.backup.items():
+                    current=db.get(self.Snapshot,(self.tenant_id,machine_id))
+                    # Never overwrite an intervening real/newer snapshot from another producer.
+                    if current is not None and current.message_id not in self.message_ids:continue
+                    if previous is None:
+                        if current is not None:db.delete(current)
+                    elif current is None:
+                        db.add(self.Snapshot(tenant_id=self.tenant_id,machine_id=machine_id,**previous))
+                    else:
+                        for field,value in previous.items():setattr(current,field,value)
+            with self.Session() as db:
+                left=db.scalar(select(text("count(*)")).select_from(self.Telemetry).where(self.Telemetry.message_id.in_(ids)))
+                receipts=db.scalar(select(text("count(*)")).select_from(self.Receipt).where(self.Receipt.message_id.in_(ids)))
+            if left or receipts:raise RuntimeError("Scoped cleanup verification found generated rows remaining.")
+            self.engine.dispose();return True
+        except Exception as exc:
+            self.engine.dispose()
+            raise RuntimeError(f"Automatic cleanup failed ({type(exc).__name__}); report the run ID for manual scoped cleanup.") from None
+
+
+def main():
+    from backend.scripts.local_env import load_cloud_local_env
+    parser=argparse.ArgumentParser(description="10-minute capped benchmark on the isolated existing Supabase synthetic fixture")
+    parser.add_argument("--config",default=os.getenv("GATEWAY_CONFIG","gateway/config.phase22-cloud.json"))
+    parser.add_argument("--url",default=None,help="Local API URL; defaults to backend_url in the synthetic gateway config")
+    parser.add_argument("--duration-seconds",type=int,default=600)
+    parser.add_argument("--sample-interval-seconds",type=float,default=2)
+    parser.add_argument("--confirm-cloud-project-ref",required=True)
+    parser.add_argument("--write",action="store_true",help="Explicitly authorize bounded synthetic writes; cleanup is automatic")
+    parser.add_argument("--report",default=None,help="JSON report path; default .demo-logs/phase231-report-<run>.json")
+    args=parser.parse_args()
+    load_cloud_local_env(ROOT)
+    if not args.write:parser.error("No requests sent. Invoke the wrapper which explicitly opts in with --write.")
+    if args.confirm_cloud_project_ref!=EXPECTED_REF or os.getenv("ERPSON_SUPABASE_PROJECT_REF")!=EXPECTED_REF:
+        parser.error("Cloud write blocked: project confirmation/environment do not match the existing ERP-SON project.")
+    if not 1<=args.duration_seconds<=600 or args.duration_seconds<600:
+        parser.error("Acceptance mode is fixed to a full 600-second normal-load window; shorter runs are not accepted.")
+    if not 2<=args.sample_interval_seconds<=2:parser.error("Normal polling interval is fixed at two seconds for this acceptance run.")
+    config_path=Path(args.config)
+    if not config_path.is_absolute():config_path=ROOT/config_path
+    if not config_path.is_file():parser.error("Existing synthetic gateway config is missing; no config/wizard will be generated.")
+    try:config=json.loads(config_path.read_text(encoding="utf-8"))
+    except Exception:parser.error("Synthetic gateway config is invalid; no request sent.")
+    token=os.getenv("GATEWAY_TOKEN","")
+    if not token:parser.error("Gateway token is not configured locally; no request sent.")
+    target=(args.url or config.get("backend_url","http://127.0.0.1:8000")).rstrip("/")
+    parsed=urlsplit(target)
+    if parsed.scheme not in {"http","https"} or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        parser.error("API URL must be a clean http(s) base URL without credentials/query/fragment.")
+    if parsed.hostname not in {"localhost","127.0.0.1","::1"}:
+        parser.error("Benchmark sends through the local authorized API only; direct remote URLs are refused.")
+    preflight=subprocess.run([sys.executable,str(ROOT/"backend/scripts/cloud_preflight.py")],cwd=ROOT,
+        env=os.environ.copy(),capture_output=True,text=True,check=False)
+    if preflight.returncode:parser.error("Read-only exact-project/TLS preflight failed; no benchmark request was sent.")
+    try:guard=FixtureCleanup(config,token)
+    except Exception as exc:parser.error(f"Synthetic fixture/cleanup preflight failed ({type(exc).__name__}); no request sent.")
+    run_id=uuid.uuid4().hex[:12];all_ids=[];latencies=[];source_ack=[];sql_stats=[];server_times=[]
+    results={"http_errors":0,"accepted":0,"inserted":0,"duplicates":0,"retries":0,"rejected":0}
+    report_path=Path(args.report) if args.report else ROOT/".demo-logs"/f"phase231-report-{run_id}.json"
+    started=None;cleanup_ok=False;cleanup_error=None;run_error=None;normal_ticks=0;burst_rate=0.0
+    headers={"X-Gateway-Token":token}
+    client=httpx.Client(timeout=30,limits=httpx.Limits(max_connections=8,max_keepalive_connections=8))
+    try:
+        health=client.get(target+"/ready")
+        if health.status_code!=200:raise RuntimeError("Local API is not ready; no synthetic message sent.")
+        started=time.monotonic();base=datetime.now(timezone.utc);deadline=started+args.duration_seconds;next_sample=started;sequence=0
+        while next_sample<deadline:
+            stamp=datetime.now(timezone.utc);batch=[generated_row(config,machine,run_id,stamp,sequence+i) for i,machine in
+                enumerate(("furnace-melt-01","furnace-hold-01","furnace-homo-01"))]
+            guard.record(batch);all_ids.extend(row["message_id"] for row in batch)
+            sent_at=datetime.now(timezone.utc);t0=time.perf_counter()
+            response=client.post(target+"/api/telemetry/ingest/batch",json={"messages":batch},headers=headers)
+            elapsed_ms=(time.perf_counter()-t0)*1000;latencies.append(elapsed_ms)
+            if response.status_code!=200:results["http_errors"]+=1
+            else:
+                body=response.json();performance=body.get("performance",{})
+                sql_stats.append(float(performance.get("sql_statements",0)))
+                server_times.append(float(performance.get("persistence_ms",0)))
+                by_id={str(x.get("message_id")):x for x in body.get("results",[])}
+                ack_at=datetime.now(timezone.utc)
+                for row in batch:
+                    outcome=by_id.get(row["message_id"],{});status=outcome.get("status","missing_ack")
+                    if outcome.get("accepted"):
+                        results["accepted"]+=1;results["duplicates" if outcome.get("duplicate") else "inserted"]+=1
+                        source_ack.append(max(0,(ack_at-sent_at).total_seconds()*1000))
+                    elif status=="retry":results["retries"]+=1
+                    else:results["rejected"]+=1
+            normal_ticks+=1;sequence+=3;next_sample=started+normal_ticks*args.sample_interval_seconds
+            wait=next_sample-time.monotonic()
+            if wait>0:time.sleep(wait)
+        normal_elapsed=time.monotonic()-started
+        # Capacity burst uses same dedicated machines/run ID, still cleaned with exact generated IDs.
+        burst=[];burst_stamp=datetime.now(timezone.utc)
+        for i in range(600):
+            row=generated_row(config,("furnace-melt-01","furnace-hold-01","furnace-homo-01")[i%3],run_id,
+                burst_stamp+timedelta(milliseconds=i),sequence+i)
+            burst.append(row)
+        chunks=[burst[i:i+50] for i in range(0,len(burst),50)]
+        guard.record(burst);all_ids.extend(row["message_id"] for row in burst)
+        burst_start=time.perf_counter()
+        def send(chunk):return client.post(target+"/api/telemetry/ingest/batch",json={"messages":chunk},headers=headers)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:responses=list(pool.map(send,chunks))
+        burst_elapsed=time.perf_counter()-burst_start;burst_rate=len(burst)/burst_elapsed if burst_elapsed else 0
+        for response,chunk in zip(responses,chunks):
+            if response.status_code!=200:results["http_errors"]+=1;continue
+            body=response.json();performance=body.get("performance",{})
+            sql_stats.append(float(performance.get("sql_statements",0)))
+            server_times.append(float(performance.get("persistence_ms",0)))
+            by_id={str(x.get("message_id")):x for x in body.get("results",[])}
+            for row in chunk:
+                outcome=by_id.get(row["message_id"],{});status=outcome.get("status","missing_ack")
+                if outcome.get("accepted"):
+                    results["accepted"]+=1;results["duplicates" if outcome.get("duplicate") else "inserted"]+=1
+                elif status=="retry":results["retries"]+=1
+                else:results["rejected"]+=1
+        # Verify IDs on PostgreSQL before cleanup; exact equality only, no broad table scans.
+        with guard.Session() as db:
+            expected=set(all_ids)
+            stored=set(db.scalars(select(guard.Telemetry.message_id).where(guard.Telemetry.message_id.in_(expected))).all())
+            receipts=set(db.scalars(select(guard.Receipt.message_id).where(guard.Receipt.message_id.in_(expected))).all())
+        integrity_ok=stored==set(all_ids) and receipts==set(all_ids) and len(all_ids)==len(set(all_ids))
+    except Exception as exc:
+        run_error=type(exc).__name__
+        results["http_errors"]+=1
+    finally:
+        client.close()
+        try:cleanup_ok=guard.cleanup()
+        except Exception as exc:cleanup_error=str(exc)
+    report={"run_id":run_id,"project_ref":EXPECTED_REF,"scope":"existing synthetic phase22 test tenant only",
+        "duration_seconds":round(normal_elapsed if "normal_elapsed" in locals() else max(0,time.monotonic()-(started or time.monotonic())),2),
+        "normal_sampling_seconds":args.sample_interval_seconds,"virtual_machines":3,"normal_generated":normal_ticks*3,
+        "total_generated_including_burst":len(all_ids),"accepted":results["accepted"],"inserted":results["inserted"],
+        "duplicates":results["duplicates"],"retry":results["retries"],"rejected":results["rejected"],"http_errors":results["http_errors"],
+        "normal_message_rate":round(normal_ticks*3/(normal_elapsed or 1),3),"capacity_burst_messages_per_second":round(burst_rate,2),
+        "api_ack_ms":{"p50":percentile(latencies,.5),"p95":percentile(latencies,.95),"max":round(max(latencies),2) if latencies else 0},
+        "source_to_api_ack_ms":{"p50":percentile(source_ack,.5),"p95":percentile(source_ack,.95),"max":round(max(source_ack),2) if source_ack else 0},
+        "server_persistence_ms":{"p50":percentile(server_times,.5),"p95":percentile(server_times,.95)},
+        "sql_statement_calls_per_batch":{"p50":percentile(sql_stats,.5),"p95":percentile(sql_stats,.95)},
+        "message_id_integrity":bool(locals().get("integrity_ok",False)),"cleanup_succeeded":cleanup_ok,
+        "run_error":run_error,
+        "cleanup_error":cleanup_error,"gateway_sqlite_queue":{"before":None,"after":None,"touched":False},
+        "history_backlog_test":"not performed by this direct HTTP runner; use CI PostgreSQL lane test",
+        "browser_render_latency":"not measured; API ACK is not ERP screen latency",
+        "note":"API/DB-side benchmark only; this does not establish real end-to-end browser latency."}
+    report_path.parent.mkdir(parents=True,exist_ok=True);report_path.write_text(json.dumps(report,indent=2,sort_keys=True),encoding="utf-8")
+    print(json.dumps(report,indent=2,sort_keys=True))
+    print(f"Report saved: {report_path}")
+    if not cleanup_ok or not report["message_id_integrity"] or results["http_errors"] or results["retries"] or results["rejected"]:
+        return 2
+    return 0
+
+if __name__=="__main__":raise SystemExit(main())

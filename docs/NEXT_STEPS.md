@@ -2,14 +2,15 @@
 
 ## Current Phase 2.3.1 next steps — 2026-12-05 UTC
 
-The older checklist below documents Phase 2.2 and is historical; the active priority is to complete reliability/performance verification without touching cloud credentials or user data.
+The older checklist below documents Phase 2.2 and is historical. PG CI SQL/backlog/10-minute profiles now passed; remaining gates require owner workstation/cloud and real browser observation.
 
-1. Run PostgreSQL 17 integration tests in an isolated disposable environment/CI. Verify they execute rather than skip; capture statement count, executemany calls, SQL/transaction times, concurrency/stale snapshot/alarm tests and artificial 50/150/250 ms statement-delay measurements.
-2. Perform a localhost-only bounded load test with synthetic data and a safe automatic cleanup plan (or fully disposable local DB). Measure the 3 virtual furnaces at 2-second sampling for at least 10 minutes; compare queue slope, accepted throughput, live p50/p95, history p50/p95, retry/reject rates and exact message-ID sets.
-3. Exercise 3500 queued history messages while new live messages continue, verify lane fairness and full backlog drain, restart/lease recovery, duplicate/retry safety and timestamp-conditional snapshot behavior.
-4. Validate browser reconnect/current snapshot and bounded WebSocket fanout. Resolve or document the Vite >500 kB chunk warning if appropriate.
-5. Do not run the current cloud benchmark: it does not automatically clean up inserted rows. Real Supabase testing requires explicit user approval, narrow synthetic IDs and reviewed automatic cleanup. Never inspect user secrets/config/queue files.
-6. Update technical report with measured results and limitations. Only when all acceptance gates pass, commit/push this active branch and verify CI for the exact SHA.
+1. On the Mac with the existing stack and synthetic Phase 2.2 fixture, first verify the fixture cleanup DB role/CA and use `./scripts/run_phase231_mac_benchmark.sh`. Review the generated `.demo-logs/phase231-report-<run>.json`, especially `cleanup_succeeded`, ID integrity, accepted/retry/reject and cleanup status. Do not share `.env.cloud.local` contents.
+2. The script intentionally does not touch/read the durable Gateway SQLite DB; queue values are `null`. Separately observe queue counts via approved operator UI/logs while the real Gateway is running. If its synthetic fixture heartbeat is recent, stop the test gateway before invoking the runner to avoid race/collisions.
+3. Measure source→ERP browser render p50/p95/max and frontend REST request counts with browser instrumentation; current CI API ACK is not UI timing. Measure real-network RTT separately from SQL statement delay.
+4. Validate Windows/Mac Gateway live/history scheduling/restart/lease recovery with synthetic isolated queue. Confirm `tail -f .demo-logs/cloud-gateway.log` output on the owner machine (no logs were captured in this workspace).
+5. Keep Phase 2.3.1 unaccepted until cloud/user Mac evidence proves real total throughput, queue stability, UI p95 ≤5 sec, history drain and exact IDs. Never use the general benchmark for cloud writes; it lacks cleanup.
+6. After code/report changes, push active branch and check exact-SHA CI; current CI success is documented in the technical report. Preserve `.env.cloud.local`, CA, existing Gateway config and SQLite DB.
+
 
 1. Recheck Git state and finish local tests/secret scan. Commit/push only `arena/4f3d5417-erp-son`; verify CI for exact SHA.
 2. Wait for Supabase connector/API recovery; verify project ref and read back Auth URL/allowlist plus optional settings changed/normalized by update. Do not repeat mutation until state is read.

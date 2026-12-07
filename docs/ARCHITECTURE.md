@@ -6,7 +6,7 @@ Batch ingestion now prepares/deduplicates receipts and scope lookups in bounded 
 
 Gateway HTTP mode has independent collector/writer/live sender/history sender/heartbeat/reporter responsibilities over the durable SQLite queue. Claim leases use per-send owner IDs, ACK is scoped to the lease owner and retries preserve queued messages. Live/history lanes are independently paced so slow history HTTP work does not block the live sender. The frontend updates live cards from timestamp-checked websocket events and batches selected-history updates for 750 ms; alarm refresh is change-triggered/debounced, gateway health refresh is 30 seconds, and reconnect loads current API snapshots.
 
-This design has only local test coverage so far; PostgreSQL tests skipped locally, CI is unverified, and long-load/backlog draining and browser reconnect are not yet acceptance-tested. The architecture is not evidence of the ≥10 msg/s or live p95 target. See `docs/PHASE2_3_1_TECHNICAL_REPORT.md`.
+PostgreSQL 17 CI verified batch auth/commit/rollback, duplicate conflict, concurrent snapshot/alarm and a 3500-message SQLite-lane→PostgreSQL drain with concurrent live ACK. A 10-minute 1.5 msg/s and separate 600-message burst passed in an in-process API/PG test. These results do not verify actual Gateway OPC UA, real network/Supabase or browser reconnect/render p95; they are not evidence of the real ≥10 msg/s or ≤5-second live UI acceptance gates. See `docs/PHASE2_3_1_TECHNICAL_REPORT.md`.
 
 ## Intended HTTP path
 

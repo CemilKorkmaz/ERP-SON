@@ -1,43 +1,91 @@
 # Phase 2.3.1 — canlı kuyruk ve batch ingestion teknik raporu
 
-**Durum: geliştirme/test aşamasında; kabul edilmedi.** Tarih: 2026-12-05 UTC. Branch: `arena/4f3d5417-erp-son`. Bu rapordaki yerel sonuçlar kullanıcı Mac mini/Supabase ölçümlerinden ayrıdır. Henüz commit, push veya Phase 2.3.1 CI sonucu yoktur.
+**Durum: geliştirme/test sürüyor; faz kabul edilmedi.** Aktif branch: `arena/4f3d5417-erp-son`. Checkpoint commit'leri aktif branch'e gönderildi; son değişiklik/rapor commit'i henüz takip edilecek. Eski kullanıcı ölçümleri aşağıdaki CI/yerel sonuçlardan ayrıdır.
 
-## Başlangıç bulgusu
+## Kullanıcı başlangıç ölçümü
 
-Kullanıcının beyan ettiği Mac mini M2/Supabase testinde 2 sn poll, batch 50, concurrency 2 ile 1015 sn içinde kuyruk net 956 mesaj büyümüş (~56,5/dk); 12:51:46 civarında 3423 pending, kaynak yaşı 964 sn olmuş ve Supabase sorgusunda 919 telemetri satırı görülmüş. Bu gözlemler kullanıcı tarafından sağlanmıştır; bu çalışma alanında tekrar üretilmiş/bağımsız doğrulanmış değildir ve 60 sn poll testleriyle aynı senaryo sayılmaz.
+Kullanıcının beyan ettiği Mac mini M2/Supabase testinde 2 sn poll, batch 50, concurrency 2 ile 1015 sn içinde kuyruk net 956 mesaj büyümüş (~56,5/dk); 12:51:46 civarında 3423 pending, kaynak yaşı 964 sn olmuş ve Supabase sorgusunda 919 telemetri satırı görülmüş. Bu çalışma alanında tekrarlanmadı; 60 sn poll senaryosuyla eşdeğer kabul edilmemelidir.
 
-## Kod değişiklikleri
+## Değişen bileşenler ve önemli davranışlar
 
-- `backend/app/main.py`: batch doğrulama/idempotency receipt erişimi, machine/factory/gateway scope, snapshot ve active-alarm okumalarını batch kapsamına çekme; bulk telemetry/receipt yazımları; PostgreSQL koşullu snapshot upsert; yalnız en yeni snapshot'a göre alarm lifecycle; SQL statement/executemany/DB execute/transaction/backend süreleri ve kabul/duplicate/retry/reject sonuçları. DB statement gecikme enjeksiyonu yalnız test/benchmark ortamında, 0–250 ms sınırıyla etkinleştirilebilir.
-- `gateway/core.py`: collector, dayanıklı SQLite writer, bağımsız live/history sender, heartbeat ve rapor görevleri; lane önceliği ve lease tabanlı ACK/retry/recovery; ACK yalnız sunucu sonucu başına; her HTTP lane çağrısı için ayrı lease owner; persistent HTTP istemcisi, ayrı timeout ayarları ve bounded metrik örnekleri. Kalıcı/geçici hatalar ayrı tutulur, başarısız/transient mesaj ACK ile silinmez.
-- `frontend/src/main.tsx`: canlı websocket snapshot güncellemesi, timestamp karşılaştırması; seçili trend için event’lerden ID ile tekilleştirilmiş 750 ms birleştirme; alarm isteği yalnız alarm alanı değiştiğinde ve 500 ms debounce ile; gateway health 30 sn, alarm fallback poll 60 sn. WebSocket reconnect mevcut API snapshot/history yüklemesini tetikler.
-- `scripts/benchmark_telemetry_batch.py`: capped JSONL/sentetik benchmark, reusable HTTP client, response başına sonuç/ID ACK kontrolü, p50/p95 ve SQL ölçümleri, cloud için read-only preflight. Cloud yazımı ayrıca opt-in ve proje-ref onayı ister. Otomatik cleanup yoktur; bu nedenle canlı cloud yazma testi, kullanıcı açık onayı ve temizleme planı olmadan yapılmadı/yapılmamalıdır.
-- `scripts/cloud_demo.py`: gateway shutdown wait konfigürasyonu; `.env.cloud.example` güncellendi. PostgreSQL 17 CI service ve opt-in PG testleri eklendi.
+- `backend/app/main.py` / `persist_batch_sync()`: aynı gateway/tenant/factory kapsamındaki batch doğrulanıyor; receipt, machine, snapshot ve active alarm okumaları toplulaştırılıyor; telemetry ve receipt yazımları iki executemany çağrısına indiriliyor; PostgreSQL snapshot `ON CONFLICT ... DO UPDATE ... WHERE excluded.timestamp > table.timestamp` ile atomik; advisory lock snapshot/alarm lifecycle eşzamanlılığını sıralıyor. Commit başarısızsa accepted ACK üretilmiyor. Ölçüm context'i statement execute, executemany, transaction ve API persistence sürelerini döndürüyor.
+- `gateway/core.py`: durable SQLite queue, live/history lane'leri, atomik `BEGIN IMMEDIATE` claim ve lease owner ile ACK, transient retry'de kaydı tutma, restart lease recovery, bağımsız lane sender/heartbeat/reporter. Kalıcı hata blocked/error kuyruğunda saklanıyor; eski mesaj ID/timestamp korunuyor. HTTP sender persistent client ve ayrı timeout'lar kullanıyor. WebSocket fanout bounded, commit sonrası best-effort.
+- WebSocket fanout ayrıca farklı embedded/TestClient event loop'larında loop'a bağlı asyncio queue'yu yeniden oluşturacak şekilde düzeltildi; bu davranış CI'da bulunan gerçek bir test hatasını giderdi.
+- `frontend/src/main.tsx`: live kartlar timestamp kontrolüyle olaydan güncelleniyor; seçili history event'leri ID ile 750 ms birleştiriliyor; alarm alanı değişince 500 ms debounce, gateway health 30 sn, alarm fallback poll 60 sn. Reconnect API snapshot/history yüklemesini başlatıyor. Önce/sonra REST çağrı sayısı ölçülmedi.
+- `tests/integration/test_phase231_postgres_batch.py`: yalnız testte oluşturulan rastgele PostgreSQL schema'sı; PostgreSQL 17 CI servisi. Eski ORM N+1 örüntüsüyle batch yazım, 25/50/100 SQL profili, exact duplicate/conflicting ID, concurrency/stale snapshot/alarm, DB tabanlı gateway auth, commit/rollback sonrası ACK, 3500 backlog ile canlı lane ve 50/150/250 ms statement gecikmesi testleri. Teardown yalnız o rastgele schema'yı kaldırır.
+- `scripts/phase231_mac_benchmark.py` ve `scripts/run_phase231_mac_benchmark.sh`: kullanıcı Mac'inde tek komutla çalışan, yalnız mevcut `phase22-int-tenant-a` sentetik fixture'ını kabul eden 10 dk API yükü + burst aracı. Kimlik doğrulama, CA/TLS, fixture ownership ve son gateway heartbeat preflight'i var. `gateway-data/phase22-cloud-gateway.sqlite3` dosyasını açmaz; benchmark HTTP API'ye doğrudan yazar. Yalnız ürettiği random ID'lere ait receipt/telemetry'yi temizler ve snapshot'ı sadece hâlâ kendi mesajını gösteriyorsa geri yükler. Cleanup başarısızsa nonzero exit ve raporda durum. Araç bu oturumda **çalıştırılmadı**; kullanıcı Mac'inde doğrulanmalıdır.
+- `scripts/benchmark_telemetry_batch.py` önceki genel araçtır; kendi başına sentetik kayıtları temizlemez. Gerçek cloud yazımı için bu genel aracı kullanmayın; yeni `run_phase231_mac_benchmark.sh` wrapper'ını kullanın.
 
-## Ölçüm durumu
+## PostgreSQL CI profilleri — ölçülmüş
 
-| Ölçüm | Eski/yeni veya sonuç | Doğrulama |
-|---|---|---|
-| Batch SQL statement sayısı | Eski N+1 için gerçek PostgreSQL sayısı henüz alınmadı. Yeni bulk entegrasyon testi ≤10 statement ve 2 executemany çağrısı bekliyor; gerçek ölçülen sayı henüz yok. | PostgreSQL testleri yerelde opt-in URL olmadığı için 4 skipped; CI sonucu yok. |
-| SQL süreleri / round-trip | Yeni API statement, executemany ve SQL süreleri raporlayacak. Sürücü statement sayısı network round-trip sayısına eşit olduğu varsayılmamalı; gerçek eski/yeni süre ve RTT alınmadı. | Doğrulanmadı. |
-| Yapay 50/150/250 ms DB statement gecikmesi | Ayrı PG testi ekli; gecikme Türkiye–Tokyo gerçek RTT olarak sunulmaz. | Henüz çalıştırılmadı. |
-| Yerel Python testleri | `pytest -q`: **43 passed, 4 skipped, 1 warning**. Ayrıca gateway/API/MQTT hedefli test: **19 passed**. | Son lease-owner değişikliği dahil. PG testleri skip. |
-| Python compile / JSON / whitespace | py_compile, `gateway/config.example.json` JSON doğrulama ve `git diff --check` başarılı. | Son değişikliklerden sonra tekrarlandı. |
-| Frontend build | `npm run build` başarılı; Vite 579.94 kB JS chunk uyarısı var. | Son websocket history batching değişikliği dahil. |
-| Normal yük (3 fırın, 2 sn, ≥10 msg/s, 10 dk) | Ölçülmedi. | Kabul iddiası yok. |
-| 3500 backlog, canlı p95 ≤5 sn, history boşalma ve ID bütünlüğü | Test kodu 3500 geçmiş kayıt varken live claim önceliğini kapsıyor; uçtan uca 3500 gerçek/yerel backlog boşaltımı, canlı p95 ve tam ID-set karşılaştırması yapılmadı. | Kabul iddiası yok. |
-| Gerçek Supabase | Cloud preflight/yazma yapılmadı; kullanıcı dosyaları okunmadı ve değiştirilmedi. | Kabul iddiası yok. |
+GitHub Actions job'u PostgreSQL 17 service container'ı, `ERPSON_PG_TEST_ENABLE=1` ve test-only geçici schema ile koştu. Mevcut çalışma alanında `psql`, `postgres`, Docker ve Podman yoktu; dolayısıyla bu sonuçlar **yerel PostgreSQL değil, CI PostgreSQL 17** sonuçlarıdır. GitHub log profilleri test kodunun `::notice` çıktısından alındı.
 
-CI workflow dosyası PostgreSQL 17 servisiyle `ERPSON_PG_TEST_ENABLE=1` ayarlıyor. Workflow değişikliği mevcut olması CI başarısı demek değildir; exact-SHA CI kanıtı henüz yoktur.
+### Eski ORM örüntüsü ve yeni bulk yol
 
-## Güvenli çalışma sınırları
+Aynı PostgreSQL CI koşusunda eski N+1 benzetimi, aynı mesajlar ve rollback ile karşılaştırıldı. `SQL call` SQLAlchemy/driver cursor-execute çağrısıdır; network round-trip sayısı değildir.
 
-`.env.cloud.local`, CA, `gateway/config.phase22-cloud.json` ve `gateway-data/phase22-cloud-gateway.sqlite3` okunmadı/kopyalanmadı/değiştirilmedi. Gerçek Supabase, ücretli servis, kullanıcı kayıtları ve DB şeması üzerinde işlem yoktur. Kullanıcı mesajı/secret/loglara kimlik bilgisi yazılmadı. PLC salt okunur; bu faz HTTP kapsamındadır.
+| Batch | Eski SQL call | Yeni SQL call | Yeni executemany | Eski DB execute ms | Yeni DB execute ms | Yeni transaction ms | Yeni wall ms |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 25 | 227 | 9 | 2 | 69.64 | 10.70 | 16.77 | 17.73 |
+| 50 | 450 | 9 | 2 | 130.02 | 14.97 | 22.57 | 24.24 |
+| 100 | 900 | 9 | 2 | 257.05 | 26.20 | 34.88 | 38.02 |
 
-## Kalan doğrulama ve kullanıcı adımları
+Bu CI servisindeki tek run'ın mikro saniye/ms değerleri runner/PG yerel profiline aittir; Supabase/Tokyo RTT veya üretim kapasitesi değildir. Gerçek DB network round-trip sayısı ölçülmedi. Eski örüntü testte her mesaj için ORM select/flush/insert simüle etti; eski/yeni transaction toplamı tamamen eşdeğer benchmark değildir (eski sütun driver execute toplamı, yeni `wall` sütunu baştan sona batch fonksiyonu).
 
-1. PostgreSQL 17 testlerini yalnız disposable izole DB/schema ile CI'da çalıştır; 4 entegrasyon testinin skip olmadığını ve logdaki SQL profillerini kaydet.
-2. Localhost benchmark için geçici, sentetik tenant/gateway ve otomatik temizleme kapsamı oluştur; 3 fırın/2 sn yükünü 10 dk çalıştır, ölçüm jsonl/ID setlerini koru; 3500 backlog altında live/history lane, p50/p95, kuyruk eğimi ve ID eşitliğini doğrula.
-3. Gerçek ağ RTT'sini ayrıca ölç; yapay statement-delay sonuçlarıyla karıştırma. Gerçek Supabase testi yalnız açık onay, küçük sentetik kayıt grubu ve doğrulanmış otomatik cleanup ile yapılabilir. Mevcut script cleanup yapmadığı için canlı cloud testi şu anda hazır/kabul edilebilir değildir.
-4. Yedi Türkçe durum raporunu güncel tut; tüm kabul ölçümleri gerçekleşmeden Phase 2.3.1 tamamlandı deme.
-5. Kabul kapıları sağlanınca mevcut branch'e commit/push ve exact SHA için GitHub CI durumunu doğrula.
+### Yapay DB statement gecikmesi
+
+Ayrı CI PostgreSQL testinde SQLAlchemy cursor execute başına `sleep()` enjekte edildi; bu **gerçek ağ gecikmesi değildir**.
+
+| Yapay statement gecikmesi | SQL call | DB execute toplamı | Fonksiyon toplamı |
+|---:|---:|---:|---:|
+| 50 ms | 7 | 356.49 ms | 361.74 ms |
+| 150 ms | 7 | 1057.29 ms | 1062.46 ms |
+| 250 ms | 7 | 1757.70 ms | 1762.92 ms |
+
+### 3500 history + eşzamanlı live — CI PostgreSQL
+
+`StoreAndForward` içine 3500 geçmiş sentetik mesaj ve 3 live mesaj kondu; `HttpDelivery` lane'leri aynı PostgreSQL-backed FastAPI batch endpoint'e yönlendirildi. History boşalırken live lane ayrı sender ile gönderildi.
+
+- History: 3500/3500 ACK; live: 3/3 ACK.
+- History kalan 0, live kalan 0, error queue 0; unique ID set'i telemetry ve receipt kümeleriyle eşitti; duplicate/retry/reject 0.
+- Drain toplamı 2.552 sn; history ACK hızı 1371.50 msg/s.
+- Live SQLite enqueue→API ACK gözlemi: 92.67 ms. Bu tek gözlemdir, p95 değildir; browser render/network latency değildir.
+- Bu, runner içinde FastAPI TestClient ve geçici PG schema'sıdır; Mac/Supabase gerçek RTT'si değildir.
+
+### 10 dakika normal yük + kapasite burst — CI PostgreSQL manuel yük çalıştırması
+
+Manuel `workflow_dispatch` input `run_ten_minute_load=true` ile 600 sn boyunca 3 virtual machine, 2 sn interval kullanıldı; ardından ayrı kapasite burst'i gönderildi.
+
+- Normal yük: 900 üretildi / 900 accepted; 1.500 msg/s, 600.0 sn.
+- Normal batch API ACK gecikmesi: p50 11.67 ms, p95 13.05 ms, max 65.66 ms.
+- Ayrı burst: 600/600, 0.326 sn, 1839.41 msg/s.
+- Testte generated, Telemetry ve receipt ID kümeleri eşitti; missing/duplicate/retry/reject 0.
+- Kapsam: GitHub runner içinde FastAPI TestClient + disposable PostgreSQL. Ağ, Gateway OPC UA collector, gerçek browser/websocket render ve Mac donanımı dahil değildir. 1.5 msg/s normal yük testi ≥10 msg/s sustained gateway kabulünü tek başına kanıtlamaz; burst de üretim ağında ölçülmedi.
+
+## Test, CI ve commit durumu
+
+- Yerel son tam suite (PostgreSQL kurulu olmadığı için opt-in PG testleri skip): **44 passed, 9 skipped, 1 warning**. Python compile, gateway example JSON ve `git diff --check` başarılı. `npm run build` başarılı; JS chunk >500 kB uyarısı var.
+- GitHub CI exact SHA `22a2484698bd7f6eaa6ca607ae2bbe54760f159a` / run `47805831361`: PostgreSQL 17 tests, `npm ci` ve frontend build **success**.
+- Aynı exact SHA, manual `run_ten_minute_load=true` / run `47806038466`: 11 dakikalık job **success** ve yukarıdaki 10 dakika sonuçları.
+- CI eski başarısız ara denemede WebSocket queue loop ownership test hatası bulundu ve düzeltildi; 3500 profile'dan önce eşzamanlı snapshot sample'ları testte eski timestamp seçmişti, test timestamps düzeltildi. En son yukarıdaki CI run'lar başarılı.
+- Son rapor ekleme ve Mac aracı exact-SHA CI sonrası değişikliktir; rapor commit'i için yeni SHA/CI takip edilmelidir.
+
+## Kabul edilmeyen / henüz doğrulanmayan ölçümler
+
+- Gerçek Supabase (project `dycumykhciwzplyiqftz`) yük/performance testi yapılmadı. `.env.cloud.local`, CA, gateway user config ve gerçek SQLite queue bu oturumda okunmadı/kopyalanmadı/değiştirilmedi; Supabase'e herhangi bir request/write yapılmadı.
+- Gerçek Mac/Supabase 10 dakika/3500 backlog, gerçek gateway kuyruk eğimi, OPC UA poll/read süreleri ve gateway→browser live p50/p95/max yok. 5 sn live p95 kabulü doğrulanmadı.
+- Frontend REST istek adetlerinin eski/yeni karşılaştırması ve gerçek browser reconnect/fanout testleri yok.
+- `scripts/run_phase231_mac_benchmark.sh` canlı Mac'te henüz denenmedi. Araç yalnız API ACK/DB ve fixture sentetik yazımını ölçer; gateway SQLite queue alanlarını bilerek `null` bırakır (`touched=false`) ve UI render süresi ölçmez.
+- Gateway için gerçek kullanıcı makinesinden log örneği alınmadı. Kod JSON `gateway_metrics` raporunu stdout'a unbuffered yazacak biçimde ayarlandı; kullanıcı log `tail -f` gözlemi henüz yok.
+
+## Tek komutlu Mac testi ve koruma kuralları
+
+Önkoşul: Mac'te mevcut `.env.cloud.local`, SSL CA ve daha önce kurulmuş `phase22-int-tenant-a` gateway config/fixtures olmalı; hiçbir setup wizard çalıştırılmaz. Cloud demo/API hazır olmalı, synthetic gateway heartbeat'i son 120 sn içinde olmamalı (çakışmayı önlemek için). Script mevcut ignored ayarları kendi makinesinde yükler, exact project/TLS read-only preflight yapar, yalnız üç sabit sentetik test makinesine yazar ve random run ID'leriyle scoped cleanup uygular. Gateway SQLite dosyasını açmaz veya değiştirmez.
+
+Tek komut: `./scripts/run_phase231_mac_benchmark.sh`
+
+Rapor varsayılan olarak `.demo-logs/phase231-report-<run-id>.json` konumuna yazılır. Başarılı çıkışta `cleanup_succeeded=true` ve `message_id_integrity=true` aranmalı. Hata/interrupt durumunda cleanup denetlenmeli; işlem zorla öldürülürse (`kill -9`/güç kaybı) otomatik cleanup garanti edilemez. Çıktıdaki API ACK gecikmesi ERP ekranı render p95'i değildir.
+
+## Güvenlik / teslim sınırları
+
+`.env.cloud.local`, SSL CA, `gateway/config.phase22-cloud.json`, `gateway-data/phase22-cloud-gateway.sqlite3` repository commit'lerine dahil edilmedi. Gerçek cloud'da migration/schema, tenant/user/PLC verisi, Auth kullanıcıları veya roller değiştirilmedi; servis/proje oluşturulmadı. PLC read-only. Gerçek Supabase acceptance ancak kullanıcının Mac benchmark raporu ve gerçek Gateway/browser ölçümleri geldikten sonra değerlendirilebilir.

@@ -1,5 +1,15 @@
 # ERP-SON AI / engineering handoff — Phase 2.2
 
+## Phase 2.3.1 continuation update
+
+Current phase remains **not accepted**. Exact-SHA checkpoint CI on `22a2484698bd7f6eaa6ca607ae2bbe54760f159a` passed PostgreSQL 17 tests and frontend build (run `47805831361`); manual 10-minute PG load CI (run `47806038466`) passed. Actual profiles, including SQL 25/50/100, synthetic per-statement delays, 3500 backlog drain and 10-minute API/PG load, are recorded in `docs/PHASE2_3_1_TECHNICAL_REPORT.md`.
+
+Measured caveat: CI normal-load API ACK p95 was 13.05 ms only inside FastAPI TestClient + disposable PostgreSQL; it is not Gateway-to-screen latency, not Supabase/Tokyo RTT, and does not validate ≤5 s real live p95. The concurrent backlog CI drain was 3500 history in 2.552 s with three live ACKs and exact ID integrity; no actual gateway OPC-UA or browser was part of it. CI batch SQL calls were 227/450/900 (former lookup pattern) vs 9 (bulk) for 25/50/100. Driver calls are not network round-trips.
+
+Latest local test evidence before the new standalone Mac script: 44 passed, 9 skipped (PG-only tests skipped locally); local PostgreSQL/Docker binaries are absent. A one-command Mac tool is now added: `scripts/run_phase231_mac_benchmark.sh` + `scripts/phase231_mac_benchmark.py`. It is not executed here. It requires existing synthetic Phase 2.2 fixture, `.env.cloud.local`, CA, DB cleanup role, and local API readiness; it refuses non-test tenant identity, opens no Gateway SQLite file, and performs exact-ID cleanup/snapshot compensation. Verify its first Mac execution report and cleanup before claiming cloud acceptance. No secrets/local user files were accessed in this workspace.
+
+Checkpoint commits already pushed; after documentation/script updates, verify the final branch SHA and CI again. Preserve real user credentials/config/queue and do not restart/reseed the Supabase setup. See the Phase 2.3.1 technical report for measured and unmeasured gates.
+
 ## Phase 2.3.1 handoff update — 2026-12-05 UTC
 
 Current branch is `arena/4f3d5417-erp-son`; Phase 2.3.1 is still unaccepted and uncommitted. See `docs/PHASE2_3_1_TECHNICAL_REPORT.md` for the source-of-truth test matrix. Latest local verification: `pytest -q` = 43 passed, 4 skipped, 1 warning; Python compile/config JSON/diff checks pass; frontend production build passes with a large-chunk warning. PostgreSQL opt-in tests skipped locally and CI has no result yet. No live Supabase test, 10-minute load, 3500-message drain, p50/p95 acceptance run or exact-SHA CI proof exists. Do not claim completion.

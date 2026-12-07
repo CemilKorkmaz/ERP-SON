@@ -2,7 +2,7 @@
 
 ## Phase 2.3.1 status — 2026-12-05 UTC
 
-Phase 2.3.1 remains in progress and is **not accepted**. The current uncommitted branch has batch ingestion optimization, telemetry SQL timing, PostgreSQL opt-in tests/CI service, isolated gateway live/history senders and frontend event coalescing. Latest tests: 43 passed, 4 skipped (PostgreSQL), 1 warning; frontend build passed with a bundle-size warning. No CI result, real PG result, 10-minute load, backlog drain, p50/p95, ID-set proof or live Supabase write is available. No Supabase or user-file mutation occurred. The detailed evidence and safe next steps are in `docs/PHASE2_3_1_TECHNICAL_REPORT.md`.
+Phase 2.3.1 remains in progress and is **not accepted**. Checkpoints are pushed to the active branch. Local: 44 passed, 9 skipped, 1 warning (local PG tools absent); frontend build passes with >500 kB warning. PostgreSQL 17 CI and manual 10-minute PG load have passed at SHA `22a2484698bd7f6eaa6ca607ae2bbe54760f159a`; SQL 25/50/100, 3500 backlog and artificial statement-delay profiles are measured in the technical report. These are isolated CI/API measurements, not real Supabase or Gateway-to-screen results. One-command Mac runner is added but not run. No Supabase or local user-file mutation occurred; 5-second live UI p95 and real cloud acceptance remain unverified. See `docs/PHASE2_3_1_TECHNICAL_REPORT.md`.
 
 **Date:** 2026-12-05 UTC. **Branch:** `arena/4f3d5417-erp-son`.
 
