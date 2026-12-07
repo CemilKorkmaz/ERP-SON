@@ -145,7 +145,7 @@ def test_postgresql_duplicate_receipt_conflict_and_transaction_failure_never_ack
 
 def test_postgresql_concurrent_old_sample_cannot_erase_snapshot_or_active_alarm(pg_schema):
     main=pg_schema["main"];Session=pg_schema["session"]
-    base=datetime.now(timezone.utc)+timedelta(minutes=1)
+    base=datetime.now(timezone.utc)+timedelta(hours=2)
     older=payload(str(uuid.uuid4()),"furnace-hold-01",base+timedelta(seconds=1),True,801)
     newer=payload(str(uuid.uuid4()),"furnace-hold-01",base+timedelta(seconds=2),True,802)
     def insert(row):return main.persist_batch_sync([main.TelemetryIn.model_validate(row)])[0]
