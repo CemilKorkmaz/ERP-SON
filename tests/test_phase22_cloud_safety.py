@@ -8,13 +8,47 @@ from pathlib import Path
 import pytest
 
 from gateway.core import run_http_gateway
-from backend.scripts import local_env, provision_phase22_auth_users
+from backend.scripts import local_env, provision_phase22_auth_users, setup_cloud
+from backend.app.supabase_keys import supabase_admin_key
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("phase22_cloud_demo", ROOT / "scripts/cloud_demo.py")
 cloud_demo = importlib.util.module_from_spec(spec)
 assert spec and spec.loader
 spec.loader.exec_module(cloud_demo)
+
+
+def test_new_supabase_secret_key_is_preferred_with_legacy_fallback(monkeypatch):
+    monkeypatch.setenv("SUPABASE_SECRET_KEY", "sb_secret_placeholder")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "legacy_placeholder")
+    assert supabase_admin_key() == "sb_secret_placeholder"
+    monkeypatch.delenv("SUPABASE_SECRET_KEY")
+    assert supabase_admin_key() == "legacy_placeholder"
+
+
+def test_fixture_rls_policy_scopes_only_synthetic_tenant_rows():
+    assert setup_cloud.fixture_scope_predicate("tenants", {}) == "id IN ('phase22-int-tenant-a','phase22-int-tenant-b')"
+    assert setup_cloud.fixture_scope_predicate("profiles", {}) is not None
+    assert "phase22-platform-admin@erp-son.example.com" in setup_cloud.fixture_scope_predicate("profiles", {})
+    assert setup_cloud.fixture_scope_predicate("machines", {"machines": {"tenant_id"}}) == \
+        "tenant_id IN ('phase22-int-tenant-a','phase22-int-tenant-b')"
+    assert setup_cloud.fixture_scope_predicate("telemetry", {"telemetry": {"tenant_id"}}) is None
+    assert setup_cloud.fixture_scope_predicate("role_permissions", {"role_permissions": {"role_id"}}) is None
+
+
+def test_generated_runtime_dsns_enforce_pooler_tls_and_secret_key_is_server_only(tmp_path):
+    ca = tmp_path / "root.crt"
+    ca.write_text("test CA placeholder", encoding="utf-8")
+    runtime, fixture = setup_cloud.make_dsns("aws-0-test.pooler.supabase.com", 5432, "postgres", ca,
+        "runtime-test-password-1234567890123456", "fixture-test-password-1234567890123456")
+    assert "sslmode=verify-full" in runtime and "sslrootcert=" in runtime
+    assert "erp_runtime.dycumykhciwzplyiqftz" in runtime
+    assert "erp_fixture.dycumykhciwzplyiqftz" in fixture
+    env_text = setup_cloud.build_env("aws-0-test.pooler.supabase.com", 5432, "postgres", ca,
+        runtime, fixture, "sb_publishable_test", "sb_secret_test", "random-gateway-token")
+    assert "SUPABASE_SECRET_KEY=sb_secret_test" in env_text
+    assert "VITE_SUPABASE_SECRET_KEY" not in env_text
+    assert "VITE_SUPABASE_PUBLISHABLE_KEY=sb_publishable_test" in env_text
 
 
 def test_local_cloud_env_loader_preserves_shell_override_and_parses_quotes(tmp_path, monkeypatch):
@@ -91,7 +125,8 @@ def test_auth_user_provisioning_refuses_to_call_admin_api_without_service_role(m
     monkeypatch.setenv("ERPSON_SUPABASE_PROJECT_REF", "dycumykhciwzplyiqftz")
     monkeypatch.setenv("SUPABASE_URL", "https://dycumykhciwzplyiqftz.supabase.co")
     monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
-    with pytest.raises(RuntimeError, match="SUPABASE_SERVICE_ROLE_KEY is unset"):
+    monkeypatch.delenv("SUPABASE_SECRET_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="SUPABASE_SECRET_KEY.*legacy SUPABASE_SERVICE_ROLE_KEY"):
         provision_phase22_auth_users.require_config()
 
 

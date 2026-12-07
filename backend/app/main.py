@@ -23,6 +23,7 @@ from sqlalchemy.exc import IntegrityError
 
 from .database import Base, SessionLocal, engine
 from .auth import UserContext, current_user, user_from_token, websocket_user
+from .supabase_keys import supabase_admin_key
 from .models import (AlarmAcknowledgement, AlarmEvent, AuditLog, Factory, FactoryAccess,
                      Gateway, Machine, MachineLatestValue, Permission, Profile, Role,
                      Telemetry, TelemetryIngestionReceipt, Tenant, TenantMembership, utcnow,
@@ -392,7 +393,7 @@ async def invite_tenant_user(tenant_id: str, body: UserInvite, user: UserContext
         raise HTTPException(403, "User invitation permission required")
     require_aal2(user)
     supabase_url=os.getenv("SUPABASE_URL", "").rstrip("/")
-    admin_key=os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+    admin_key=supabase_admin_key()
     if not supabase_url or not admin_key:
         raise HTTPException(503, "Supabase Auth Admin API is not configured")
     with SessionLocal() as db:

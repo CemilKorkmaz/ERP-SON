@@ -17,13 +17,19 @@ Phase 2.2 cloud telemetry is **not yet working**. The local SQLAlchemy preflight
 
 ## Supabase
 
+On 2026-12-05, read-only connector checks confirmed the exact ERP-SON project and returned no `erp_runtime` or `erp_fixture` roles. Catalog inspection showed RLS enabled on all 29 app tables, 12 existing `authenticated` policies, and no forced RLS. No role/GRANT/policy DDL was executed.
+
+Prepared cross-platform `setup-cloud.sh` / `setup-cloud.ps1` and `backend/scripts/setup_cloud.py`: private interactive password/API-key prompts, TLS-verified Session Pooler, restricted roles and explicit RLS policies, private ignored `.env.cloud.local`, automatic read-only preflight. Role design applies broad app-table service policy only to secret server-side `erp_runtime` (FastAPI tenant checks remain the user isolation boundary); `erp_fixture` write policy is restricted to the fixed synthetic fixture tables/tenants.
+
+Supabase key inventory shows a new Secret API Key type exists. App code now prefers `SUPABASE_SECRET_KEY` with legacy `SUPABASE_SERVICE_ROLE_KEY` fallback, server-only. Connector output included legacy key material; it was not copied to repo or used. See `docs/CLOUD_SETUP_REPORT_TR.md`.
+
 Before Auth write, project list confirmed exact ERP-SON ref `dycumykhciwzplyiqftz`. Auth update tool returned success changing Site URL to `http://localhost:5173` and allowlist to exact root and `/reset-password`; signup remained disabled in response. The subsequent Auth read returned 502, and project listing later returned 502; no post-write readback or further remote operation. The Auth update response exposed optional metadata fields as null that had non-null values previously, so owner should verify Auth configuration in Dashboard before use.
 
 Earlier known DB state: PostgreSQL 17.12, migration head `91485b87d171`, 29 app tables/RLS, empty telemetry. No migration was rerun.
 
 ## Tests and environment
 
-Final local suite: `pytest -q` → 28 passed, 1 cloud DB test skipped by explicit opt-in; compileall and `git diff --check` passed; frontend TypeScript/Vite build passed with 576.51 kB minified JS chunk warning. Preflight exact blocker: `DATABASE_URL is unset; set the runtime-role DSN securely in the current shell/secret manager.` No Docker, psql, Mosquitto or MQTT CLI. Supabase Auth Admin credentials not available. No MQTT, offline or Windows test.
+Current local suite: `pytest -q` → 31 passed, 1 cloud DB test skipped by explicit opt-in; compileall and `git diff --check` passed; frontend TypeScript/Vite build passed with 576.51 kB minified JS chunk warning. Preflight exact blocker: `DATABASE_URL is unset; set the runtime-role DSN securely in the current shell/secret manager.` No Docker, psql, Mosquitto or MQTT CLI. Supabase Auth Admin credentials not available. No MQTT, offline or Windows test.
 
 ## Status classifications
 

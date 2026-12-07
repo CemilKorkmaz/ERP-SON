@@ -207,3 +207,7 @@ The status below is the actual state at this report revision. “Partial” mean
 - Credential-shaped string scan in new scripts/report/workflow — no matches. The repository contains placeholder-only settings; no usable DSN, key or password was added.
 
 No cloud service, PostgreSQL transaction, Auth user, MQTT broker, simulator/Gateway process, screenshot or PLC was exercised by these checks.
+
+## N. 2026-12-05 setup-request addendum
+
+A later read-only Supabase connector check found that `erp_runtime` and `erp_fixture` do not exist. The 29 public application tables have RLS enabled; the 12 existing policies target `authenticated`; no role RLS policies were applied. A cross-platform local Pooler setup wizard and Secret API Key preference are now prepared in `setup-cloud.sh`, `setup-cloud.ps1`, `backend/scripts/setup_cloud.py`, and `backend/app/supabase_keys.py`. This newer setup code has not been run against the project. Detailed findings, service-role RLS boundary, local commands, secret-key exposure caution, and current test/CI state are in [`CLOUD_SETUP_REPORT_TR.md`](CLOUD_SETUP_REPORT_TR.md).

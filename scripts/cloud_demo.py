@@ -182,7 +182,8 @@ class Supervisor:
             wait_http(f"http://127.0.0.1:{ports['sim']}/health", sim, "OPC UA Simulator")
 
             api_env = child_env(values, ("DATABASE_URL", "APP_ENV", "SUPABASE_URL", "SUPABASE_JWT_ISSUER",
-                "SUPABASE_JWT_AUDIENCE", "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_AUTH_INVITE_REDIRECT_URL"))
+                "SUPABASE_JWT_AUDIENCE", "SUPABASE_SECRET_KEY", "SUPABASE_SERVICE_ROLE_KEY",
+                "SUPABASE_AUTH_INVITE_REDIRECT_URL"))
             api_env.update({"MQTT_ACK_LISTENER_ENABLED": "false", "GATEWAY_TOKEN": "", "APP_ENV": "cloud_test"})
             api = self.spawn("api", [sys.executable, "-m", "uvicorn", "app.main:app", "--app-dir", "backend",
                 "--host", "127.0.0.1", "--port", ports["api"]], ROOT, api_env)

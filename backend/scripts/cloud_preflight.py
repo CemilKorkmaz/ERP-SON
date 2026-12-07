@@ -76,9 +76,14 @@ def main() -> int:
                 WHERE table_schema='public' AND table_type='BASE TABLE'
             """)).scalars())
             missing = sorted(expected_tables - existing)
+            # Permission/RLS-aware SELECT check without reading or returning tenant rows.
+            conn.execute(text("SELECT 1 FROM public.tenants LIMIT 0")).all()
+            table_read_probe = True
         # Exercise a second pool checkout as a read-only pool sanity check.
         with engine.connect() as pooled:
             pool_probe = pooled.execute(text("SELECT 1")).scalar_one()
+        if role != "erp_runtime":
+            return fail(f"Connected as role '{role}', expected the dedicated erp_runtime role.")
         if superuser:
             return fail(f"Connected as PostgreSQL superuser role '{role}'; use a restricted runtime role instead.")
         if bypass_rls:
@@ -98,6 +103,7 @@ def main() -> int:
             "alembic_revision": revision,
             "application_tables_visible": len(expected_tables),
             "pool_probe": pool_probe,
+            "table_select_probe": table_read_probe,
             "writes_performed": False,
             "migrations_run": False,
         }, indent=2))

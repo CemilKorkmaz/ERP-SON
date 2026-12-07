@@ -16,12 +16,12 @@
 
 ## Final local regression/build checkpoint in this work session
 
-- `source .venv/bin/activate && pytest -q` → **28 passed, 1 skipped** in 4.59s. The skipped test is the explicitly opt-in remote SQLAlchemy preflight; no DB credentials were present. One Starlette/AnyIO deprecation warning.
+- `source .venv/bin/activate && pytest -q` → **31 passed, 1 skipped** in 4.20s. The skipped test is the explicitly opt-in remote SQLAlchemy preflight; no DB credentials were present. One Starlette/AnyIO deprecation warning.
 - `python -m compileall -q backend gateway scripts tests` → passed.
 - `(cd frontend && npm run build)` → TypeScript + Vite build passed. Bundle: 576.51 kB minified JS, 165.56 kB gzip; Vite warns the chunk is above 500 kB.
 - `git diff --check` → passed.
 - `.env.cloud.local` and generated cloud Gateway config both confirmed ignored by Git.
-- GitHub CI run `47650814286` passed on implementation commit `ad2d3052ea736451b500acc581582252ae5f0967`: Python dependency install, pytest, frontend `npm ci`, and production build all passed. Documentation-only follow-up `81398a6c87738efb5c5d15450f2af61595b40b42` also passed CI run `47650906619`; no application source changed in that commit.
+- The previous code commit `ac25ecc12e2795ca7d583cf75f0859f9c405111a` passed CI run `47651146910`. The newly added Session Pooler wizard and Secret Key support are local-tested in the results above; their push-triggered exact-SHA CI is pending.
 
 These local checks do not prove Supabase connectivity, Auth, MQTT, Windows, or cloud E2E. The preflight remains blocked before connection because the runtime DSN is absent.
 

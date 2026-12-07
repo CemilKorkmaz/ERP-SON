@@ -37,9 +37,10 @@ def require_config() -> tuple[str, str, str]:
         raise RuntimeError(f"Explicit cloud-test opt-in and exact project ref {REF} are required.")
     if os.getenv("SUPABASE_URL", "").rstrip("/") != expected_url:
         raise RuntimeError("SUPABASE_URL does not match the authorized project.")
-    key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+    from backend.app.supabase_keys import supabase_admin_key
+    key = supabase_admin_key()
     if not key:
-        raise RuntimeError("SUPABASE_SERVICE_ROLE_KEY is unset in the local secret environment; no Auth request made.")
+        raise RuntimeError("SUPABASE_SECRET_KEY (preferred) or legacy SUPABASE_SERVICE_ROLE_KEY is unset; no Auth request made.")
     for _email, password_name, _display, _role in USERS:
         password = os.getenv(password_name, "")
         if len(password) < 16:

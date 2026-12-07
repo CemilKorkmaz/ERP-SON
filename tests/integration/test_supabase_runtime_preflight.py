@@ -23,7 +23,10 @@ def test_fastapi_runtime_dsn_reaches_only_the_authorized_supabase_project():
     assert report["ok"] is True
     assert report["project_ref"] == "dycumykhciwzplyiqftz"
     assert report["alembic_revision"] == "91485b87d171"
+    assert report["runtime_role"] == "erp_runtime"
     assert report["runtime_is_superuser"] is False
+    assert report["runtime_bypasses_rls"] is False
+    assert report["table_select_probe"] is True
     assert report["application_tables_visible"] == 29
     assert report["writes_performed"] is False
     assert report["migrations_run"] is False
