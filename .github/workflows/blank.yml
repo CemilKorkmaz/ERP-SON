@@ -4,12 +4,12 @@ on:
     branches: [main, 'arena/**']
   pull_request:
   workflow_dispatch:
-  inputs:
-    run_ten_minute_load:
-      description: 'Run 10-minute normal-load and 10 msg/s disposable PostgreSQL tests'
-      required: false
-      type: boolean
-      default: false
+    inputs:
+      run_ten_minute_load:
+        description: 'Run 10-minute normal-load and 10 msg/s disposable PostgreSQL tests'
+        required: false
+        type: boolean
+        default: false
 jobs:
   verify:
     runs-on: ubuntu-latest
