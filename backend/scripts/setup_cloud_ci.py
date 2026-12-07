@@ -18,7 +18,6 @@ import secrets
 import subprocess
 import sys
 from pathlib import Path
-from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -27,7 +26,7 @@ if str(ROOT) not in sys.path:
 from backend.scripts.cloud_ci_roles import (  # noqa: E402
     CLEANUP_DELETE, CLEANUP_INSERT, CLEANUP_POLICIES, CLEANUP_SELECT, CLEANUP_UPDATE,
     PROJECT_REF, RUNTIME_DELETE, RUNTIME_INSERT, RUNTIME_POLICIES, RUNTIME_SELECT,
-    RUNTIME_UPDATE, expected_privileges,
+    RUNTIME_UPDATE,
 )
 
 SECRET_FILENAMES = {
@@ -90,7 +89,7 @@ def postgres_scram_verifier(password: str) -> str:
     client_key = hmac.new(salted, b"Client Key", hashlib.sha256).digest()
     stored_key = hashlib.sha256(client_key).digest()
     server_key = hmac.new(salted, b"Server Key", hashlib.sha256).digest()
-    encode = lambda value: base64.b64encode(value).decode("ascii").rstrip("=")
+    encode = lambda value: base64.b64encode(value).decode("ascii")
     return f"SCRAM-SHA-256$4096:{encode(salt)}${encode(stored_key)}:{encode(server_key)}"
 
 
@@ -189,15 +188,103 @@ def role_policy_catalog():
     }
 
 
+def target_tables(policy_map: dict[str, str]) -> set[str]:
+    """Return only the tables covered by the already-selected role policy map."""
+    return set(policy_map)
+
+
+def psycopg_conninfo_from_url(admin_url, connect_timeout: int = 10) -> str:
+    """Convert a SQLAlchemy URL object to libpq conninfo (psycopg rejects dialect URLs)."""
+    from psycopg.conninfo import make_conninfo
+
+    query = dict(admin_url.query)
+    params = {
+        "host": admin_url.host,
+        "port": admin_url.port,
+        "dbname": admin_url.database,
+        "user": admin_url.username,
+        "password": admin_url.password,
+        "connect_timeout": connect_timeout,
+    }
+    for key in ("sslmode", "sslrootcert", "sslcert", "sslkey", "sslcrl", "sslcompression", "ssl_min_protocol_version", "ssl_max_protocol_version"):
+        if key in query:
+            params[key] = query[key]
+    return make_conninfo(**{key: value for key, value in params.items() if value is not None})
+
+
+def provision_role(conn, role: str, password: str) -> None:
+    """Create one fixed CI role and its grants/policies inside caller's transaction."""
+    if role not in ROLE_NAMES:
+        raise SetupBlocked("Only the fixed CI runtime or cleanup role can be provisioned.")
+    is_runtime = role == "erp_cloud_ci_runtime"
+    policy_map = role_policy_catalog()[role]
+    targets = target_tables(policy_map)
+    policy_name = f"{role.removeprefix('erp_cloud_ci_')}_scope"
+    from psycopg import sql
+
+    current_user, is_superuser, can_create_role, current_database = conn.execute("""
+        SELECT current_user,r.rolsuper,r.rolcreaterole,current_database()
+        FROM pg_roles WHERE rolname=current_user
+    """).fetchone()
+    if conn.execute("SELECT rolname FROM pg_roles WHERE rolname=%s", (role,)).fetchone():
+        raise SetupBlocked(f"Target role {role} already exists; this wizard never alters, rotates, or drops roles.")
+    existing_tables = {row[0]: (row[1], row[2]) for row in conn.execute("""
+        SELECT c.relname,c.relrowsecurity,pg_get_userbyid(c.relowner)
+        FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='public' AND c.relkind IN ('r','p') AND c.relname=ANY(%s)
+    """, (list(targets),)).fetchall()}
+    if set(existing_tables) != targets:
+        raise SetupBlocked("One or more required application tables are absent; no role was created.")
+    if any(not rls for rls, _owner in existing_tables.values()):
+        raise SetupBlocked("RLS must already be enabled on every target table; this wizard does not enable or alter RLS.")
+    if not is_superuser and not can_create_role:
+        raise SetupBlocked("Current database identity lacks CREATEROLE; no database changes were made.")
+    if not is_superuser and any(owner != current_user for _rls, owner in existing_tables.values()):
+        raise SetupBlocked("Current identity must own every target table or be a database administrator; no changes made.")
+    collisions = conn.execute("""
+        SELECT tablename,policyname FROM pg_policies
+        WHERE schemaname='public' AND policyname=%s
+    """, (policy_name,)).fetchall()
+    if collisions:
+        raise SetupBlocked("A target CI policy name already exists; refusing to replace or reinterpret it.")
+
+    connection_limit = 4 if is_runtime else 2
+    conn.execute(sql.SQL(
+        "CREATE ROLE {} LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE "
+        "NOINHERIT NOREPLICATION NOBYPASSRLS CONNECTION LIMIT {}"
+    ).format(sql.Identifier(role), sql.Literal(postgres_scram_verifier(password)), sql.Literal(connection_limit)))
+    conn.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+        sql.Identifier(current_database), sql.Identifier(role)))
+    conn.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(sql.Identifier(role)))
+
+    if is_runtime:
+        conn.execute(sql.SQL("GRANT SELECT ON TABLE {} TO {}").format(
+            sql.Identifier("public", "alembic_version"), sql.Identifier(role)))
+        select_tables, insert_tables, update_tables, delete_tables = (
+            RUNTIME_SELECT, RUNTIME_INSERT, RUNTIME_UPDATE, RUNTIME_DELETE)
+    else:
+        select_tables, insert_tables, update_tables, delete_tables = (
+            CLEANUP_SELECT, CLEANUP_INSERT, CLEANUP_UPDATE, CLEANUP_DELETE)
+    for table in sorted(select_tables):
+        conn.execute(sql.SQL("GRANT SELECT ON TABLE {} TO {}").format(
+            sql.Identifier("public", table), sql.Identifier(role)))
+    for privilege, tables in (("INSERT", insert_tables), ("UPDATE", update_tables), ("DELETE", delete_tables)):
+        for table in sorted(tables):
+            conn.execute(sql.SQL("GRANT {} ON TABLE {} TO {}").format(
+                sql.SQL(privilege), sql.Identifier("public", table), sql.Identifier(role)))
+    for table, predicate in policy_map.items():
+        identifier = sql.Identifier("public", table)
+        predicate_sql = sql.SQL(predicate)
+        conn.execute(sql.SQL("CREATE POLICY {} ON {} FOR ALL TO {} USING ({}) WITH CHECK ({})").format(
+            sql.Identifier(policy_name), identifier, sql.Identifier(role), predicate_sql, predicate_sql))
+
+
 def apply_role(role: str) -> int:
     if role not in ROLE_NAMES:
         raise SetupBlocked("Only the fixed CI runtime or cleanup role can be provisioned.")
     fixture, expected_host, ca_path = load_local_configuration()
     is_runtime = role == "erp_cloud_ci_runtime"
     password = read_private("runtime_password" if is_runtime else "cleanup_password")
-    policy_map = role_policy_catalog()[role]
-    targets = set(policy_map)
-    policy_name = f"{role.removeprefix('erp_cloud_ci_')}_scope"
     confirm_ref(f"This will create ONLY the new {role} role and its fixed RLS policies")
     from sqlalchemy.engine import make_url
     admin_raw = getpass.getpass("Elevated database-owner DSN (hidden; local use only): ")
@@ -214,67 +301,10 @@ def apply_role(role: str) -> int:
         raise SetupBlocked("Elevated DSN must contain a password entered only at the hidden local prompt.")
 
     import psycopg
-    from psycopg import sql
-    targets = target_tables()
-    policy_map = role_policy_catalog()
-    with psycopg.connect(admin_raw, connect_timeout=10) as conn:
+    admin_conninfo = psycopg_conninfo_from_url(admin_url)
+    with psycopg.connect(admin_conninfo) as conn:
         with conn.transaction():
-            current_user, is_superuser, can_create_role, current_database = conn.execute("""
-                SELECT current_user,r.rolsuper,r.rolcreaterole,current_database()
-                FROM pg_roles WHERE rolname=current_user
-            """).fetchone()
-            role_rows = conn.execute("SELECT rolname FROM pg_roles WHERE rolname=%s", (role,)).fetchall()
-            if role_rows:
-                raise SetupBlocked(f"Target role {role} already exists; this wizard never alters, rotates, or drops roles.")
-            existing_tables = {row[0]: (row[1], row[2]) for row in conn.execute("""
-                SELECT c.relname,c.relrowsecurity,pg_get_userbyid(c.relowner)
-                FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-                WHERE n.nspname='public' AND c.relkind IN ('r','p') AND c.relname=ANY(%s)
-            """, (list(targets),)).fetchall()}
-            if set(existing_tables) != targets:
-                raise SetupBlocked("One or more required application tables are absent; no role was created.")
-            if any(not rls for rls, _owner in existing_tables.values()):
-                raise SetupBlocked("RLS must already be enabled on every target table; this wizard does not enable or alter RLS.")
-            if not is_superuser and not can_create_role:
-                raise SetupBlocked("Current database identity lacks CREATEROLE; no database changes were made.")
-            if not is_superuser and any(owner != current_user for _rls, owner in existing_tables.values()):
-                raise SetupBlocked("Current identity must own every target table or be a database administrator; no changes made.")
-            collisions = conn.execute("""
-                SELECT tablename,policyname FROM pg_policies
-                WHERE schemaname='public' AND policyname=%s
-            """, (policy_name,)).fetchall()
-            if collisions:
-                raise SetupBlocked("A target CI policy name already exists; refusing to replace or reinterpret it.")
-
-            connection_limit = 4 if is_runtime else 2
-            conn.execute(sql.SQL(
-                "CREATE ROLE {} LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE "
-                "NOINHERIT NOREPLICATION NOBYPASSRLS CONNECTION LIMIT {}"
-            ).format(sql.Identifier(role), sql.Literal(postgres_scram_verifier(password)), sql.Literal(connection_limit)))
-            conn.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
-                sql.Identifier(current_database), sql.Identifier(role)))
-            conn.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(sql.Identifier(role)))
-
-            if is_runtime:
-                conn.execute(sql.SQL("GRANT SELECT ON TABLE {} TO {}").format(
-                    sql.Identifier("public", "alembic_version"), sql.Identifier(role)))
-                select_tables, insert_tables, update_tables, delete_tables = (
-                    RUNTIME_SELECT, RUNTIME_INSERT, RUNTIME_UPDATE, RUNTIME_DELETE)
-            else:
-                select_tables, insert_tables, update_tables, delete_tables = (
-                    CLEANUP_SELECT, CLEANUP_INSERT, CLEANUP_UPDATE, CLEANUP_DELETE)
-            for table in sorted(select_tables):
-                conn.execute(sql.SQL("GRANT SELECT ON TABLE {} TO {}").format(
-                    sql.Identifier("public", table), sql.Identifier(role)))
-            for privilege, tables in (("INSERT", insert_tables), ("UPDATE", update_tables), ("DELETE", delete_tables)):
-                for table in sorted(tables):
-                    conn.execute(sql.SQL("GRANT {} ON TABLE {} TO {}").format(
-                        sql.SQL(privilege), sql.Identifier("public", table), sql.Identifier(role)))
-            for table, predicate in policy_map.items():
-                identifier = sql.Identifier("public", table)
-                predicate_sql = sql.SQL(predicate)
-                conn.execute(sql.SQL("CREATE POLICY {} ON {} FOR ALL TO {} USING ({}) WITH CHECK ({})").format(
-                    sql.Identifier(policy_name), identifier, sql.Identifier(role), predicate_sql, predicate_sql))
+            provision_role(conn, role, password)
     print(f"Only {role} and its fixed-scope policies/grants were created. No other roles, users, fixtures, telemetry, or SQLite data were modified.")
     return 0
 

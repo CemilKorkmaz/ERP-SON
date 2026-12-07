@@ -74,7 +74,7 @@ def test_role_ddl_uses_local_scram_verifier_not_plaintext_password():
     verifier = setup.postgres_scram_verifier(password)
     assert verifier.startswith("SCRAM-SHA-256$4096:")
     assert password not in verifier
-    assert re.fullmatch(r"SCRAM-SHA-256\$4096:[A-Za-z0-9+/]+\$[A-Za-z0-9+/]+:[A-Za-z0-9+/]+", verifier)
+    assert re.fullmatch(r"SCRAM-SHA-256\$4096:[A-Za-z0-9+/]+={0,2}\$[A-Za-z0-9+/]+={0,2}:[A-Za-z0-9+/]+={0,2}", verifier)
 
 
 def test_ci_setup_help_exposes_preflight_as_safe_default():
@@ -115,9 +115,36 @@ def test_ci_environment_builder_requires_new_narrow_runtime_identity(tmp_path):
 
 def test_policy_normalization_requires_exact_comparisons_not_marker_presence():
     expected = "tenant_id='phase22-int-tenant-a' AND machine_id IN ('phase231-ci-furnace-melt-01','phase231-ci-furnace-hold-01')"
-    rendered = "((tenant_id = 'phase22-int-tenant-a'::text) AND (machine_id = ANY (ARRAY['phase231-ci-furnace-melt-01'::text, 'phase231-ci-furnace-hold-01'::text])))"
+    rendered = "((tenant_id = 'phase22-int-tenant-a'::text) AND (machine_id = ANY (ARRAY['phase231-ci-furnace-melt-01'::character varying, 'phase231-ci-furnace-hold-01'::character varying])))"
     assert cloud_ci_roles.normalize_policy_expression(rendered) == cloud_ci_roles.normalize_policy_expression(expected)
     assert cloud_ci_roles.normalize_policy_expression("tenant_id <> 'phase22-int-tenant-a'") != cloud_ci_roles.normalize_policy_expression("tenant_id = 'phase22-int-tenant-a'")
+
+
+def test_role_policy_selection_and_sqlalchemy_dsn_to_libpq_conversion():
+    from sqlalchemy.engine import URL
+    from psycopg.conninfo import conninfo_to_dict
+
+    setup = load_setup_module()
+    runtime_policies = setup.role_policy_catalog()["erp_cloud_ci_runtime"]
+    cleanup_policies = setup.role_policy_catalog()["erp_cloud_ci_cleanup"]
+    assert setup.target_tables(runtime_policies) == set(runtime_policies)
+    assert setup.target_tables(cleanup_policies) == set(cleanup_policies)
+    assert setup.target_tables(runtime_policies) != setup.target_tables(cleanup_policies)
+
+    url = URL.create(
+        "postgresql+psycopg", username="erp_cloud_ci_runtime", password="local-password",
+        host="db.example.invalid", port=5432, database="postgres",
+        query={"sslmode": "verify-full", "sslrootcert": "/private/test-ca.pem"},
+    )
+    conninfo = setup.psycopg_conninfo_from_url(url)
+    parsed = conninfo_to_dict(conninfo)
+    assert parsed["host"] == "db.example.invalid"
+    assert parsed["user"] == "erp_cloud_ci_runtime"
+    assert parsed["dbname"] == "postgres"
+    assert parsed["sslmode"] == "verify-full"
+    assert parsed["sslrootcert"] == "/private/test-ca.pem"
+    assert "postgresql+psycopg://" not in conninfo
+    assert parsed["password"] == "local-password"
 
 
 def test_setup_role_policy_constants_are_fixed_ci_only():

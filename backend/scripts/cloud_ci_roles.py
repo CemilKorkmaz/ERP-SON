@@ -12,7 +12,11 @@ def normalize_policy_expression(expression: str | None) -> str:
     """Canonicalize pg_get_expr output for exact fixed-policy comparison."""
     value = (expression or "").lower().replace('"', "")
     value = re.sub(r"(\w+)\s+in\s*\(([^()]*)\)", r"\1=any(array[\2])", value)
-    value = re.sub(r"::[a-z_][a-z0-9_]*(?:\[\])?", "", value)
+    value = re.sub(
+        r"::(?:character varying|timestamp(?: with time zone| without time zone)?|double precision|[a-z_][a-z0-9_]*)(?:\[\])?",
+        "",
+        value,
+    )
     return re.sub(r"[\s()]", "", value)
 
 
