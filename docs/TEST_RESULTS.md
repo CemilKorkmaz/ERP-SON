@@ -21,7 +21,7 @@
 - `(cd frontend && npm run build)` → TypeScript + Vite build passed. Bundle: 576.51 kB minified JS, 165.56 kB gzip; Vite warns the chunk is above 500 kB.
 - `git diff --check` → passed.
 - `.env.cloud.local` and generated cloud Gateway config both confirmed ignored by Git.
-- The previous code commit `ac25ecc12e2795ca7d583cf75f0859f9c405111a` passed CI run `47651146910`. The newly added Session Pooler wizard and Secret Key support are local-tested in the results above; their push-triggered exact-SHA CI is pending.
+- Setup wizard/Secret Key code commit `d6048f7822f0e9a38d498b6cf31deac2e3463db5` passed exact-SHA CI run `47764599258` (Python install, pytest, npm ci, frontend build). CI does not run remote Supabase DDL or connect to the database.
 
 These local checks do not prove Supabase connectivity, Auth, MQTT, Windows, or cloud E2E. The preflight remains blocked before connection because the runtime DSN is absent.
 

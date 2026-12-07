@@ -1,6 +1,6 @@
 # ERP-SON AI / engineering handoff — Phase 2.2
 
-**Branch:** `arena/4f3d5417-erp-son` only. Previous head `ac25ecc12e2795ca7d583cf75f0859f9c405111a` passed CI run `47651146910`. New local Session Pooler wizard/Secret Key changes are under validation and must be committed/pushed to this branch and checked at exact SHA.
+**Branch:** `arena/4f3d5417-erp-son` only. Session Pooler wizard/Secret Key commit `d6048f7822f0e9a38d498b6cf31deac2e3463db5` was pushed and passed exact-SHA CI run `47764599258`. No remote DB mutation was performed.
 
 ## Hard constraints
 
@@ -21,7 +21,7 @@ Use only Supabase ref `dycumykhciwzplyiqftz`, re-confirm before every remote mut
 
 ## Required continuation
 
-1. Finish source/doc checks, commit and push to this branch only; verify the new exact SHA CI.
+1. Setup wizard code is pushed and its exact-SHA CI passed; these report updates are documentation-only and should be pushed to this branch with the same exact-SHA check.
 2. Before running role DDL, re-list projects and confirm the exact ref. On the owner's machine run `bash setup-cloud.sh` (macOS) or `./setup-cloud.ps1` (Windows). Enter exact Session Pooler details and CA locally; the wizard creates `.env.cloud.local` and runs read-only preflight automatically. Do not paste credentials into chat.
 3. Review/acknowledge that `erp_runtime` is a trusted backend policy and not per-user RLS. Never give its DSN to frontend; retain backend tenant enforcement.
 4. Verify Auth URL config in Dashboard because prior management connector readback got 502. New Secret Key is preferred in backend, old service_role is fallback only. Connector key metadata response included a legacy key value; assess rotation/revocation privately.

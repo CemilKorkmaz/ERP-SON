@@ -53,7 +53,7 @@ Supabase API-key envanterinde yeni formatta publishable ve Secret Key kayıtlar�
 - Önceki yerel denemede `DATABASE_URL` unset olduğu için cloud preflight bağlantıdan önce çıkmıştı. Şu anda kullanıcının indirdiği dosya/Pooler adresi bu workspace'te yok.
 - Proje üzerinde hiçbir DB değişikliği yapılmadı.
 - Son yerel doğrulama: `pytest -q` **31 passed, 1 skipped** (remote preflight opt-in skip, 4.20s); `compileall`, `git diff --check` ve frontend TypeScript/Vite build başarılı. Vite 500 kB üstü JS chunk uyarısı verdi.
-- Son sihirbaz/Secret Key kodu henüz bu rapor hazırlanırken push edilmedi; önceki commit `ac25ecc12e2795ca7d583cf75f0859f9c405111a` için CI run `47651146910` yeşildi. Yeni kod commit/push sonrası CI exact SHA ayrıca doğrulanacaktır.
+- Sihirbaz/Secret Key uygulaması commit `d6048f7822f0e9a38d498b6cf31deac2e3463db5` olarak push edildi; exact SHA için GitHub CI run `47764599258` başarılı. Bu CI DDL'yi Supabase'e uygulamaz; yalnız kurulum kodu, pytest ve frontend build'i doğrular.
 - Windows/macOS sihirbazları gerçek işletim sistemlerinde çalıştırılmadı. Pooler, RLS DDL ve otomatik preflight remote olarak uygulanıp çalıştırılmadı.
 
 ## Çalıştırma adımları
@@ -89,4 +89,6 @@ Aynı wizard adımlarını takip edin. Terminalde `Preflight passed` gelmeden Ga
 
 ## Raporlanan test/CI ve sonraki adım
 
-Bu teslimatın test sonuçları, yeni setup kodu için son test çalıştırması ve güncel commit/CI durumu tamamlandıktan sonra buraya eklenecektir. Bu rapor yalnızca kurulum hazırlığı ve salt-okunur connector bulgularını kaydeder; gerçek cloud bağlantısı başarılı olmuş gibi yorumlanmamalıdır.
+`pytest -q`: **31 passed, 1 skipped**; skipped test remote PostgreSQL preflight (opt-in; bu ortamda DSN yok). `compileall`, `git diff --check`, frontend TypeScript/Vite build başarılı; Vite >500 kB chunk advisory verdi. CI run `47764599258` exact commit `d6048f7822f0e9a38d498b6cf31deac2e3463db5` için geçti.
+
+Sonraki adım kullanıcı bilgisayarında `setup-cloud.sh` veya `setup-cloud.ps1` çalıştırmak; Session Pooler bağlantısı, CA, parola ve API Secret Key değerlerini sadece sihirbazın yerel prompt'larına girmek ve `Preflight passed` sonucunu görmek. Bu rapor hazırlık ve salt-okunur katalog bulgularını kaydeder; gerçek cloud bağlantısı başarılı olmuş gibi yorumlanmamalıdır.
