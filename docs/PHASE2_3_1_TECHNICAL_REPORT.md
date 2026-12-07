@@ -1,6 +1,6 @@
 # Phase 2.3.1 — canlı kuyruk ve batch ingestion teknik raporu
 
-**Durum: geliştirme/test sürüyor; faz kabul edilmedi.** Aktif branch: `arena/4f3d5417-erp-son`. Commit `c9b99cc31352503dc848a62c2f1b4bd316850a99` push edildi; exact-SHA CI run `47809553529` passed (PostgreSQL tests + frontend build). Runner artık başlamadan önce cleanup role için gereken dar tablo yetkilerini kontrol eder; eksik yetkide herhangi bir write gönderilmez. Eski kullanıcı ölçümleri aşağıdaki CI/yerel sonuçlardan ayrıdır.
+**Durum: geliştirme/test sürüyor; faz kabul edilmedi.** Aktif branch: `arena/4f3d5417-erp-son`. CI/cloud automation code checkpoint `623491892e9a3f0c1b2199b221de2658a727cf78` exact-SHA CI run `47814368144` passed (PostgreSQL tests + frontend build). Manual Supabase workflow added, but GitHub environment/secrets configuration is unverified and the workflow has not been run. Benchmark cleanup role verifies fixed CI fixture grants/RLS before any write. Eski kullanıcı ölçümleri aşağıdaki CI/yerel sonuçlardan ayrıdır.
 
 ## Kullanıcı başlangıç ölçümü
 
@@ -26,9 +26,9 @@ Aynı PostgreSQL CI koşusunda eski N+1 benzetimi, aynı mesajlar ve rollback il
 
 | Batch | Eski SQL call | Yeni SQL call | Yeni executemany | Eski DB execute ms | Yeni DB execute ms | Yeni transaction ms | Yeni wall ms |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 25 | 227 | 9 | 2 | 47.42 | 4.98 | 9.56 | 10.21 |
-| 50 | 450 | 9 | 2 | 67.51 | 6.36 | 11.80 | 12.97 |
-| 100 | 900 | 9 | 2 | 151.17 | 11.11 | 16.91 | 18.99 |
+| 25 | 227 | 9 | 2 | 63.69 | 9.18 | 15.29 | 16.22 |
+| 50 | 450 | 9 | 2 | 111.64 | 12.49 | 18.64 | 20.16 |
+| 100 | 900 | 9 | 2 | 228.21 | 20.04 | 27.42 | 30.34 |
 
 Bu CI servisindeki tek run'ın mikro saniye/ms değerleri runner/PG yerel profiline aittir; Supabase/Tokyo RTT veya üretim kapasitesi değildir. Gerçek DB network round-trip sayısı ölçülmedi. Eski örüntü testte her mesaj için ORM select/flush/insert simüle etti; eski/yeni transaction toplamı tamamen eşdeğer benchmark değildir (eski sütun driver execute toplamı, yeni `wall` sütunu baştan sona batch fonksiyonu).
 
@@ -38,9 +38,9 @@ Ayrı CI PostgreSQL testinde SQLAlchemy cursor execute başına `sleep()` enjekt
 
 | Yapay statement gecikmesi | SQL call | DB execute toplamı | Fonksiyon toplamı |
 |---:|---:|---:|---:|
-| 50 ms | 7 | 358.45 ms | 363.13 ms |
-| 150 ms | 7 | 1058.46 ms | 1063.29 ms |
-| 250 ms | 7 | 1758.67 ms | 1763.77 ms |
+| 50 ms | 7 | 356.68 ms | 361.92 ms |
+| 150 ms | 7 | 1058.14 ms | 1063.39 ms |
+| 250 ms | 7 | 1757.30 ms | 1762.50 ms |
 
 ### 3500 history + eşzamanlı live — CI PostgreSQL
 
@@ -48,8 +48,8 @@ Ayrı CI PostgreSQL testinde SQLAlchemy cursor execute başına `sleep()` enjekt
 
 - History: 3500/3500 ACK; live: 3/3 ACK.
 - History kalan 0, live kalan 0, error queue 0; unique ID set'i telemetry ve receipt kümeleriyle eşitti; duplicate/retry/reject 0.
-- Son exact-SHA normal CI drain toplamı 1.264 sn; history ACK hızı 2769.78 msg/s.
-- Live SQLite enqueue→API ACK gözlemi: 75.22 ms. Bu tek gözlemdir, p95 değildir; browser render/network latency değildir.
+- Son exact-SHA normal CI drain toplamı 2.022 sn; history ACK hızı 1730.65 msg/s.
+- Live SQLite enqueue→API ACK gözlemi: 26.02 ms. Bu tek gözlemdir, p95 değildir; browser render/network latency değildir.
 - Bu, runner içinde FastAPI TestClient ve geçici PG schema'sıdır; Mac/Supabase gerçek RTT'si değildir.
 
 ### 10 dakika normal yük + kapasite burst — CI PostgreSQL manuel yük çalıştırması
@@ -64,11 +64,22 @@ Manuel `workflow_dispatch` input `run_ten_minute_load=true` ile 600 sn boyunca 3
 
 ## Test, CI ve commit durumu
 
-- Yerel son tam suite (PostgreSQL kurulu olmadığı için opt-in PG testleri skip): **44 passed, 9 skipped, 1 warning**. Python compile, gateway example JSON ve `git diff --check` başarılı. `npm run build` başarılı; JS chunk >500 kB uyarısı var.
-- Current runner SHA `c9b99cc31352503dc848a62c2f1b4bd316850a99` / exact-SHA CI run `47809553529`: PostgreSQL 17 tests, `npm ci` ve frontend build **success**. Runner için Python compile, shell syntax ve `--help` smoke check de lokal geçti.
+- Yerel son tam suite: **47 passed, 9 skipped, 1 warning**. PostgreSQL/cloud opt-in testleri gerektiğinde skip edildi. Python compile, shell/Node/YAML checks, `git diff --check` başarılı. `npm run build` başarılı; JS chunk >500 kB uyarısı var.
+- Cloud workflow/docs checkpoint `623491892e9a3f0c1b2199b221de2658a727cf78` / exact-SHA CI run `47814368144`: PostgreSQL 17 tests, `npm ci` ve frontend build **success**. Bu standart CI run'ı Supabase bağlantısı veya cloud workflow dispatch değildir.
+- Run `47814368144` benchmark profilleri: 25/50/100 bulk eski DB execute 63.69/111.64/228.21 ms, yeni 9.18/12.49/20.04 ms; statement delay testleri 361.92/1063.39/1762.50 ms total; history/live test 3500+3 ACK, toplam 2.022 sn, live gözlem 26.02 ms. Bunlar disposable PostgreSQL CI/TestClient profilleridir, cloud/Mac ölçümü değildir.
 - Manual `run_ten_minute_load=true` / run `47806038466` SHA `22a2484698bd7f6eaa6ca607ae2bbe54760f159a`: 11 dakikalık job **success** ve 10 dakika sonuçları. Backend/Gateway code was unchanged by later Mac-script/docs-only commits.
-- CI eski başarısız ara denemede WebSocket queue loop ownership test hatası bulundu ve düzeltildi; 3500 profile'dan önce eşzamanlı snapshot sample'ları testte eski timestamp seçmişti, test timestamps düzeltildi. En son yukarıdaki CI run'lar başarılı.
-- Son rapor ekleme ve Mac aracı exact-SHA CI sonrası değişikliktir; rapor commit'i için yeni SHA/CI takip edilmelidir.
+- CI eski başarısız ara denemede WebSocket queue loop ownership test hatası bulundu ve düzeltildi; 3500 profile'dan önce eşzamanlı snapshot sample'ları testte eski timestamp seçmişti, test timestamps düzeltildi. Son exact-SHA run başarılı.
+- GitHub Actions runner ayrıca Node.js 20 deprecation annotation bildirdi (actions/checkout@v4, setup-node@v4, setup-python@v5 mevcut run'da Node 24'e zorlandı); bu uyarı test başarısızlığı değildir ve action runtime uyumluluğu sonraki bakımda gözden geçirilmeli.
+- Bu teknik rapor sonradan güncellendi; yalnız dokümantasyon revizyonu henüz yeni commit/CI ile doğrulanmadı.
+
+## Güncel read-only Supabase schema/RLS incelemesi
+
+Supabase connector ile doğru proje ref'i/region ve DB/REST/Auth sağlık durumu read-only doğrulandı; PostgreSQL 17 ve `public.alembic_version=91485b87d171` gözlendi. Yalnız `tenants`, `factories`, `gateways`, `plc_devices`, `machines`, `tags`, `tag_mappings` şema kolonları/nullable bilgileri okundu; seed scriptinin kullandığı alanlar mevcut şemayla uyuşuyor. Hiçbir SQL write, migration, seed, Auth değişikliği veya telemetri isteği yapılmadı.
+
+- `erp_fixture` ve `erp_runtime` mevcut; katalogda ikisi de login, non-superuser, non-BYPASSRLS, no-create-role/DB, NOINHERIT. `erp_fixture` için target 7 tablonun tamamında RLS etkin ve sahibi `postgres`; `erp_fixture_phase22_scope` policy mevcut ve A ile B sentetik tenant ID'lerini sınırlar. `erp_fixture` target fixture tablolarında SELECT/INSERT/UPDATE almış; DELETE yok. Bu, one-time seed'in kodda sabit CI-A IDs dışına yazmaması ve mevcut row/token mismatch'te rollback etmesiyle uyumlu, ancak rol policy'si A+B kapsamlıdır.
+- `erp_cloud_ci_cleanup` rolü şu an yok (read-only role catalog sorgusu); telemetry/receipt/latest-value tablolarda yalnız `erp_runtime` ve `authenticated` policy'leri görüldü. Bu nedenle GitHub benchmark cleanup role/secret henüz hazır değil. Dokümandaki dar cleanup role SQL şablonu yalnız owner tarafından ayrı onayla uygulanabilir; burada çalıştırılmadı.
+- Connector DB sorgularındaki `current_user` `postgres` ve `BYPASSRLS=true` idi. Bu connector oturumu uygulamanın `erp_runtime` DSN'i değildir; gerçek runtime TLS/role preflight, effective grants via `erp_cloud_ci_cleanup`, PostgREST/Auth veya fixture seed doğrulanmış sayılmaz. `erp_runtime` privileges/policies katalogda backend trust policy olarak mevcut, fakat runner'ın runtime connection'ı denenmedi.
+- Repository environment, required reviewer, branch protection/deployment rules, Actions variables/secrets GitHub API'de okunamadı (403); bunların varlığı/yokluğu bilinmiyor. Exact-SHA normal CI `47814368144` passed; bu Supabase workflow dispatch değildir.
 
 ## Kabul edilmeyen / henüz doğrulanmayan ölçümler
 

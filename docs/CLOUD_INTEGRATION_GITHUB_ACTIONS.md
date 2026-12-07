@@ -14,6 +14,12 @@ Rapor JSON/Markdown olarak 14 gün saklanan Actions Artifact'e yüklenir. Yalnı
 
 > Mevcut proje gerçek ERP Supabase projesidir; ayrı bir ücretsiz/ücretli test projesi oluşturulmadı. En güçlü izolasyon ayrı test projesidir. Mevcut projede kullanmak, GitHub runner'a runtime DB erişimi açar ve yalnızca review edilmiş kod + zorunlu environment reviewer onayıyla yapılmalıdır. Bu doküman veya workflow ücretli servis/proje oluşturmaz.
 
+## Son read-only kurulum kontrolü (cloud run değildir)
+
+Supabase connector ile bu projede salt-okunur katalog kontrolü yapıldı: proje `dycumykhciwzplyiqftz` / `ap-northeast-1`, DB/REST/Auth sağlıklı, PostgreSQL 17, Alembic head `91485b87d171`. Seed'in kullandığı yedi public tablonun şeması mevcut; hepsinde RLS etkin, sahibi `postgres`; `erp_fixture_phase22_scope` mevcut ve `phase22-int-tenant-a` ile tenant B değerlerini kapsıyor. `erp_fixture` ve `erp_runtime` katalog rolleri non-superuser ve non-BYPASSRLS. Seed kodu yalnız sabit CI-A satırlarını hedefler; mevcut satır/credential uyuşmazlığında durur. **Seed çalıştırılmadı**; owner yine de additive etkiyi gözden geçirip bir defa kendisi çalıştırmalıdır.
+
+`erp_cloud_ci_cleanup` rolü henüz mevcut değil; workflow'daki 600 saniyelik cloud benchmark için owner'ın ayrı/least-privilege olarak kurması ve effective grants/RLS'yi kontrol etmesi gerekir. Connector'ın read-only SQL oturumu `postgres`/BYPASSRLS olarak çalıştı; bu, GitHub runner'ın `erp_runtime` veya cleanup DSN'iyle bağlantı doğrulaması değildir. GitHub environment/reviewer/branch restrictions ve Actions values API erişim engeli nedeniyle **doğrulanamadı**; var/yok varsaymayın. Bu kontroller Supabase test workflow dispatch'i, seed, Auth login veya benchmark değildir.
+
 ## GitHub Actions Environment ayarı
 
 Repository → **Settings → Environments → New environment**:
