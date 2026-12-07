@@ -119,10 +119,10 @@ def test_full_ci_cleanup_preflight_cli_benchmark_profile_and_fixture_isolation(t
         with connect(admin_db_conninfo) as owner:
             for table in sorted(policy_targets):
                 owner.execute(sql.SQL("ALTER TABLE public.{} ENABLE ROW LEVEL SECURITY").format(sql.Identifier(table)))
-            owner.execute("""
-                CREATE ROLE erp_fixture LOGIN PASSWORD %s NOSUPERUSER NOCREATEDB NOCREATEROLE
+            owner.execute(sql.SQL("""
+                CREATE ROLE erp_fixture LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE
                     NOINHERIT NOREPLICATION NOBYPASSRLS
-            """, (fixture_password,))
+            """).format(sql.Literal(fixture_password)))
             created_roles.append(fixture_role)
             owner.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO erp_fixture").format(sql.Identifier(test_db)))
             owner.execute("GRANT USAGE ON SCHEMA public TO erp_fixture")
