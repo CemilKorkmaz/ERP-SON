@@ -1,6 +1,6 @@
 # Phase 2.3.1 — canlı kuyruk ve batch ingestion teknik raporu
 
-**Durum: geliştirme/test sürüyor; faz kabul edilmedi.** Aktif branch: `arena/4f3d5417-erp-son`. Commit `36d951dbf3ae08256c35994f9ec88da28e8042ed` push edildi; exact-SHA CI run `47808904217` passed (PostgreSQL tests + frontend build). Bu rapordaki son değerler bu başarılı run'dan alınmıştır. Eski kullanıcı ölçümleri aşağıdaki CI/yerel sonuçlardan ayrıdır.
+**Durum: geliştirme/test sürüyor; faz kabul edilmedi.** Aktif branch: `arena/4f3d5417-erp-son`. Commit `c9b99cc31352503dc848a62c2f1b4bd316850a99` push edildi; exact-SHA CI run `47809553529` passed (PostgreSQL tests + frontend build). Runner artık başlamadan önce cleanup role için gereken dar tablo yetkilerini kontrol eder; eksik yetkide herhangi bir write gönderilmez. Eski kullanıcı ölçümleri aşağıdaki CI/yerel sonuçlardan ayrıdır.
 
 ## Kullanıcı başlangıç ölçümü
 
@@ -65,7 +65,7 @@ Manuel `workflow_dispatch` input `run_ten_minute_load=true` ile 600 sn boyunca 3
 ## Test, CI ve commit durumu
 
 - Yerel son tam suite (PostgreSQL kurulu olmadığı için opt-in PG testleri skip): **44 passed, 9 skipped, 1 warning**. Python compile, gateway example JSON ve `git diff --check` başarılı. `npm run build` başarılı; JS chunk >500 kB uyarısı var.
-- Current report SHA `36d951dbf3ae08256c35994f9ec88da28e8042ed` / exact-SHA CI run `47808904217`: PostgreSQL 17 tests, `npm ci` ve frontend build **success**. Bu run'ın SQL/latency profilleri yukarıdaki exact values.
+- Current runner SHA `c9b99cc31352503dc848a62c2f1b4bd316850a99` / exact-SHA CI run `47809553529`: PostgreSQL 17 tests, `npm ci` ve frontend build **success**. Runner için Python compile, shell syntax ve `--help` smoke check de lokal geçti.
 - Manual `run_ten_minute_load=true` / run `47806038466` SHA `22a2484698bd7f6eaa6ca607ae2bbe54760f159a`: 11 dakikalık job **success** ve 10 dakika sonuçları. Backend/Gateway code was unchanged by later Mac-script/docs-only commits.
 - CI eski başarısız ara denemede WebSocket queue loop ownership test hatası bulundu ve düzeltildi; 3500 profile'dan önce eşzamanlı snapshot sample'ları testte eski timestamp seçmişti, test timestamps düzeltildi. En son yukarıdaki CI run'lar başarılı.
 - Son rapor ekleme ve Mac aracı exact-SHA CI sonrası değişikliktir; rapor commit'i için yeni SHA/CI takip edilmelidir.
