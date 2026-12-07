@@ -70,7 +70,7 @@ Manuel `workflow_dispatch` input `run_ten_minute_load=true` ile 600 sn boyunca 3
 - Manual `run_ten_minute_load=true` / run `47806038466` SHA `22a2484698bd7f6eaa6ca607ae2bbe54760f159a`: 11 dakikalık job **success** ve 10 dakika sonuçları. Backend/Gateway code was unchanged by later Mac-script/docs-only commits.
 - CI eski başarısız ara denemede WebSocket queue loop ownership test hatası bulundu ve düzeltildi; 3500 profile'dan önce eşzamanlı snapshot sample'ları testte eski timestamp seçmişti, test timestamps düzeltildi. Son exact-SHA run başarılı.
 - GitHub Actions runner ayrıca Node.js 20 deprecation annotation bildirdi (actions/checkout@v4, setup-node@v4, setup-python@v5 mevcut run'da Node 24'e zorlandı); bu uyarı test başarısızlığı değildir ve action runtime uyumluluğu sonraki bakımda gözden geçirilmeli.
-- Bu teknik rapor sonradan güncellendi; yalnız dokümantasyon revizyonu henüz yeni commit/CI ile doğrulanmadı.
+- Son teknik rapor / read-only audit dokümantasyonu commit `3f64a263d9322767d1eba4dd2abb921cf9f334ee` ile push edildi; standard PostgreSQL 17 + frontend CI run `47814819006` **success**. Bu run cloud workflow dispatch değildir.
 
 ## Güncel read-only Supabase schema/RLS incelemesi
 
