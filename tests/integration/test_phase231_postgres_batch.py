@@ -213,12 +213,25 @@ def test_postgresql_gateway_authorization_and_http_ack_only_after_commit(pg_sche
     from fastapi.testclient import TestClient
     main=pg_schema["main"];Session=pg_schema["session"]
     client=TestClient(main.app);stamp=datetime.now(timezone.utc)+timedelta(hours=3)
-    denied=payload(str(uuid.uuid4()),"furnace-melt-01",stamp)
-    response=client.post("/api/telemetry/ingest/batch",json={"messages":[denied]},headers={"X-Gateway-Token":"not-the-token"})
-    assert response.status_code==401
-    accepted=payload(str(uuid.uuid4()),"furnace-melt-01",stamp+timedelta(seconds=1))
-    response=client.post("/api/telemetry/ingest/batch",json={"messages":[accepted]},headers={"X-Gateway-Token":"demo-gateway-token"})
-    assert response.status_code==200 and response.json()["results"][0]["accepted"] is True
+    original_env=main.APP_ENV;main.APP_ENV="production"
+    try:
+        denied=payload(str(uuid.uuid4()),"furnace-melt-01",stamp);denied["source"]="opcua"
+        response=client.post("/api/telemetry/ingest/batch",json={"messages":[denied]},headers={"X-Gateway-Token":"not-the-token"})
+        assert response.status_code==401
+        cross_tenant={**denied,"message_id":str(uuid.uuid4()),"tenant_id":"other-demo-tenant","factory_id":"other-demo-factory"}
+        response=client.post("/api/telemetry/ingest/batch",json={"messages":[cross_tenant]},
+            headers={"X-Gateway-Token":"demo-gateway-token"})
+        assert response.status_code==401
+        accepted=payload(str(uuid.uuid4()),"furnace-melt-01",stamp+timedelta(seconds=1));accepted["source"]="opcua"
+        response=client.post("/api/telemetry/ingest/batch",json={"messages":[accepted]},headers={"X-Gateway-Token":"demo-gateway-token"})
+        assert response.status_code==200 and response.json()["results"][0]["accepted"] is True
+        wrong_machine={**accepted,"message_id":str(uuid.uuid4()),"machine_id":"other-furnace-01",
+            "timestamp":(stamp+timedelta(seconds=2)).isoformat()}
+        response=client.post("/api/telemetry/ingest/batch",json={"messages":[wrong_machine]},
+            headers={"X-Gateway-Token":"demo-gateway-token"})
+        assert response.status_code==200 and response.json()["accepted_count"]==0
+        assert response.json()["results"][0]["status"]=="rejected"
+    finally:main.APP_ENV=original_env
     with Session() as db:
         assert db.scalar(select(func.count()).select_from(main.Telemetry).where(
             main.Telemetry.message_id==accepted["message_id"]))==1
@@ -238,6 +251,123 @@ def test_postgresql_gateway_authorization_and_http_ack_only_after_commit(pg_sche
             main.Telemetry.message_id==failed["message_id"]))==0
         assert db.scalar(select(func.count()).select_from(main.TelemetryIngestionReceipt).where(
             main.TelemetryIngestionReceipt.message_id==failed["message_id"]))==0
+
+
+def test_postgresql_3500_history_messages_drain_while_live_batch_is_acked(pg_schema,tmp_path):
+    from fastapi.testclient import TestClient
+    from gateway.core import HttpDelivery, StoreAndForward
+    main=pg_schema["main"];Session=pg_schema["session"]
+    store=StoreAndForward(str(tmp_path/"phase231-postgres-backlog.sqlite3"))
+    base=datetime.now(timezone.utc)-timedelta(days=2);history_ids=[];history_rows=[]
+    machines=("furnace-melt-01","furnace-hold-01","furnace-homo-01")
+    for i in range(3500):
+        row=payload(str(uuid.uuid4()),machines[i%3],base+timedelta(milliseconds=i),False,680+i%40)
+        history_ids.append(row["message_id"]);history_rows.append((row["message_id"],json.dumps(row),
+            datetime.now(timezone.utc).isoformat(),0,None,0.0,"history",None,None,0))
+    with store.lock:
+        store.db.executemany("INSERT INTO outbound(message_id,payload,created_at,attempts,last_error,retry_after,lane,lease_owner,lease_until,error_blocked) VALUES(?,?,?,?,?,?,?,?,?,?)",history_rows)
+        store.db.commit()
+    live_ids=[];live_stamp=datetime.now(timezone.utc)+timedelta(hours=6)
+    for machine in machines:
+        row=payload(str(uuid.uuid4()),machine,live_stamp,False,740)
+        live_ids.append(row["message_id"]);store.enqueue(row)
+    assert store.metrics()["history_pending"]==3500 and store.metrics()["live_pending"]==len(live_ids)
+
+    class TestApiClient:
+        def __init__(self,api):self.api=api
+        def post(self,_url,json,headers):return self.api.post("/api/telemetry/ingest/batch",json=json,headers=headers)
+        def close(self):pass
+
+    started=time.perf_counter();live_elapsed_ms=None;history_acked=0
+    try:
+        with TestClient(main.app) as api:
+            delivery=HttpDelivery(store,"http://testserver","demo-gateway-token",batch_size=50,max_concurrency=2,
+                identity={"tenant_id":"demo-tenant","factory_id":"demo-factory","gateway_id":"demo-gateway"})
+            delivery.client=TestApiClient(api)
+            def drain_history():
+                acked=0
+                while store.metrics()["history_pending"]:
+                    sent=delivery.send_lane_once("history")
+                    if not sent:raise AssertionError("History lane returned no ACK while history rows remained")
+                    acked+=sent
+                return acked
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                history_future=pool.submit(drain_history)
+                live_started=time.perf_counter();live_acked=delivery.send_lane_once("live")
+                live_elapsed_ms=(time.perf_counter()-live_started)*1000
+                history_acked=history_future.result(timeout=180)
+            assert live_acked==len(live_ids) and history_acked==3500
+            assert store.count()==0 and store.metrics()["error_queue"]==0
+            delivery.close()
+    finally:store.close()
+    elapsed=time.perf_counter()-started
+    expected=set(history_ids+live_ids)
+    with Session() as db:
+        telemetry_ids=set(db.scalars(select(main.Telemetry.message_id).where(main.Telemetry.message_id.in_(expected))).all())
+        receipt_ids=set(db.scalars(select(main.TelemetryIngestionReceipt.message_id).where(
+            main.TelemetryIngestionReceipt.message_id.in_(expected))).all())
+        assert telemetry_ids==expected and receipt_ids==expected
+    emit_profile("PG_BACKLOG_LANES",{"history_start":3500,"live_start":len(live_ids),
+        "history_acked":history_acked,"live_acked":live_acked,"history_remaining":0,"live_remaining":0,
+        "error_queue":0,"elapsed_seconds":round(elapsed,3),"history_ack_per_second":round(history_acked/elapsed,2),
+        "live_queue_to_ack_ms":round(live_elapsed_ms or 0,2),"unique_id_set_equal":True,
+        "duplicate_ids":len(expected)-len(telemetry_ids),"retry_ids":0,"rejected_ids":0})
+
+
+def test_postgresql_10min_normal_load_and_10msg_per_second_capacity(pg_schema):
+    if os.getenv("ERPSON_PG_TEST_LOAD")!="1":pytest.skip("Set ERPSON_PG_TEST_LOAD=1 for the opt-in ten-minute PostgreSQL load run")
+    from fastapi.testclient import TestClient
+    main=pg_schema["main"];Session=pg_schema["session"]
+    normal_ids=[];normal_latencies=[];normal_started=time.monotonic();duration=600.0;interval=2.0
+    base=datetime.now(timezone.utc)+timedelta(hours=8)
+    with TestClient(main.app) as api:
+        tick=0;next_tick=normal_started
+        while next_tick<normal_started+duration:
+            stamp=base+timedelta(seconds=tick*interval)
+            rows=[payload(str(uuid.uuid4()),machine,stamp,False,700+tick%30) for machine in
+                ("furnace-melt-01","furnace-hold-01","furnace-homo-01")]
+            started=time.perf_counter()
+            response=api.post("/api/telemetry/ingest/batch",json={"messages":rows},
+                headers={"X-Gateway-Token":"demo-gateway-token"})
+            normal_latencies.append((time.perf_counter()-started)*1000)
+            assert response.status_code==200 and response.json()["accepted_count"]==3
+            normal_ids.extend(row["message_id"] for row in rows)
+            tick+=1;next_tick=normal_started+tick*interval
+            remaining=next_tick-time.monotonic()
+            if remaining>0:time.sleep(remaining)
+    normal_elapsed=time.monotonic()-normal_started
+    assert normal_elapsed>=duration and len(normal_ids)>=897
+
+    # Separate bounded concurrent capacity probe, not mixed with the paced normal-load rate.
+    burst_base=base+timedelta(hours=1);burst_rows=[payload(str(uuid.uuid4()),
+        ("furnace-melt-01","furnace-hold-01","furnace-homo-01")[i%3],
+        burst_base+timedelta(milliseconds=i),False,720+i%20) for i in range(600)]
+    burst_batches=[burst_rows[i:i+50] for i in range(0,len(burst_rows),50)]
+    burst_started=time.perf_counter()
+    with TestClient(main.app) as api:
+        def send(rows):return api.post("/api/telemetry/ingest/batch",json={"messages":rows},
+            headers={"X-Gateway-Token":"demo-gateway-token"})
+        with ThreadPoolExecutor(max_workers=6) as pool:responses=list(pool.map(send,burst_batches))
+    burst_elapsed=time.perf_counter()-burst_started
+    assert all(r.status_code==200 and r.json()["accepted_count"]==len(batch)
+        for r,batch in zip(responses,burst_batches))
+    burst_rate=len(burst_rows)/burst_elapsed
+    assert burst_rate>=10
+    all_ids=set(normal_ids+[row["message_id"] for row in burst_rows])
+    with Session() as db:
+        stored=set(db.scalars(select(main.Telemetry.message_id).where(main.Telemetry.message_id.in_(all_ids))).all())
+        receipts=set(db.scalars(select(main.TelemetryIngestionReceipt.message_id).where(
+            main.TelemetryIngestionReceipt.message_id.in_(all_ids))).all())
+    assert stored==all_ids and receipts==all_ids
+    ordered=sorted(normal_latencies)
+    emit_profile("PG_10MIN_LOAD",{"duration_seconds":round(normal_elapsed,1),"normal_sample_interval_seconds":interval,
+        "virtual_machines":3,"normal_generated":len(normal_ids),"normal_accepted":len(normal_ids),
+        "normal_message_rate":round(len(normal_ids)/normal_elapsed,3),"api_ack_ms_p50":round(ordered[int((len(ordered)-1)*.5)],2),
+        "api_ack_ms_p95":round(ordered[int((len(ordered)-1)*.95)],2),"api_ack_ms_max":round(max(ordered),2),
+        "burst_generated":len(burst_rows),"burst_elapsed_seconds":round(burst_elapsed,3),
+        "burst_messages_per_second":round(burst_rate,2),"unique_message_id_sets_equal":True,
+        "missing_ids":0,"duplicates":0,"retries":0,"rejected":0,
+        "scope":"in-process FastAPI + disposable PostgreSQL; no real browser/network; not Supabase RTT"})
 
 
 def test_postgresql_artificial_50_150_250ms_per_statement_profiles(pg_schema):

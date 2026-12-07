@@ -4,11 +4,18 @@ on:
     branches: [main, 'arena/**']
   pull_request:
   workflow_dispatch:
+  inputs:
+    run_ten_minute_load:
+      description: 'Run 10-minute normal-load and 10 msg/s disposable PostgreSQL tests'
+      required: false
+      type: boolean
+      default: false
 jobs:
   verify:
     runs-on: ubuntu-latest
     env:
       ERPSON_PG_TEST_ENABLE: '1'
+      ERPSON_PG_TEST_LOAD: ${{ github.event_name == 'workflow_dispatch' && inputs.run_ten_minute_load == true && '1' || '0' }}
       ERPSON_PG_TEST_URL: postgresql+psycopg://postgres:postgres@localhost:5432/erp_phase231
     services:
       postgres:
