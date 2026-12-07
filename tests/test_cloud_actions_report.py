@@ -23,6 +23,7 @@ def test_report_only_serializes_allowlisted_metrics_and_never_secrets(tmp_path):
     auth.write_text(json.dumps({"test": "auth", "passed": True, "password": "PASSWORD_DO_NOT_LEAK",
                                 "access_token": "AUTH_TOKEN_DO_NOT_LEAK", "login": {"a": True, "b": True}}))
     browser.write_text(json.dumps({"test": "browser", "passed": True, "dashboard_rendered": True,
+                                   "stage": "dashboard", "error_category": None, "secrets_written": False,
                                    "email": "PRIVATE_DO_NOT_LEAK"}))
     output = tmp_path / "reports"
     result = subprocess.run([
@@ -43,7 +44,38 @@ def test_report_only_serializes_allowlisted_metrics_and_never_secrets(tmp_path):
     assert report["metrics"]["ending_queue_count"] is None
     assert report["metrics"]["api_ack_latency_ms_p95"] == 20
     assert report["playwright_browser_smoke"]["dashboard_rendered"] is True
+    assert report["playwright_browser_smoke"]["stage"] == "dashboard"
+    assert report["playwright_browser_smoke"]["secrets_written"] is False
     assert "MQTT broker QoS/application ACK path" in report["not_measured_in_this_cloud_workflow"]
+
+
+def test_failed_browser_report_stays_sanitized_and_separate_from_preflight(tmp_path):
+    browser = tmp_path / "browser-failed.json"
+    browser.write_text(json.dumps({
+        "test": "browser", "passed": False, "stage": "login_result",
+        "error_category": "login_rejected", "secrets_written": False,
+        "email": "PRIVATE_BROWSER_EMAIL", "password": "PRIVATE_BROWSER_PASSWORD",
+        "storage_state": {"access_token": "PRIVATE_BROWSER_JWT"},
+    }))
+    preflight = tmp_path / "preflight-passed"
+    preflight.touch()
+    output = tmp_path / "failed-reports"
+    result = subprocess.run([
+        sys.executable, str(ROOT / "scripts/cloud_integration_report.py"),
+        "--browser", str(browser), "--browser-requested", "--workflow-status", "failure",
+        "--preflight-passed-file", str(preflight), "--output-dir", str(output),
+    ], capture_output=True, text=True, check=False)
+    assert result.returncode != 0
+    rendered = (output / "cloud-integration-report.json").read_text()
+    markdown = (output / "cloud-integration-report.md").read_text()
+    for forbidden in ("PRIVATE_BROWSER_EMAIL", "PRIVATE_BROWSER_PASSWORD", "PRIVATE_BROWSER_JWT", "storage_state"):
+        assert forbidden not in rendered
+        assert forbidden not in markdown
+    report = json.loads(rendered)
+    assert report["read_only_preflight_passed"] is True
+    assert report["playwright_browser_smoke"]["stage"] == "login_result"
+    assert report["playwright_browser_smoke"]["error_category"] == "login_rejected"
+    assert report["selected_checks_passed"] is False
 
 
 def test_report_allowlists_optional_opcua_e2e_and_reports_scoped_cleanup(tmp_path):

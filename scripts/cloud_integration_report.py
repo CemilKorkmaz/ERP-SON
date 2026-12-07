@@ -13,7 +13,7 @@ BENCH_KEYS = (
     "gateway_sqlite_queue", "history_backlog_test", "browser_render_latency", "note",
 )
 AUTH_KEYS = ("test", "project_ref", "duration_seconds", "login", "tenant_isolation", "http_statuses", "passed", "failure")
-BROWSER_KEYS = ("test", "project_ref", "duration_seconds", "browser_started", "auth_form_rendered", "login_succeeded", "dashboard_rendered", "passed", "failure")
+BROWSER_KEYS = ("test", "project_ref", "duration_seconds", "stage", "error_category", "browser_started", "auth_form_rendered", "login_succeeded", "dashboard_rendered", "passed", "secrets_written")
 E2E_KEYS = ("test", "project_ref", "duration_seconds", "simulator_started", "gateway_started",
     "fastapi_ready", "gateway_process_exit_zero", "telemetry_count", "receipt_count", "machine_count",
     "source_opcua_only", "message_id_integrity", "gateway_sqlite_queue_start", "gateway_sqlite_queue_end",
@@ -177,6 +177,7 @@ def main():
     if browser_tested:
         rows += ["", "## Playwright / browser",
                  f"- Login form / sign-in / dashboard: {sanitized_browser.get('auth_form_rendered')} / {sanitized_browser.get('login_succeeded')} / {sanitized_browser.get('dashboard_rendered')}",
+                 f"- Failure stage/category: {sanitized_browser.get('stage', 'n/a')} / {sanitized_browser.get('error_category', 'none')}",
                  f"- Duration: {sanitized_browser.get('duration_seconds', 'n/a')} s"]
     rows += ["", "## Not measured by this run", ""] + [f"- {item}" for item in summary["not_measured_in_this_cloud_workflow"]]
     rows += ["", "No DSN, passwords, API keys, bearer tokens, certificate contents, or raw service logs are included.", ""]
