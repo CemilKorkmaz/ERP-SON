@@ -64,7 +64,15 @@ class FixtureCleanup:
         self.models=(AlarmEvent,Factory,Gateway,GatewayHealth,Machine,MachineLatestValue,Telemetry,TelemetryIngestionReceipt,Tenant)
         self.AlarmEvent,self.Factory,self.Gateway,self.Health,self.Machine,self.Snapshot,self.Telemetry,self.Receipt,self.Tenant=self.models
         self.profile=profile
-        from scripts.cloud_cleanup_preflight import CleanupPreflightError, verify_cleanup_readonly
+        import importlib.util
+        cleanup_path=ROOT/"scripts"/"cloud_cleanup_preflight.py"
+        cleanup_spec=importlib.util.spec_from_file_location("phase231_cleanup_preflight",cleanup_path)
+        if cleanup_spec is None or cleanup_spec.loader is None:
+            raise RuntimeError("Cleanup preflight module is unavailable.")
+        cleanup_module=importlib.util.module_from_spec(cleanup_spec)
+        cleanup_spec.loader.exec_module(cleanup_module)
+        CleanupPreflightError=cleanup_module.CleanupPreflightError
+        verify_cleanup_readonly=cleanup_module.verify_cleanup_readonly
         expected=FIXTURE_PROFILES.get(profile)
         if profile!="phase231_ci" or expected is None:
             raise CleanupPreflightError("cleanup_fixture","fixture_missing")
