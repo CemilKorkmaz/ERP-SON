@@ -64,6 +64,8 @@ RUNTIME_SELECT = frozenset(RUNTIME_POLICIES)
 RUNTIME_INSERT = frozenset({"telemetry", "telemetry_ingestion_receipts", "machine_latest_values", "gateway_health"})
 RUNTIME_UPDATE = frozenset({"machine_latest_values"})
 RUNTIME_DELETE = frozenset()
+# Telemetry.id is SERIAL; inserts require nextval() and therefore sequence USAGE only.
+RUNTIME_SEQUENCE_PRIVILEGES = {"telemetry_id_seq": frozenset({"USAGE"})}
 CLEANUP_SELECT = frozenset(CLEANUP_POLICIES)
 CLEANUP_INSERT = frozenset({"machine_latest_values"})
 CLEANUP_UPDATE = frozenset({"machine_latest_values"})

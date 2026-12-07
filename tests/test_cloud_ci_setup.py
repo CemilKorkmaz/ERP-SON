@@ -48,6 +48,7 @@ def test_runtime_and_cleanup_dml_are_least_privilege_and_distinct():
     assert {table for table, priv in cleanup if priv == "INSERT"} == {"machine_latest_values"}
     assert "factory_access" in cloud_ci_roles.RUNTIME_SELECT
     assert "profiles" in cloud_ci_roles.RUNTIME_SELECT
+    assert cloud_ci_roles.RUNTIME_SEQUENCE_PRIVILEGES == {"telemetry_id_seq": frozenset({"USAGE"})}
 
 
 def test_private_file_creation_refuses_overwrite_and_sets_owner_only_mode(tmp_path, monkeypatch):
@@ -118,6 +119,20 @@ def test_policy_normalization_requires_exact_comparisons_not_marker_presence():
     rendered = "((tenant_id = 'phase22-int-tenant-a'::text) AND (machine_id = ANY (ARRAY['phase231-ci-furnace-melt-01'::character varying, 'phase231-ci-furnace-hold-01'::character varying])))"
     assert cloud_ci_roles.normalize_policy_expression(rendered) == cloud_ci_roles.normalize_policy_expression(expected)
     assert cloud_ci_roles.normalize_policy_expression("tenant_id <> 'phase22-int-tenant-a'") != cloud_ci_roles.normalize_policy_expression("tenant_id = 'phase22-int-tenant-a'")
+
+
+def test_safe_preflight_diagnostic_reports_stage_without_echoing_untrusted_output():
+    setup = load_setup_module()
+    secret = "postgresql://user:private-password@host/database"
+    payload = json.dumps({
+        "ok": False, "stage": "runtime_sequence_grants", "category": "sequence_privileges_mismatch",
+        "error": f"driver leaked {secret}",
+    })
+    diagnostic = setup.safe_preflight_diagnostic("", payload, 2)
+    assert diagnostic["stage"] == "runtime_sequence_grants"
+    assert diagnostic["category"] == "sequence_privileges_mismatch"
+    assert "telemetry sequence" in diagnostic["error"].lower()
+    assert secret not in json.dumps(diagnostic)
 
 
 def test_role_policy_selection_and_sqlalchemy_dsn_to_libpq_conversion():

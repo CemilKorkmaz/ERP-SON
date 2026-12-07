@@ -13,10 +13,12 @@ import base64
 import getpass
 import hashlib
 import hmac
+import json
 import os
 import secrets
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,7 +28,7 @@ if str(ROOT) not in sys.path:
 from backend.scripts.cloud_ci_roles import (  # noqa: E402
     CLEANUP_DELETE, CLEANUP_INSERT, CLEANUP_POLICIES, CLEANUP_SELECT, CLEANUP_UPDATE,
     PROJECT_REF, RUNTIME_DELETE, RUNTIME_INSERT, RUNTIME_POLICIES, RUNTIME_SELECT,
-    RUNTIME_UPDATE,
+    RUNTIME_SEQUENCE_PRIVILEGES, RUNTIME_UPDATE,
 )
 
 SECRET_FILENAMES = {
@@ -237,6 +239,10 @@ def provision_role(conn, role: str, password: str) -> None:
         raise SetupBlocked("One or more required application tables are absent; no role was created.")
     if any(not rls for rls, _owner in existing_tables.values()):
         raise SetupBlocked("RLS must already be enabled on every target table; this wizard does not enable or alter RLS.")
+    if is_runtime:
+        sequence_name = conn.execute("SELECT pg_get_serial_sequence('public.telemetry','id')").fetchone()[0]
+        if sequence_name != "public.telemetry_id_seq":
+            raise SetupBlocked("The telemetry id sequence is absent or differs from the fixed expected public.telemetry_id_seq; no role was created.")
     if not is_superuser and not can_create_role:
         raise SetupBlocked("Current database identity lacks CREATEROLE; no database changes were made.")
     if not is_superuser and any(owner != current_user for _rls, owner in existing_tables.values()):
@@ -260,6 +266,10 @@ def provision_role(conn, role: str, password: str) -> None:
     if is_runtime:
         conn.execute(sql.SQL("GRANT SELECT ON TABLE {} TO {}").format(
             sql.Identifier("public", "alembic_version"), sql.Identifier(role)))
+        for sequence, privileges in RUNTIME_SEQUENCE_PRIVILEGES.items():
+            for privilege in sorted(privileges):
+                conn.execute(sql.SQL("GRANT {} ON SEQUENCE {} TO {}").format(
+                    sql.SQL(privilege), sql.Identifier("public", sequence), sql.Identifier(role)))
         select_tables, insert_tables, update_tables, delete_tables = (
             RUNTIME_SELECT, RUNTIME_INSERT, RUNTIME_UPDATE, RUNTIME_DELETE)
     else:
@@ -302,9 +312,18 @@ def apply_role(role: str) -> int:
 
     import psycopg
     admin_conninfo = psycopg_conninfo_from_url(admin_url)
-    with psycopg.connect(admin_conninfo) as conn:
-        with conn.transaction():
-            provision_role(conn, role, password)
+    for attempt in range(3):
+        try:
+            with psycopg.connect(admin_conninfo) as conn:
+                with conn.transaction():
+                    provision_role(conn, role, password)
+            break
+        except psycopg.errors.DeadlockDetected:
+            if attempt == 2:
+                raise SetupBlocked("PostgreSQL deadlock persisted after 3 bounded attempts; transaction rolled back. Stop competing ERP/Gateway processes and retry later.") from None
+            delay = 0.25 * (2 ** attempt)
+            print(f"PostgreSQL deadlock; transaction rolled back. Safe retry {attempt + 1}/2 in {delay:.2f}s.", file=sys.stderr)
+            time.sleep(delay)
     print(f"Only {role} and its fixed-scope policies/grants were created. No other roles, users, fixtures, telemetry, or SQLite data were modified.")
     return 0
 
@@ -324,8 +343,112 @@ def seed_fixture() -> int:
     return 0
 
 
+def safe_preflight_diagnostic(stdout: str, stderr: str, returncode: int) -> dict[str, str]:
+    """Map known error codes to fixed text; never trust subprocess output as a safe string."""
+    safe_messages = {
+        "required_schema_objects_missing": "Required application schema objects are absent from the database catalog.",
+        "effective_table_grants_mismatch": "CI runtime table grants are missing or broader than the fixed allowlist.",
+        "sequence_privileges_mismatch": "Telemetry sequence privileges differ from the minimum required USAGE-only scope.",
+        "runtime_rls": "CI runtime RLS policies do not match the fixed CI fixture scope.",
+        "fixed_policy_missing": "One or more required fixed-scope RLS policies are absent.",
+        "fixed_policy_mismatch": "A CI runtime RLS policy differs from the fixed predicate.",
+        "migration_revision_mismatch": "The database migration revision differs from the expected application revision.",
+        "tls_verification_required": "The database connection does not meet the required TLS verification settings.",
+        "postgresql_check_failed": "A PostgreSQL check failed; inspect the reported stage and category, not raw driver text.",
+    }
+    for output in (stderr, stdout):
+        try:
+            payload = json.loads(output)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(payload, dict) and payload.get("ok") is False:
+            stage = payload.get("stage")
+            category = payload.get("category")
+            if not isinstance(stage, str) or not stage.replace("_", "").isalnum():
+                stage = "preflight"
+            if not isinstance(category, str) or not category.replace("_", "").isalnum():
+                category = "preflight_failed"
+            return {"stage": stage[:80], "category": category[:80],
+                    "error": safe_messages.get(category, "Preflight failed; details suppressed.")}
+    return {"stage": "preflight_cli", "category": "subprocess_failed",
+            "error": f"Read-only preflight exited with status {returncode}; connection details suppressed."}
+
+
+def repair_runtime_sequence_grant(conn) -> bool:
+    """Idempotently add only telemetry sequence USAGE within caller's transaction."""
+    from psycopg import sql
+
+    current_user, is_superuser = conn.execute("""
+        SELECT current_user,r.rolsuper FROM pg_roles r WHERE r.rolname=current_user
+    """).fetchone()
+    identity = conn.execute("""
+        SELECT rolsuper,rolbypassrls,rolinherit,rolcreatedb,rolcreaterole,rolreplication
+        FROM pg_roles WHERE rolname='erp_cloud_ci_runtime'
+    """).fetchone()
+    membership_count = conn.execute("""
+        SELECT count(*) FROM pg_auth_members m
+        JOIN pg_roles r ON r.oid=m.member WHERE r.rolname='erp_cloud_ci_runtime'
+    """).fetchone()[0]
+    if identity is None or any(identity) or membership_count:
+        raise SetupBlocked("Existing CI runtime identity is missing or has unsafe attributes/membership; no repair made.")
+    sequence = conn.execute("SELECT pg_get_serial_sequence('public.telemetry','id')").fetchone()[0]
+    if sequence != "public.telemetry_id_seq":
+        raise SetupBlocked("Telemetry's actual serial sequence differs from public.telemetry_id_seq; no repair made.")
+    owner = conn.execute("""
+        SELECT pg_get_userbyid(c.relowner) FROM pg_class c
+        JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='public' AND c.relname='telemetry_id_seq' AND c.relkind='S'
+    """).fetchone()
+    if owner is None or (not is_superuser and owner[0] != current_user):
+        raise SetupBlocked("Elevated identity must own the exact telemetry sequence or be a database administrator; no repair made.")
+    select_grant, update_grant, usage_grant = conn.execute("""
+        SELECT has_sequence_privilege('erp_cloud_ci_runtime','public.telemetry_id_seq','SELECT'),
+               has_sequence_privilege('erp_cloud_ci_runtime','public.telemetry_id_seq','UPDATE'),
+               has_sequence_privilege('erp_cloud_ci_runtime','public.telemetry_id_seq','USAGE')
+    """).fetchone()
+    if select_grant or update_grant:
+        raise SetupBlocked("CI runtime has broader telemetry sequence privileges than USAGE; no automatic revoke or repair performed.")
+    if not usage_grant:
+        conn.execute(sql.SQL("GRANT USAGE ON SEQUENCE {} TO {}").format(
+            sql.Identifier("public", "telemetry_id_seq"), sql.Identifier("erp_cloud_ci_runtime")))
+    verified = conn.execute("""
+        SELECT has_sequence_privilege('erp_cloud_ci_runtime','public.telemetry_id_seq','USAGE')
+    """).fetchone()[0]
+    if not verified:
+        raise SetupBlocked("Post-repair verification did not observe sequence USAGE; transaction rolled back.")
+    return not usage_grant
+
+
+def repair_runtime_sequence() -> int:
+    """Idempotently add only telemetry sequence USAGE; never create/alter/rotate a role."""
+    _fixture, expected_host, ca_path = load_local_configuration()
+    confirm_ref("This repair may grant only USAGE on public.telemetry_id_seq to the existing erp_cloud_ci_runtime role")
+    from sqlalchemy.engine import make_url
+
+    admin_raw = getpass.getpass("Elevated database-owner DSN (hidden; local use only): ")
+    try:
+        admin_url = make_url(admin_raw)
+    except Exception as exc:
+        raise SetupBlocked("Elevated DSN could not be parsed; its value was not displayed.") from exc
+    admin_query = dict(admin_url.query)
+    if (not admin_url.drivername.startswith("postgresql") or admin_url.host != expected_host
+            or admin_query.get("sslmode") != "verify-full"
+            or Path(str(admin_query.get("sslrootcert", ""))).expanduser() != ca_path):
+        raise SetupBlocked("Elevated DSN must use the exact project host and same verify-full CA; no connection attempted.")
+
+    import psycopg
+    conninfo = psycopg_conninfo_from_url(admin_url)
+    with psycopg.connect(conninfo) as conn:
+        with conn.transaction():
+            changed = repair_runtime_sequence_grant(conn)
+    print("Sequence USAGE added to erp_cloud_ci_runtime." if changed else
+          "Sequence check passed; erp_cloud_ci_runtime already has USAGE only on public.telemetry_id_seq.")
+    print("No role/password, other grant, row, or fixture was changed.")
+    return 0
+
+
 def verify_runtime() -> int:
-    fixture, expected_host, _ca = load_local_configuration()
+    _fixture, expected_host, _ca = load_local_configuration()
     dsn = read_private("runtime_dsn")
     env = os.environ.copy()
     env.update({
@@ -336,8 +459,10 @@ def verify_runtime() -> int:
     result = subprocess.run([sys.executable, str(ROOT / "backend/scripts/cloud_preflight.py")],
         cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
     if result.returncode:
-        raise SetupBlocked("CI runtime preflight failed; connection details were suppressed and no write was attempted.")
-    print("Dedicated CI runtime role passed its TLS/schema/RLS/effective-grant read-only preflight.")
+        diagnostic = safe_preflight_diagnostic(result.stdout, result.stderr, result.returncode)
+        print(json.dumps({"ok": False, **diagnostic, "writes_performed": False}, indent=2), file=sys.stderr)
+        return result.returncode
+    print("Dedicated CI runtime role passed its read-only schema/RLS/grant/sequence preflight.")
     return 0
 
 
@@ -386,7 +511,8 @@ def main() -> int:
     group.add_argument("--apply-runtime-role", action="store_true", help="Interactively create only erp_cloud_ci_runtime for read-only preflight and bounded API writes; cleanup role remains uncreated.")
     group.add_argument("--apply-cleanup-role", action="store_true", help="Later, after explicit owner approval, create only the fixed CI cleanup identity/policies.")
     group.add_argument("--seed-fixture", action="store_true", help="Explicitly run the additive fixed-ID CI fixture seed under tenant A.")
-    group.add_argument("--verify-runtime", action="store_true", help="Read-only preflight for the dedicated CI runtime role.")
+    group.add_argument("--verify-runtime", action="store_true", help="Read-only preflight for the dedicated CI runtime role; prints a safe failed stage/category on error.")
+    group.add_argument("--repair-runtime-sequence", action="store_true", help="Explicit, idempotent repair of USAGE only on public.telemetry_id_seq for the existing CI runtime login.")
     group.add_argument("--verify-cleanup", action="store_true", help="Read-only cleanup-scope/grant/fixture verification; no rows are deleted.")
     args = parser.parse_args()
     try:
@@ -400,6 +526,8 @@ def main() -> int:
             return seed_fixture()
         if args.verify_runtime:
             return verify_runtime()
+        if args.repair_runtime_sequence:
+            return repair_runtime_sequence()
         if args.verify_cleanup:
             return verify_cleanup()
         result = subprocess.run([sys.executable, str(ROOT / "backend/scripts/cloud_preflight.py")], cwd=ROOT, check=False)
