@@ -18,6 +18,11 @@ on:
         required: false
         type: boolean
         default: false
+      run_opcua_gateway_supabase_e2e:
+        description: Run short synthetic OPC UA -> Gateway -> temporary SQLite -> FastAPI -> Supabase E2E; requires separate E2E gate, fixture and cleanup role
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -99,15 +104,16 @@ jobs:
           ERPSON_EXPECTED_DB_HOST: ${{ vars.ERPSON_EXPECTED_DB_HOST }}
           ERPSON_SUPABASE_CA_B64: ${{ vars.ERPSON_SUPABASE_CA_B64 }}
           ERPSON_CLOUD_RUNTIME_DATABASE_URL: ${{ secrets.ERPSON_CLOUD_RUNTIME_DATABASE_URL }}
-          ERPSON_CLOUD_CLEANUP_DATABASE_URL: ${{ inputs.run_600s_http_benchmark && secrets.ERPSON_CLOUD_CLEANUP_DATABASE_URL || '' }}
-          ERPSON_CLOUD_TEST_GATEWAY_TOKEN: ${{ inputs.run_600s_http_benchmark && secrets.ERPSON_CLOUD_TEST_GATEWAY_TOKEN || '' }}
+          ERPSON_CLOUD_CLEANUP_DATABASE_URL: ${{ (inputs.run_600s_http_benchmark || inputs.run_opcua_gateway_supabase_e2e) && secrets.ERPSON_CLOUD_CLEANUP_DATABASE_URL || '' }}
+          ERPSON_CLOUD_TEST_GATEWAY_TOKEN: ${{ (inputs.run_600s_http_benchmark || inputs.run_opcua_gateway_supabase_e2e) && secrets.ERPSON_CLOUD_TEST_GATEWAY_TOKEN || '' }}
+          ERPSON_CLOUD_OPCUA_E2E_ENABLED: ${{ vars.ERPSON_CLOUD_OPCUA_E2E_ENABLED }}
           RUN_BENCHMARK: ${{ inputs.run_600s_http_benchmark }}
+          RUN_OPCUA_E2E: ${{ inputs.run_opcua_gateway_supabase_e2e }}
         run: |
-          if [[ "$RUN_BENCHMARK" == "true" ]]; then
-            python scripts/prepare_cloud_ci_env.py --require-benchmark
-          else
-            python scripts/prepare_cloud_ci_env.py
-          fi
+          args=()
+          if [[ "$RUN_BENCHMARK" == "true" ]]; then args+=(--require-benchmark); fi
+          if [[ "$RUN_OPCUA_E2E" == "true" ]]; then args+=(--require-opcua-e2e); fi
+          python scripts/prepare_cloud_ci_env.py "${args[@]}"
       - name: Verify project, TLS, runtime role and application schema (read-only)
         shell: bash
         run: |
@@ -115,7 +121,7 @@ jobs:
           python backend/scripts/cloud_preflight.py
           touch "$RUNNER_TEMP/cloud-preflight-passed"
       - name: Start local API bound to loopback
-        if: ${{ inputs.run_auth_tenant_smoke || inputs.run_600s_http_benchmark || inputs.run_playwright_browser_smoke }}
+        if: ${{ inputs.run_auth_tenant_smoke || inputs.run_600s_http_benchmark || inputs.run_playwright_browser_smoke || inputs.run_opcua_gateway_supabase_e2e }}
         shell: bash
         run: |
           set -euo pipefail
@@ -208,6 +214,15 @@ jobs:
             --config "$ERPSON_CLOUD_BENCHMARK_CONFIG" \
             --duration-seconds 600 --sample-interval-seconds 2 --write \
             --report "$ERPSON_CLOUD_BENCHMARK_REPORT" >/dev/null
+      - name: Run real OPC UA to Gateway to temporary SQLite to FastAPI to Supabase E2E
+        if: ${{ inputs.run_opcua_gateway_supabase_e2e }}
+        shell: bash
+        env:
+          ERPSON_CLOUD_E2E_REPORT: ${{ runner.temp }}/cloud-opcua-e2e.json
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/phase231-cloud-env.sh"
+          python scripts/cloud_opcua_gateway_e2e.py >/dev/null
       - name: Create credential-free JSON and Markdown run reports
         if: always()
         env:
@@ -215,9 +230,11 @@ jobs:
           ERPSON_CLOUD_BENCHMARK_REPORT: ${{ runner.temp }}/phase231-benchmark.json
           ERPSON_CLOUD_AUTH_REPORT: ${{ runner.temp }}/cloud-auth-report.json
           ERPSON_CLOUD_BROWSER_REPORT: ${{ runner.temp }}/cloud-browser-report.json
+          ERPSON_CLOUD_E2E_REPORT: ${{ runner.temp }}/cloud-opcua-e2e.json
           RUN_BENCHMARK: ${{ inputs.run_600s_http_benchmark }}
           RUN_AUTH: ${{ inputs.run_auth_tenant_smoke }}
           RUN_BROWSER: ${{ inputs.run_playwright_browser_smoke }}
+          RUN_OPCUA_E2E: ${{ inputs.run_opcua_gateway_supabase_e2e }}
           ERPSON_WORKFLOW_STARTED_AT: ${{ runner.temp }}/cloud-integration-start.epoch
           ERPSON_CLOUD_PREFLIGHT_PASSED: ${{ runner.temp }}/cloud-preflight-passed
         run: |
@@ -225,10 +242,12 @@ jobs:
           if [[ "$RUN_BENCHMARK" == "true" ]]; then args+=(--benchmark-requested); fi
           if [[ "$RUN_AUTH" == "true" ]]; then args+=(--auth-requested); fi
           if [[ "$RUN_BROWSER" == "true" ]]; then args+=(--browser-requested); fi
+          if [[ "$RUN_OPCUA_E2E" == "true" ]]; then args+=(--opcua-e2e-requested); fi
           python scripts/cloud_integration_report.py \
             --benchmark "$ERPSON_CLOUD_BENCHMARK_REPORT" \
             --auth "$ERPSON_CLOUD_AUTH_REPORT" \
             --browser "$ERPSON_CLOUD_BROWSER_REPORT" \
+            --opcua-e2e "$ERPSON_CLOUD_E2E_REPORT" \
             --workflow-status "$ERPSON_WORKFLOW_STATUS" \
             --started-at-file "$ERPSON_WORKFLOW_STARTED_AT" \
             --preflight-passed-file "$ERPSON_CLOUD_PREFLIGHT_PASSED" \

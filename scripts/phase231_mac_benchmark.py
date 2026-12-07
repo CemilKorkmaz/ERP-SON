@@ -48,12 +48,14 @@ def generated_row(config,machine_id,run_id,stamp,sequence):
 class FixtureCleanup:
     """Validates one synthetic fixture and compensates only rows this run inserted."""
     def __init__(self,config,token,profile):
-        from backend.app.models import (AlarmEvent,Factory,Gateway,Machine,MachineLatestValue,
+        from backend.app.models import (AlarmEvent,Factory,Gateway,GatewayHealth,Machine,MachineLatestValue,
             Telemetry,TelemetryIngestionReceipt,Tenant)
-        self.models=(AlarmEvent,Factory,Gateway,Machine,MachineLatestValue,Telemetry,TelemetryIngestionReceipt,Tenant)
-        self.AlarmEvent,self.Factory,self.Gateway,self.Machine,self.Snapshot,self.Telemetry,self.Receipt,self.Tenant=self.models
+        self.models=(AlarmEvent,Factory,Gateway,GatewayHealth,Machine,MachineLatestValue,Telemetry,TelemetryIngestionReceipt,Tenant)
+        self.AlarmEvent,self.Factory,self.Gateway,self.Health,self.Machine,self.Snapshot,self.Telemetry,self.Receipt,self.Tenant=self.models
         self.profile=profile
         expected=FIXTURE_PROFILES[profile]
+        if profile!="phase231_ci":
+            raise RuntimeError("The dedicated CI cleanup identity is confined to phase231_ci; it cannot access the Phase 2.2 Mac fixture.")
         if (config.get("tenant_id"),config.get("factory_id"),config.get("gateway_id"))!=(expected["tenant_id"],expected["factory_id"],expected["gateway_id"]):
             raise RuntimeError("Cloud write refused: config does not match the selected fixed synthetic fixture profile.")
         machine_ids={str(m.get("machine_id")) for m in config.get("machines",[]) if m.get("machine_id")}
@@ -71,6 +73,7 @@ class FixtureCleanup:
             raise RuntimeError("Cleanup DSN requires sslmode=verify-full and an existing CA file.")
         self.engine=create_engine(raw,pool_pre_ping=True)
         self.Session=sessionmaker(bind=self.engine,expire_on_commit=False)
+        from backend.scripts.cloud_ci_roles import CLEANUP_POLICIES, normalize_policy_expression
         with self.engine.connect() as conn:
             role,is_superuser,bypass_rls,can_create_db,can_create_role,can_replicate,can_inherit,*permissions=conn.execute(text("""
                 SELECT current_user, r.rolsuper, r.rolbypassrls, r.rolcreatedb, r.rolcreaterole,
@@ -87,7 +90,8 @@ class FixtureCleanup:
                     has_table_privilege(current_user,'public.machine_latest_values','INSERT'),
                     has_table_privilege(current_user,'public.machine_latest_values','UPDATE'),
                     has_table_privilege(current_user,'public.machine_latest_values','DELETE'),
-                    has_table_privilege(current_user,'public.gateway_health','SELECT')
+                    has_table_privilege(current_user,'public.gateway_health','SELECT'),
+                    has_table_privilege(current_user,'public.gateway_health','DELETE')
                 FROM pg_roles r WHERE r.rolname=current_user
             """)).one()
             policies=conn.execute(text("""
@@ -117,18 +121,25 @@ class FixtureCleanup:
                 JOIN pg_roles u ON u.oid=m.member
                 WHERE u.rolname=current_user
             """)).scalar_one()
+            can_create_schema=conn.execute(text("""
+                SELECT has_database_privilege(current_user,current_database(),'CREATE'),
+                       has_schema_privilege(current_user,'public','CREATE')
+            """)).one()
         if role!=expected_role or is_superuser or bypass_rls or can_create_db or can_create_role or can_replicate or can_inherit:
             self.engine.dispose();raise RuntimeError("Cleanup DB role must be the configured non-superuser, non-BYPASSRLS, NOINHERIT restricted role without DB/role creation or replication rights.")
         if not all(permissions):
             self.engine.dispose();raise RuntimeError("Cleanup role lacks one or more narrowly required SELECT/DELETE/snapshot compensation grants; no write sent.")
         if inherited:
             self.engine.dispose();raise RuntimeError("Cleanup role inherits other database roles; refusing broad inherited privileges.")
+        if any(can_create_schema):
+            self.engine.dispose();raise RuntimeError("Cleanup role can create database/schema objects; refusing to use it for bounded cleanup.")
         allowed_privileges={(table,'SELECT') for table in (
             'tenants','factories','gateways','machines','gateway_health','telemetry',
             'telemetry_ingestion_receipts','machine_latest_values')}
         allowed_privileges |= {
             ('telemetry','DELETE'),('telemetry_ingestion_receipts','DELETE'),
-            ('machine_latest_values','INSERT'),('machine_latest_values','UPDATE'),('machine_latest_values','DELETE')}
+            ('machine_latest_values','INSERT'),('machine_latest_values','UPDATE'),('machine_latest_values','DELETE'),
+            ('gateway_health','DELETE')}
         if {(table,privilege) for table,privilege in role_dml} != allowed_privileges:
             self.engine.dispose();raise RuntimeError("Cleanup role has unexpected or missing effective table grants; require only fixture reads, telemetry/receipt deletes and snapshot compensation.")
         if len(rls)!=8 or any(not enabled or is_owner for _table,enabled,is_owner in rls):
@@ -137,25 +148,15 @@ class FixtureCleanup:
             self.engine.dispose();raise RuntimeError("Cleanup role must have exactly one applicable RLS policy per fixture/compensation table.")
         policy_map={table:(name,cmd,(qual or '').lower(),(check or '').lower(),set(roles or []))
                     for table,name,cmd,qual,check,roles in policies}
-        tenant_id=expected['tenant_id'];factory_id=expected['factory_id'];gateway_id=expected['gateway_id'];machines=expected['machines']
-        expected_scopes={
-            'tenants':(tenant_id,),
-            'factories':(tenant_id,factory_id),
-            'gateways':(tenant_id,factory_id,gateway_id),
-            'machines':(tenant_id,factory_id,gateway_id,*machines),
-            'gateway_health':(tenant_id,gateway_id),
-            'telemetry':(tenant_id,factory_id,gateway_id,*machines),
-            'telemetry_ingestion_receipts':(tenant_id,factory_id,gateway_id),
-            'machine_latest_values':(tenant_id,*machines)}
-        for table,scope in expected_scopes.items():
+        for table,expected_predicate in CLEANUP_POLICIES.items():
             row=policy_map.get(table)
             if (not row or row[0]!='erp_cloud_ci_cleanup_scope' or row[1]!='ALL'
-                or set(row[4])!={expected_role} or ' or ' in row[2] or ' or ' in row[3]
-                or 'true' in row[2] or 'true' in row[3]
-                or any(value not in row[2] or value not in row[3] for value in scope)):
-                self.engine.dispose();raise RuntimeError("Cleanup RLS policy is absent or broader than the fixed synthetic fixture; no write sent.")
+                or set(row[4])!={expected_role}
+                or normalize_policy_expression(row[2])!=normalize_policy_expression(expected_predicate)
+                or normalize_policy_expression(row[3])!=normalize_policy_expression(expected_predicate)):
+                self.engine.dispose();raise RuntimeError("Cleanup RLS policy differs from the exact fixed synthetic fixture predicate; no write sent.")
         self.tenant_id=config["tenant_id"];self.factory_id=config["factory_id"];self.gateway_id=config["gateway_id"]
-        self.machine_ids=sorted(machine_ids);self.backup={};self.message_ids=set();self.cleaned=False
+        self.machine_ids=sorted(machine_ids);self.backup={};self.message_ids=set();self.health_ids=set();self.cleaned=False
         with self.Session() as db:
             tenant=db.get(self.Tenant,self.tenant_id);factory=db.get(self.Factory,self.factory_id);gateway=db.get(self.Gateway,self.gateway_id)
             if not (tenant and tenant.is_active and factory and factory.is_active and factory.tenant_id==self.tenant_id
@@ -177,31 +178,38 @@ class FixtureCleanup:
                 raise RuntimeError("Synthetic fixture heartbeat is recent; stop its gateway before this isolated benchmark.")
 
     def record(self,rows):self.message_ids.update(str(row["message_id"]) for row in rows)
+    def record_health_ids(self,ids):self.health_ids.update(str(value) for value in ids)
 
     def cleanup(self):
         if self.cleaned:return True
         self.cleaned=True
-        if not self.message_ids:
+        if not self.message_ids and not self.health_ids:
             self.engine.dispose();return True
-        ids=sorted(self.message_ids)
+        ids=sorted(self.message_ids);health_ids=sorted(self.health_ids)
         try:
             with self.Session.begin() as db:
-                db.execute(delete(self.Receipt).where(self.Receipt.message_id.in_(ids)))
-                db.execute(delete(self.Telemetry).where(self.Telemetry.message_id.in_(ids)))
-                for machine_id,previous in self.backup.items():
-                    current=db.get(self.Snapshot,(self.tenant_id,machine_id))
-                    # Never overwrite an intervening real/newer snapshot from another producer.
-                    if current is not None and current.message_id not in self.message_ids:continue
-                    if previous is None:
-                        if current is not None:db.delete(current)
-                    elif current is None:
-                        db.add(self.Snapshot(tenant_id=self.tenant_id,machine_id=machine_id,**previous))
-                    else:
-                        for field,value in previous.items():setattr(current,field,value)
+                if ids:
+                    db.execute(delete(self.Receipt).where(self.Receipt.message_id.in_(ids)))
+                    db.execute(delete(self.Telemetry).where(self.Telemetry.message_id.in_(ids)))
+                if health_ids:
+                    db.execute(delete(self.Health).where(self.Health.id.in_(health_ids),
+                        self.Health.tenant_id==self.tenant_id,self.Health.gateway_id==self.gateway_id))
+                if ids:
+                    for machine_id,previous in self.backup.items():
+                        current=db.get(self.Snapshot,(self.tenant_id,machine_id))
+                        # Never overwrite an intervening real/newer snapshot from another producer.
+                        if current is not None and current.message_id not in self.message_ids:continue
+                        if previous is None:
+                            if current is not None:db.delete(current)
+                        elif current is None:
+                            db.add(self.Snapshot(tenant_id=self.tenant_id,machine_id=machine_id,**previous))
+                        else:
+                            for field,value in previous.items():setattr(current,field,value)
             with self.Session() as db:
-                left=db.scalar(select(text("count(*)")).select_from(self.Telemetry).where(self.Telemetry.message_id.in_(ids)))
-                receipts=db.scalar(select(text("count(*)")).select_from(self.Receipt).where(self.Receipt.message_id.in_(ids)))
-            if left or receipts:raise RuntimeError("Scoped cleanup verification found generated rows remaining.")
+                left=(db.scalar(select(text("count(*)")).select_from(self.Telemetry).where(self.Telemetry.message_id.in_(ids))) if ids else 0)
+                receipts=(db.scalar(select(text("count(*)")).select_from(self.Receipt).where(self.Receipt.message_id.in_(ids))) if ids else 0)
+                health_left=(db.scalar(select(text("count(*)")).select_from(self.Health).where(self.Health.id.in_(health_ids))) if health_ids else 0)
+            if left or receipts or health_left:raise RuntimeError("Scoped cleanup verification found generated rows remaining.")
             self.engine.dispose();return True
         except Exception as exc:
             self.engine.dispose()

@@ -46,6 +46,40 @@ def test_report_only_serializes_allowlisted_metrics_and_never_secrets(tmp_path):
     assert "MQTT broker QoS/application ACK path" in report["not_measured_in_this_cloud_workflow"]
 
 
+def test_report_allowlists_optional_opcua_e2e_and_reports_scoped_cleanup(tmp_path):
+    e2e = tmp_path / "e2e.json"
+    e2e.write_text(json.dumps({
+        "test": "opcua_gateway_sqlite_fastapi_supabase", "project_ref": "dycumykhciwzplyiqftz",
+        "duration_seconds": 12.5, "simulator_started": True, "gateway_started": True,
+        "fastapi_ready": True, "gateway_process_exit_zero": True, "telemetry_count": 9,
+        "receipt_count": 9, "machine_count": 3, "source_opcua_only": True,
+        "message_id_integrity": True, "gateway_sqlite_queue_start": 0,
+        "gateway_sqlite_queue_end": 0, "gateway_sqlite_error_queue_end": 0,
+        "gateway_sqlite_blocked_end": 0, "opcua_to_db_persist_ms_p50": 12.0,
+        "opcua_to_db_persist_ms_p95": 25.0, "cleanup_attempted": True,
+        "cleanup_succeeded": True, "passed": True, "dsn": "postgresql://SECRET_NOT_LOGGED",
+        "access_token": "JWT_NOT_LOGGED", "message_ids": ["RAW_ID_NOT_LOGGED"],
+    }))
+    output = tmp_path / "e2e-report"
+    result = subprocess.run([
+        sys.executable, str(ROOT / "scripts/cloud_integration_report.py"),
+        "--opcua-e2e", str(e2e), "--opcua-e2e-requested",
+        "--workflow-status", "success", "--output-dir", str(output),
+    ], capture_output=True, text=True, check=False)
+    assert result.returncode == 0
+    rendered = (output / "cloud-integration-report.json").read_text()
+    markdown = (output / "cloud-integration-report.md").read_text()
+    for forbidden in ("SECRET_NOT_LOGGED", "JWT_NOT_LOGGED", "RAW_ID_NOT_LOGGED", "postgresql://"):
+        assert forbidden not in rendered
+        assert forbidden not in markdown
+    report = json.loads(rendered)
+    assert report["opcua_gateway_supabase_e2e"]["cleanup_succeeded"] is True
+    assert report["metrics"]["starting_queue_count"] == 0
+    assert report["metrics"]["ending_queue_count"] == 0
+    assert report["metrics"]["api_ack_latency_ms_p95"] is None
+    assert report["metrics"]["opcua_to_db_persist_latency_ms_p95"] == 25.0
+
+
 def test_ci_benchmark_profile_is_distinct_from_mac_fixture():
     import importlib.util
     script = ROOT / "scripts/phase231_mac_benchmark.py"

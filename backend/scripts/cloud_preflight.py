@@ -23,6 +23,64 @@ def fail(message: str, code: int = 2) -> int:
     return code
 
 
+def verify_ci_runtime_scope(conn) -> str | None:
+    """Fail closed unless CI runtime's effective table grants and RLS stay fixture-bounded."""
+    from backend.scripts.cloud_ci_roles import (
+        RUNTIME_DELETE, RUNTIME_INSERT, RUNTIME_POLICIES, RUNTIME_SELECT, RUNTIME_UPDATE,
+        expected_privileges, normalize_policy_expression,
+    )
+    from sqlalchemy import text
+
+    expected = expected_privileges(RUNTIME_SELECT, RUNTIME_INSERT, RUNTIME_UPDATE, RUNTIME_DELETE)
+    expected.add(("alembic_version", "SELECT"))
+    actual_rows = conn.execute(text("""
+        SELECT c.relname,p.privilege
+        FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        CROSS JOIN (VALUES ('SELECT'),('INSERT'),('UPDATE'),('DELETE')) AS p(privilege)
+        WHERE n.nspname='public' AND c.relkind IN ('r','p')
+          AND has_table_privilege(current_user,format('%I.%I',n.nspname,c.relname),p.privilege)
+    """)).all()
+    actual = {(row[0], row[1]) for row in actual_rows}
+    if actual != expected:
+        return "CI runtime role has missing or broader effective public-table privileges."
+    role_flags = conn.execute(text("""
+        SELECT r.rolcreatedb,r.rolcreaterole,r.rolreplication,r.rolinherit,
+               has_database_privilege(current_user,current_database(),'CREATE'),
+               has_schema_privilege(current_user,'public','CREATE')
+        FROM pg_roles r WHERE r.rolname=current_user
+    """)).one()
+    if any(role_flags):
+        return "CI runtime role has unexpected database/schema creation, role creation, replication, or inheritance capability."
+    inherited = conn.execute(text("""
+        SELECT count(*) FROM pg_auth_members m
+        JOIN pg_roles u ON u.oid=m.member WHERE u.rolname=current_user
+    """)).scalar_one()
+    if inherited:
+        return "CI runtime role is a member of another database role."
+    rls = conn.execute(text("""
+        SELECT c.relname,c.relrowsecurity,(c.relowner=(SELECT oid FROM pg_roles WHERE rolname=current_user))
+        FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='public' AND c.relname=ANY(:tables)
+    """), {"tables": list(RUNTIME_POLICIES)}).all()
+    if len(rls) != len(RUNTIME_POLICIES) or any(not enabled or owner for _name,enabled,owner in rls):
+        return "CI runtime tables must have RLS enabled and be owned by another role."
+    policies = conn.execute(text("""
+        SELECT tablename,policyname,cmd,qual,with_check,roles
+        FROM pg_policies WHERE schemaname='public' AND tablename=ANY(:tables)
+          AND (current_user::name=ANY(roles) OR 'public'::name=ANY(roles))
+    """), {"tables": list(RUNTIME_POLICIES)}).all()
+    if len(policies) != len(RUNTIME_POLICIES):
+        return "CI runtime role must have exactly one applicable fixed-scope RLS policy per allowed table."
+    for table,name,command,qual,check,roles in policies:
+        expected_predicate = RUNTIME_POLICIES.get(table)
+        if (expected_predicate is None or name!='runtime_scope' or command!='ALL'
+                or set(roles or [])!={'erp_cloud_ci_runtime'}
+                or normalize_policy_expression(qual) != normalize_policy_expression(expected_predicate)
+                or normalize_policy_expression(check) != normalize_policy_expression(expected_predicate)):
+            return "CI runtime RLS policy differs from the exact fixed fixture predicate or role."
+    return None
+
+
 def main() -> int:
     from backend.scripts.local_env import load_cloud_local_env
     load_cloud_local_env(ROOT)
@@ -63,6 +121,10 @@ def main() -> int:
     from backend.app.database import Base, engine
 
     expected_tables = set(Base.metadata.tables)
+    expected_role = os.getenv("ERPSON_EXPECTED_RUNTIME_ROLE", "erp_runtime").strip()
+    if expected_role not in {"erp_runtime", "erp_cloud_ci_runtime"}:
+        return fail("ERPSON_EXPECTED_RUNTIME_ROLE must be erp_runtime or the fixed erp_cloud_ci_runtime role.")
+    ci_scope_error = None
     try:
         with engine.connect() as conn:
             version, role, superuser, bypass_rls = conn.execute(text("""
@@ -79,15 +141,19 @@ def main() -> int:
             # Permission/RLS-aware SELECT check without reading or returning tenant rows.
             conn.execute(text("SELECT 1 FROM public.tenants LIMIT 0")).all()
             table_read_probe = True
+            if role == "erp_cloud_ci_runtime":
+                ci_scope_error = verify_ci_runtime_scope(conn)
         # Exercise a second pool checkout as a read-only pool sanity check.
         with engine.connect() as pooled:
             pool_probe = pooled.execute(text("SELECT 1")).scalar_one()
-        if role != "erp_runtime":
-            return fail(f"Connected as role '{role}', expected the dedicated erp_runtime role.")
+        if role != expected_role:
+            return fail(f"Connected as role '{role}', expected the configured dedicated {expected_role} role.")
         if superuser:
             return fail(f"Connected as PostgreSQL superuser role '{role}'; use a restricted runtime role instead.")
         if bypass_rls:
             return fail(f"Connected as role '{role}' with BYPASSRLS; runtime role must not bypass row-level security.")
+        if ci_scope_error:
+            return fail(ci_scope_error)
         if revision != EXPECTED_REVISION:
             return fail(f"Remote Alembic revision is {revision}, expected {EXPECTED_REVISION}; no migrations were run.")
         if missing:
