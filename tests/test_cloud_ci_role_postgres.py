@@ -185,7 +185,7 @@ def test_full_ci_cleanup_preflight_cli_benchmark_profile_and_fixture_isolation(t
                                 input=f"{PROJECT_REF}\n", capture_output=True, text=True, check=False)
         assert seeded.returncode == 0, seeded.stderr
         assert token not in seeded.stdout + seeded.stderr
-        assert "Phase 2.3.1 CI synthetic factory fixture is present" in seeded.stdout
+        assert "CI fixture seed completed" in seeded.stdout
 
         # Verify the runtime CLI and actual PostgreSQL login/serial sequence.
         verified_runtime = subprocess.run([setup_cli, "--verify-runtime"], cwd=repo, env=cli_env,
