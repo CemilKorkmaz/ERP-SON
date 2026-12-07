@@ -224,7 +224,7 @@ def provision_role(conn, role: str, password: str) -> None:
 
     current_user, is_superuser, can_create_role, current_database = conn.execute("""
         SELECT current_user,r.rolsuper,r.rolcreaterole,current_database()
-        FROM pg_roles WHERE rolname=current_user
+        FROM pg_roles AS r WHERE r.rolname=current_user
     """).fetchone()
     if conn.execute("SELECT rolname FROM pg_roles WHERE rolname=%s", (role,)).fetchone():
         raise SetupBlocked(f"Target role {role} already exists; this wizard never alters, rotates, or drops roles.")
