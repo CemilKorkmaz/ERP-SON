@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Validate CI cloud inputs, materialize a temporary CA and normalized TLS DSNs.
+
+All secret values are read from the process environment, never printed or written to
+tracked files. A sanitized environment file is emitted for later trusted steps only.
+"""
+from __future__ import annotations
+
+import base64
+import os
+import ssl
+import sys
+from pathlib import Path
+import argparse
+import shlex
+
+from sqlalchemy.engine import make_url
+
+EXPECTED_REF = "dycumykhciwzplyiqftz"
+
+
+def stop(message: str) -> None:
+    print(f"Configuration blocked: {message}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--require-benchmark", action="store_true")
+    required_args = parser.parse_args()
+    root = Path(os.environ.get("RUNNER_TEMP", "/tmp")).resolve()
+    expected_host = os.environ.get("ERPSON_EXPECTED_DB_HOST", "").strip()
+    ca_b64 = os.environ.get("ERPSON_SUPABASE_CA_B64", "").strip()
+    runtime_raw = os.environ.get("ERPSON_CLOUD_RUNTIME_DATABASE_URL", "")
+    cleanup_raw = os.environ.get("ERPSON_CLOUD_CLEANUP_DATABASE_URL", "")
+    gateway_token = os.environ.get("ERPSON_CLOUD_TEST_GATEWAY_TOKEN", "")
+    if os.environ.get("ERPSON_CLOUD_TEST_ENABLED") != "true":
+        stop("environment variable ERPSON_CLOUD_TEST_ENABLED must equal true")
+    if os.environ.get("ERPSON_SUPABASE_PROJECT_REF") != EXPECTED_REF:
+        stop("configured Supabase project ref does not match the authorized project")
+    if not expected_host or not ca_b64 or not runtime_raw:
+        stop("runtime DSN, expected host, or CA bundle is missing")
+    if required_args.require_benchmark and (not cleanup_raw or not gateway_token):
+        stop("benchmark requires the dedicated scoped cleanup DSN and test gateway token")
+    if gateway_token and (len(gateway_token) < 32 or "\n" in gateway_token or "\r" in gateway_token):
+        stop("test gateway token must be a single-line random value of at least 32 characters")
+
+    try:
+        ca_bytes = base64.b64decode(ca_b64, validate=True)
+        if len(ca_bytes) > 64 * 1024:
+            stop("CA bundle exceeds the 64 KiB limit")
+        ca_path = root / "erp-son-supabase-ca.pem"
+        ca_path.write_bytes(ca_bytes)
+        ca_path.chmod(0o600)
+        ssl.create_default_context(cafile=str(ca_path))
+    except SystemExit:
+        raise
+    except Exception:
+        stop("CA value is not valid base64 PEM certificate data")
+
+    def normalize(raw: str, required_user: str) -> str:
+        try:
+            url = make_url(raw)
+        except Exception:
+            stop("a database URL could not be parsed; the value was not displayed")
+        if not url.drivername.startswith("postgresql") or not url.password or not url.username:
+            stop("database URLs must be PostgreSQL DSNs with an explicit restricted login")
+        if url.host != expected_host:
+            stop("a database URL host does not match ERPSON_EXPECTED_DB_HOST")
+        if url.username.split(".", 1)[0] != required_user:
+            stop(f"database login must be the dedicated {required_user} role")
+        query = dict(url.query)
+        query["sslmode"] = "verify-full"
+        query["sslrootcert"] = str(ca_path)
+        return url.set(drivername="postgresql+psycopg", query=query).render_as_string(hide_password=False)
+
+    runtime = normalize(runtime_raw, "erp_runtime")
+    cleanup = normalize(cleanup_raw, "erp_cloud_ci_cleanup") if cleanup_raw else ""
+    env_file = root / "phase231-cloud-env.sh"
+    lines = {
+        "ERPSON_CLOUD_TEST_ENABLE": "1",
+        "ERPSON_SUPABASE_PROJECT_REF": EXPECTED_REF,
+        "ERPSON_EXPECTED_DB_HOST": expected_host,
+        "SUPABASE_URL": f"https://{EXPECTED_REF}.supabase.co",
+        "SUPABASE_JWT_ISSUER": f"https://{EXPECTED_REF}.supabase.co/auth/v1",
+        "SUPABASE_JWT_AUDIENCE": "authenticated",
+        "DATABASE_URL": runtime,
+        "ERPSON_CLOUD_CI_CA_PATH": str(ca_path),
+        "APP_ENV": "cloud_test",
+        "PYTHONUNBUFFERED": "1",
+    }
+    if cleanup:
+        lines["ERPSON_FIXTURE_DATABASE_URL"] = cleanup
+        lines["ERPSON_FIXTURE_DB_ROLE"] = "erp_cloud_ci_cleanup"
+    if gateway_token:
+        lines["GATEWAY_TOKEN"] = gateway_token
+    if any("\n" in value or "\r" in value for value in lines.values()):
+        stop("configuration contains an unsupported newline")
+    with env_file.open("w", encoding="utf-8") as handle:
+        for key, value in lines.items():
+            handle.write(f"export {key}={shlex.quote(value)}\n")
+    env_file.chmod(0o600)
+    # Only status is emitted. No URL, user, cert contents or credential is printed.
+    print("Cloud CI inputs validated; restricted temporary environment and verify-full CA prepared.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

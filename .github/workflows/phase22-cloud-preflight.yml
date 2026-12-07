@@ -1,4 +1,4 @@
-name: Phase 2.2 authorized cloud DB preflight
+name: Read-only Supabase preflight (manual)
 
 on:
   workflow_dispatch:
@@ -14,15 +14,10 @@ permissions:
 
 jobs:
   cloud-preflight:
-    if: ${{ inputs.run_cloud_preflight && vars.ERPSON_CLOUD_TEST_ENABLED == 'true' }}
+    if: ${{ inputs.run_cloud_preflight && vars.ERPSON_CLOUD_TEST_ENABLED == 'true' && (github.ref == 'refs/heads/arena/4f3d5417-erp-son' || github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
-    environment: phase22-cloud-tests
-    env:
-      ERPSON_CLOUD_TEST_ENABLE: '1'
-      ERPSON_SUPABASE_PROJECT_REF: dycumykhciwzplyiqftz
-      ERPSON_EXPECTED_DB_HOST: ${{ vars.ERPSON_EXPECTED_DB_HOST }}
-      SUPABASE_URL: https://dycumykhciwzplyiqftz.supabase.co
-      DATABASE_URL: ${{ secrets.ERPSON_CLOUD_RUNTIME_DATABASE_URL }}
+    timeout-minutes: 10
+    environment: supabase-integration-test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -31,21 +26,35 @@ jobs:
           cache: pip
           cache-dependency-path: backend/requirements.txt
       - run: python -m pip install -r backend/requirements.txt
-      - name: Verify integration secrets are configured
+      - name: Prepare TLS and runtime DSN without logging values
+        env:
+          ERPSON_CLOUD_TEST_ENABLED: ${{ vars.ERPSON_CLOUD_TEST_ENABLED }}
+          ERPSON_SUPABASE_PROJECT_REF: dycumykhciwzplyiqftz
+          ERPSON_EXPECTED_DB_HOST: ${{ vars.ERPSON_EXPECTED_DB_HOST }}
+          ERPSON_SUPABASE_CA_B64: ${{ vars.ERPSON_SUPABASE_CA_B64 }}
+          ERPSON_CLOUD_RUNTIME_DATABASE_URL: ${{ secrets.ERPSON_CLOUD_RUNTIME_DATABASE_URL }}
+        run: python scripts/prepare_cloud_ci_env.py
+      - name: Run read-only project/TLS/role/schema preflight
         shell: bash
         run: |
-          if [[ -z "$ERPSON_EXPECTED_DB_HOST" || -z "$DATABASE_URL" ]]; then
-            echo "BLOCKED: set the exact DB host and a TLS-verified restricted runtime DSN in the phase22-cloud-tests environment." >> "$GITHUB_STEP_SUMMARY"
-            exit 2
-          fi
-      - name: Run explicitly opted-in cloud DB preflight
-        run: pytest -q tests/integration/test_supabase_runtime_preflight.py
+          source "$RUNNER_TEMP/phase231-cloud-env.sh"
+          python backend/scripts/cloud_preflight.py
+      - name: Confirm this workflow performed no writes
+        if: always()
+        run: |
+          echo "Read-only DB connection/schema check only; no fixture rows, Auth users, migrations or telemetry were written." >> "$GITHUB_STEP_SUMMARY"
+          echo "Supabase credentials were not included in normal push/pull-request CI." >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove temporary CA
+        if: always()
+        run: rm -f "$RUNNER_TEMP/erp-son-supabase-ca.pem" "$RUNNER_TEMP/phase231-cloud-env.sh"
 
   skipped:
-    if: ${{ !inputs.run_cloud_preflight || vars.ERPSON_CLOUD_TEST_ENABLED != 'true' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && (!inputs.run_cloud_preflight || vars.ERPSON_CLOUD_TEST_ENABLED != 'true' || (github.ref != 'refs/heads/arena/4f3d5417-erp-son' && github.ref != 'refs/heads/main')) }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - name: Report blocked / skipped state
+      - name: Report blocked state without cloud credentials
         run: |
-          echo "SKIPPED: cloud DB preflight was not enabled or the ERPSON_CLOUD_TEST_ENABLED repository variable is not true." >> "$GITHUB_STEP_SUMMARY"
-          echo "No Supabase connection or test data was created." >> "$GITHUB_STEP_SUMMARY"
+          echo "SKIPPED: explicit opt-in, enable variable, and trusted branch are all required." >> "$GITHUB_STEP_SUMMARY"
+          echo "No Supabase secrets were sent to a runner." >> "$GITHUB_STEP_SUMMARY"

@@ -22,6 +22,12 @@ SAFE_TENANT="phase22-int-tenant-a"
 SAFE_FACTORY="phase22-int-factory-a"
 SAFE_GATEWAY="phase22-sim-gateway-a"
 SAFE_MACHINES={"furnace-melt-01","furnace-hold-01","furnace-homo-01"}
+FIXTURE_PROFILES={
+    "phase22": {"tenant_id":SAFE_TENANT,"factory_id":SAFE_FACTORY,"gateway_id":SAFE_GATEWAY,"machines":SAFE_MACHINES},
+    "phase231_ci": {"tenant_id":"phase22-int-tenant-a","factory_id":"phase231-ci-factory-a",
+        "gateway_id":"phase231-ci-gateway-a","machines":{"phase231-ci-furnace-melt-01",
+        "phase231-ci-furnace-hold-01","phase231-ci-furnace-homo-01"}},
+}
 SNAPSHOT_FIELDS=("factory_id","gateway_id","timestamp","message_id","quality","source","values_json")
 
 
@@ -41,15 +47,17 @@ def generated_row(config,machine_id,run_id,stamp,sequence):
 
 class FixtureCleanup:
     """Validates one synthetic fixture and compensates only rows this run inserted."""
-    def __init__(self,config,token):
+    def __init__(self,config,token,profile):
         from backend.app.models import (AlarmEvent,Factory,Gateway,Machine,MachineLatestValue,
             Telemetry,TelemetryIngestionReceipt,Tenant)
         self.models=(AlarmEvent,Factory,Gateway,Machine,MachineLatestValue,Telemetry,TelemetryIngestionReceipt,Tenant)
         self.AlarmEvent,self.Factory,self.Gateway,self.Machine,self.Snapshot,self.Telemetry,self.Receipt,self.Tenant=self.models
-        if (config.get("tenant_id"),config.get("factory_id"),config.get("gateway_id"))!=(SAFE_TENANT,SAFE_FACTORY,SAFE_GATEWAY):
-            raise RuntimeError("Cloud write refused: config must target only the existing phase22-int-tenant-a synthetic fixture.")
+        self.profile=profile
+        expected=FIXTURE_PROFILES[profile]
+        if (config.get("tenant_id"),config.get("factory_id"),config.get("gateway_id"))!=(expected["tenant_id"],expected["factory_id"],expected["gateway_id"]):
+            raise RuntimeError("Cloud write refused: config does not match the selected fixed synthetic fixture profile.")
         machine_ids={str(m.get("machine_id")) for m in config.get("machines",[]) if m.get("machine_id")}
-        if machine_ids!=SAFE_MACHINES:raise RuntimeError("Cloud write refused: synthetic fixture must contain exactly the three test machines.")
+        if machine_ids!=expected["machines"]:raise RuntimeError("Cloud write refused: fixture must contain exactly the three profile-specific synthetic machines.")
         raw=os.getenv("ERPSON_FIXTURE_DATABASE_URL","")
         expected_host=os.getenv("ERPSON_EXPECTED_DB_HOST","").strip()
         expected_role=os.getenv("ERPSON_FIXTURE_DB_ROLE","").strip()
@@ -64,22 +72,88 @@ class FixtureCleanup:
         self.engine=create_engine(raw,pool_pre_ping=True)
         self.Session=sessionmaker(bind=self.engine,expire_on_commit=False)
         with self.engine.connect() as conn:
-            role,is_superuser,*permissions=conn.execute(text("""
-                SELECT current_user, rolsuper,
+            role,is_superuser,bypass_rls,can_create_db,can_create_role,can_replicate,can_inherit,*permissions=conn.execute(text("""
+                SELECT current_user, r.rolsuper, r.rolbypassrls, r.rolcreatedb, r.rolcreaterole,
+                       r.rolreplication, r.rolinherit,
                     has_table_privilege(current_user,'public.telemetry','SELECT'),
+                    has_table_privilege(current_user,'public.tenants','SELECT'),
+                    has_table_privilege(current_user,'public.factories','SELECT'),
+                    has_table_privilege(current_user,'public.gateways','SELECT'),
+                    has_table_privilege(current_user,'public.machines','SELECT'),
                     has_table_privilege(current_user,'public.telemetry','DELETE'),
                     has_table_privilege(current_user,'public.telemetry_ingestion_receipts','SELECT'),
                     has_table_privilege(current_user,'public.telemetry_ingestion_receipts','DELETE'),
                     has_table_privilege(current_user,'public.machine_latest_values','SELECT'),
                     has_table_privilege(current_user,'public.machine_latest_values','INSERT'),
                     has_table_privilege(current_user,'public.machine_latest_values','UPDATE'),
-                    has_table_privilege(current_user,'public.machine_latest_values','DELETE')
-                FROM pg_roles WHERE rolname=current_user
+                    has_table_privilege(current_user,'public.machine_latest_values','DELETE'),
+                    has_table_privilege(current_user,'public.gateway_health','SELECT')
+                FROM pg_roles r WHERE r.rolname=current_user
             """)).one()
-        if role!=expected_role or is_superuser:
-            self.engine.dispose();raise RuntimeError("Cleanup DB role is not the configured non-superuser fixture role.")
+            policies=conn.execute(text("""
+                SELECT tablename, policyname, cmd, qual, with_check, roles
+                FROM pg_policies
+                WHERE schemaname='public'
+                  AND tablename IN ('tenants','factories','gateways','machines','gateway_health','telemetry','telemetry_ingestion_receipts','machine_latest_values')
+                  AND (current_user::name = ANY(roles) OR 'public'::name = ANY(roles))
+            """)).all()
+            rls=conn.execute(text("""
+                SELECT c.relname, c.relrowsecurity,
+                       (c.relowner = (SELECT oid FROM pg_roles WHERE rolname=current_user))
+                FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                WHERE n.nspname='public' AND c.relname IN
+                    ('tenants','factories','gateways','machines','gateway_health','telemetry','telemetry_ingestion_receipts','machine_latest_values')
+            """)).all()
+            role_dml=conn.execute(text("""
+                SELECT c.relname, p.privilege
+                FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                CROSS JOIN (VALUES ('SELECT'),('INSERT'),('UPDATE'),('DELETE')) AS p(privilege)
+                WHERE n.nspname='public' AND c.relkind IN ('r','p')
+                  AND has_table_privilege(current_user, format('%I.%I',n.nspname,c.relname),p.privilege)
+            """)).all()
+            inherited=conn.execute(text("""
+                SELECT count(*) FROM pg_auth_members m
+                JOIN pg_roles r ON r.oid=m.roleid
+                JOIN pg_roles u ON u.oid=m.member
+                WHERE u.rolname=current_user
+            """)).scalar_one()
+        if role!=expected_role or is_superuser or bypass_rls or can_create_db or can_create_role or can_replicate or can_inherit:
+            self.engine.dispose();raise RuntimeError("Cleanup DB role must be the configured non-superuser, non-BYPASSRLS, NOINHERIT restricted role without DB/role creation or replication rights.")
         if not all(permissions):
             self.engine.dispose();raise RuntimeError("Cleanup role lacks one or more narrowly required SELECT/DELETE/snapshot compensation grants; no write sent.")
+        if inherited:
+            self.engine.dispose();raise RuntimeError("Cleanup role inherits other database roles; refusing broad inherited privileges.")
+        allowed_privileges={(table,'SELECT') for table in (
+            'tenants','factories','gateways','machines','gateway_health','telemetry',
+            'telemetry_ingestion_receipts','machine_latest_values')}
+        allowed_privileges |= {
+            ('telemetry','DELETE'),('telemetry_ingestion_receipts','DELETE'),
+            ('machine_latest_values','INSERT'),('machine_latest_values','UPDATE'),('machine_latest_values','DELETE')}
+        if {(table,privilege) for table,privilege in role_dml} != allowed_privileges:
+            self.engine.dispose();raise RuntimeError("Cleanup role has unexpected or missing effective table grants; require only fixture reads, telemetry/receipt deletes and snapshot compensation.")
+        if len(rls)!=8 or any(not enabled or is_owner for _table,enabled,is_owner in rls):
+            self.engine.dispose();raise RuntimeError("Cleanup tables must have RLS enabled and the cleanup role must not own them.")
+        if len(policies)!=8:
+            self.engine.dispose();raise RuntimeError("Cleanup role must have exactly one applicable RLS policy per fixture/compensation table.")
+        policy_map={table:(name,cmd,(qual or '').lower(),(check or '').lower(),set(roles or []))
+                    for table,name,cmd,qual,check,roles in policies}
+        tenant_id=expected['tenant_id'];factory_id=expected['factory_id'];gateway_id=expected['gateway_id'];machines=expected['machines']
+        expected_scopes={
+            'tenants':(tenant_id,),
+            'factories':(tenant_id,factory_id),
+            'gateways':(tenant_id,factory_id,gateway_id),
+            'machines':(tenant_id,factory_id,gateway_id,*machines),
+            'gateway_health':(tenant_id,gateway_id),
+            'telemetry':(tenant_id,factory_id,gateway_id,*machines),
+            'telemetry_ingestion_receipts':(tenant_id,factory_id,gateway_id),
+            'machine_latest_values':(tenant_id,*machines)}
+        for table,scope in expected_scopes.items():
+            row=policy_map.get(table)
+            if (not row or row[0]!='erp_cloud_ci_cleanup_scope' or row[1]!='ALL'
+                or set(row[4])!={expected_role} or ' or ' in row[2] or ' or ' in row[3]
+                or 'true' in row[2] or 'true' in row[3]
+                or any(value not in row[2] or value not in row[3] for value in scope)):
+                self.engine.dispose();raise RuntimeError("Cleanup RLS policy is absent or broader than the fixed synthetic fixture; no write sent.")
         self.tenant_id=config["tenant_id"];self.factory_id=config["factory_id"];self.gateway_id=config["gateway_id"]
         self.machine_ids=sorted(machine_ids);self.backup={};self.message_ids=set();self.cleaned=False
         with self.Session() as db:
@@ -138,6 +212,8 @@ def main():
     from backend.scripts.local_env import load_cloud_local_env
     parser=argparse.ArgumentParser(description="10-minute capped benchmark on the isolated existing Supabase synthetic fixture")
     parser.add_argument("--config",default=os.getenv("GATEWAY_CONFIG","gateway/config.phase22-cloud.json"))
+    parser.add_argument("--fixture-profile",choices=tuple(FIXTURE_PROFILES),default="phase22",
+        help="Fixed synthetic fixture profile; CI profile is separate from the Mac Phase 2.2 fixture")
     parser.add_argument("--url",default=None,help="Local API URL; defaults to backend_url in the synthetic gateway config")
     parser.add_argument("--duration-seconds",type=int,default=600)
     parser.add_argument("--sample-interval-seconds",type=float,default=2)
@@ -168,7 +244,7 @@ def main():
     preflight=subprocess.run([sys.executable,str(ROOT/"backend/scripts/cloud_preflight.py")],cwd=ROOT,
         env=os.environ.copy(),capture_output=True,text=True,check=False)
     if preflight.returncode:parser.error("Read-only exact-project/TLS preflight failed; no benchmark request was sent.")
-    try:guard=FixtureCleanup(config,token)
+    try:guard=FixtureCleanup(config,token,args.fixture_profile)
     except Exception as exc:parser.error(f"Synthetic fixture/cleanup preflight failed ({type(exc).__name__}); no request sent.")
     run_id=uuid.uuid4().hex[:12];all_ids=[];latencies=[];source_ack=[];sql_stats=[];server_times=[]
     results={"http_errors":0,"accepted":0,"inserted":0,"duplicates":0,"retries":0,"rejected":0}
@@ -242,8 +318,10 @@ def main():
         client.close()
         try:cleanup_ok=guard.cleanup()
         except Exception as exc:cleanup_error=str(exc)
-    report={"run_id":run_id,"project_ref":EXPECTED_REF,"scope":"existing synthetic phase22 test tenant only",
-        "duration_seconds":round(normal_elapsed if "normal_elapsed" in locals() else max(0,time.monotonic()-(started or time.monotonic())),2),
+    report={"run_id":run_id,"project_ref":EXPECTED_REF,"fixture_profile":args.fixture_profile,
+        "scope":"fixed synthetic test fixture only",
+        "duration_seconds":round(max(0,time.monotonic()-(started or time.monotonic())),2),
+        "normal_window_duration_seconds":round(normal_elapsed,2) if "normal_elapsed" in locals() else 0,
         "normal_sampling_seconds":args.sample_interval_seconds,"virtual_machines":3,"normal_generated":normal_ticks*3,
         "total_generated_including_burst":len(all_ids),"accepted":results["accepted"],"inserted":results["inserted"],
         "duplicates":results["duplicates"],"retry":results["retries"],"rejected":results["rejected"],"http_errors":results["http_errors"],

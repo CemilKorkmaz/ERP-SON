@@ -1,5 +1,13 @@
 # ERP-SON AI / engineering handoff — Phase 2.2
 
+## 2026-12-05 GitHub Actions cloud-test automation update
+
+On active branch `arena/4f3d5417-erp-son`, a new manual-only `.github/workflows/cloud-integration.yml` is being added. It separates a no-secret disposable-PostgreSQL/local regression job from a protected Supabase job, uses only `erp_runtime` for the API and a dedicated tightly scoped cleanup login for the optional CI fixture benchmark, and does not request Supabase Secret Key/service_role/admin credentials. Auth/JWT tenant scope and Chromium ERP-screen smoke are optional manual inputs; 600-second cloud HTTP load is a separate explicit checkbox. JSON/Markdown artifacts are allowlisted/redacted. Existing push/PR CI receives no cloud secrets.
+
+A one-time owner-run `backend/scripts/seed_phase231_ci_fixture.py` provisions a dedicated CI factory/gateway/machines under the existing synthetic tenant only; it refuses to overwrite credentials or existing mismatched fixture rows. It is separate from the Mac Phase 2.2 gateway/config/SQLite. Benchmark cleanup checks effective grants, RLS, owner/BYPASSRLS/membership and fixed IDs before sending writes. No secret, `.env.cloud.local`, CA, user gateway config, SQLite, Supabase connector, or remote write was accessed/run in this implementation turn.
+
+Current verification: local `pytest -q` **47 passed, 9 skipped, 1 warning**; Python compile, YAML parse, shell syntax, Node syntax, `git diff --check`, and frontend build passed. These checks did not connect to Supabase; PostgreSQL-only tests skip locally. GitHub environment listing returned no configured environments; secrets/variables listing API returned HTTP 403, so values/names are not independently inspectable here. Create `supabase-integration-test`, configure required reviewers/branch rules and variables/secrets per `docs/CLOUD_INTEGRATION_GITHUB_ACTIONS.md`, then merge the workflow to default branch for reliable UI dispatch. Do not trigger cloud run until the owner completes those steps. Phase 2.3.1 remains **not accepted** until the real benchmark and endpoint goals are verified.
+
 ## Phase 2.3.1 continuation update
 
 Current phase remains **not accepted**. Latest exact-SHA CI on `c9b99cc31352503dc848a62c2f1b4bd316850a99` passed PostgreSQL 17 tests and frontend build (run `47809553529`); manual 10-minute PG load CI (run `47806038466` on the same backend code) passed. Actual profiles, including SQL 25/50/100, synthetic per-statement delays, 3500 backlog drain and 10-minute API/PG load, are recorded in `docs/PHASE2_3_1_TECHNICAL_REPORT.md`.

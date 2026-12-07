@@ -1,5 +1,14 @@
 # Phase 2.2 test results
 
+## 2026-12-05 cloud-workflow implementation checks
+
+- Local `pytest -q`: **47 passed, 9 skipped, 1 warning**. Remote PostgreSQL/Supabase tests skipped; no remote connection attempted.
+- Frontend production build: **PASS**, Vite >500 kB chunk warning remains.
+- `npm audit` reports four advisories in existing Supabase JS/Auth and Vite/esbuild dependency chains; no forced or unrelated dependency upgrade was applied.
+- Python compile, shell/Node syntax, YAML parsing, Git diff whitespace: **PASS**.
+- CI environment preparation synthetic smoke: valid CA/DSN input normalization, enforced `verify-full`, private temporary file permissions; test credentials were dummy values, no database connection.
+- GitHub Actions cloud workflow, Auth, Playwright, Supabase, and cleanup role: **not run**. No secrets or environment values were read or written. Setup/run steps: `docs/CLOUD_INTEGRATION_GITHUB_ACTIONS.md`.
+
 ## Phase 2.3.1 latest verification
 
 | Check | Result | Limits |
