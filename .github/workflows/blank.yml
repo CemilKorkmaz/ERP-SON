@@ -47,8 +47,10 @@ jobs:
             python - "$RUNNER_TEMP/pytest.log" <<'PY'
           from pathlib import Path
           import sys
-          lines=Path(sys.argv[1]).read_text(errors="replace").splitlines()[-40:]
-          for line in lines:
+          import re
+          lines=Path(sys.argv[1]).read_text(errors="replace").splitlines()
+          matches=[line for line in lines if re.search(r"(^FAILED |^ERROR |^E  |AssertionError|OperationalError|ProgrammingError|psycopg.errors|== .*failed|Traceback)",line)]
+          for line in (matches or lines[-15:])[-15:]:
               safe=line.replace("%","%25").replace("\r","%0D").replace("\n","%0A").replace(":","%3A")
               print(f"::error title=pytest failure::{safe}")
           PY
