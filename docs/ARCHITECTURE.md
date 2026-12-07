@@ -1,5 +1,13 @@
 # ERP-SON architecture — Phase 2.2 cloud-test path
 
+## Phase 2.3.1 reliability path update — 2026-12-05 UTC
+
+Batch ingestion now prepares/deduplicates receipts and scope lookups in bounded sets, uses bulk telemetry/receipt writes, conditionally upserts latest snapshots by source timestamp and applies alarm lifecycle from ordered latest samples. Instrumentation captures SQL statements/executemany, DB execution and transaction time; these instrumented code paths are implemented but PostgreSQL timings are not yet measured.
+
+Gateway HTTP mode has independent collector/writer/live sender/history sender/heartbeat/reporter responsibilities over the durable SQLite queue. Claim leases use per-send owner IDs, ACK is scoped to the lease owner and retries preserve queued messages. Live/history lanes are independently paced so slow history HTTP work does not block the live sender. The frontend updates live cards from timestamp-checked websocket events and batches selected-history updates for 750 ms; alarm refresh is change-triggered/debounced, gateway health refresh is 30 seconds, and reconnect loads current API snapshots.
+
+This design has only local test coverage so far; PostgreSQL tests skipped locally, CI is unverified, and long-load/backlog draining and browser reconnect are not yet acceptance-tested. The architecture is not evidence of the ≥10 msg/s or live p95 target. See `docs/PHASE2_3_1_TECHNICAL_REPORT.md`.
+
 ## Intended HTTP path
 
 `OPC UA simulator → read-only Gateway → SQLite FULL/WAL queue → FastAPI HTTP ingestion → Supabase PostgreSQL receipt/telemetry/snapshot/alarm transaction → REST/FastAPI WebSocket → authenticated React dashboard`.

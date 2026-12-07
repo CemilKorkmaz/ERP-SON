@@ -85,30 +85,41 @@ def child_env(values: dict[str, str], allowed: tuple[str, ...]) -> dict[str, str
     return result
 
 
-def wait_http(url: str, process: subprocess.Popen, label: str, timeout: int = 30) -> None:
+def wait_http(url: str, process: subprocess.Popen, label: str, timeout: int = 30,
+              request_timeout: float = 2.0, interval: float = 0.5) -> None:
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         if process.poll() is not None:
             raise RuntimeError(f"{label} exited during startup (exit={process.returncode}); inspect its cloud log.")
         try:
-            with urllib.request.urlopen(url, timeout=1) as response:
+            with urllib.request.urlopen(url, timeout=request_timeout) as response:
                 if 200 <= response.status < 400:
                     return
         except (OSError, urllib.error.URLError):
-            time.sleep(0.5)
+            time.sleep(interval)
     raise RuntimeError(f"{label} did not become ready at {url} within {timeout}s.")
+
+
+def numeric_setting(values: dict[str, str], key: str, default: float, minimum: float, maximum: float) -> float:
+    try: value = float(values.get(key, str(default)))
+    except ValueError: raise RuntimeError(f"{key} must be numeric; no services started.") from None
+    if not minimum <= value <= maximum: raise RuntimeError(f"{key} must be between {minimum:g} and {maximum:g}.")
+    return value
 
 
 class Supervisor:
     def __init__(self) -> None:
         self.children: list[tuple[str, subprocess.Popen]] = []
         self.logs = []
+        self.gateway_shutdown_timeout = 90
 
     def spawn(self, name: str, command: list[str], cwd: Path, env: dict[str, str]) -> subprocess.Popen:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         log = (LOG_DIR / f"cloud-{name}.log").open("ab", buffering=0)
         self.logs.append(log)
-        kwargs = {"cwd": str(cwd), "env": env, "stdout": log, "stderr": subprocess.STDOUT}
+        child_environment = dict(env)
+        child_environment.setdefault("PYTHONUNBUFFERED", "1")
+        kwargs = {"cwd": str(cwd), "env": child_environment, "stdout": log, "stderr": subprocess.STDOUT}
         if os.name == "nt":
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
@@ -132,7 +143,7 @@ class Supervisor:
             print(f"Stopping owned process {name} (pid={process.pid})")
             process.terminate()
             try:
-                process.wait(timeout=8)
+                process.wait(timeout=self.gateway_shutdown_timeout if name == "gateway" else 8)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=3)
@@ -143,6 +154,7 @@ class Supervisor:
 
     def start(self) -> int:
         values = load_env()
+        self.gateway_shutdown_timeout = numeric_setting(values,"GATEWAY_SHUTDOWN_TIMEOUT_SECONDS",90,10,300)
         config_path = (ROOT / values["GATEWAY_CONFIG"]).resolve()
         if ROOT not in config_path.parents or not config_path.is_file():
             raise RuntimeError("GATEWAY_CONFIG must point to an existing repository-local JSON config.")
@@ -179,7 +191,10 @@ class Supervisor:
             sim_env["OPCUA_ENDPOINT"] = f"opc.tcp://127.0.0.1:{ports['opcua']}/freeopcua/server/"
             sim = self.spawn("simulator", [sys.executable, "-m", "uvicorn", "simulator.app:app",
                 "--host", "127.0.0.1", "--port", ports["sim"]], ROOT, sim_env)
-            wait_http(f"http://127.0.0.1:{ports['sim']}/health", sim, "OPC UA Simulator")
+            readiness_timeout=numeric_setting(values,"SIMULATOR_STARTUP_TIMEOUT_SECONDS",30,5,300)
+            probe_timeout=numeric_setting(values,"HEALTHCHECK_REQUEST_TIMEOUT_SECONDS",2,.2,10)
+            probe_interval=numeric_setting(values,"HEALTHCHECK_INTERVAL_SECONDS",.5,.1,5)
+            wait_http(f"http://127.0.0.1:{ports['sim']}/health",sim,"OPC UA Simulator",readiness_timeout,probe_timeout,probe_interval)
 
             api_env = child_env(values, ("DATABASE_URL", "APP_ENV", "SUPABASE_URL", "SUPABASE_JWT_ISSUER",
                 "SUPABASE_JWT_AUDIENCE", "SUPABASE_SECRET_KEY", "SUPABASE_SERVICE_ROLE_KEY",
@@ -187,7 +202,8 @@ class Supervisor:
             api_env.update({"MQTT_ACK_LISTENER_ENABLED": "false", "GATEWAY_TOKEN": "", "APP_ENV": "cloud_test"})
             api = self.spawn("api", [sys.executable, "-m", "uvicorn", "app.main:app", "--app-dir", "backend",
                 "--host", "127.0.0.1", "--port", ports["api"]], ROOT, api_env)
-            wait_http(f"http://127.0.0.1:{ports['api']}/health", api, "FastAPI")
+            api_startup=numeric_setting(values,"API_STARTUP_TIMEOUT_SECONDS",90,10,600)
+            wait_http(f"http://127.0.0.1:{ports['api']}/ready",api,"FastAPI readiness",api_startup,probe_timeout,probe_interval)
 
             node = os.environ.get("NODE_BINARY", "node")
             vite_js = ROOT / "frontend/node_modules/vite/bin/vite.js"
@@ -197,7 +213,8 @@ class Supervisor:
                 "VITE_SIM_CONTROL_ENABLED"))
             ui = self.spawn("frontend", [node, str(vite_js), "--host", "127.0.0.1", "--port", ports["ui"]],
                 ROOT / "frontend", ui_env)
-            wait_http(f"http://127.0.0.1:{ports['ui']}/", ui, "Vite frontend")
+            ui_startup=numeric_setting(values,"FRONTEND_STARTUP_TIMEOUT_SECONDS",60,5,300)
+            wait_http(f"http://127.0.0.1:{ports['ui']}/",ui,"Vite frontend",ui_startup,probe_timeout,probe_interval)
 
             gateway_env = child_env(values, ("GATEWAY_TOKEN",))
             gateway_env["APP_ENV"] = "cloud_test"

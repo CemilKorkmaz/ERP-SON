@@ -1,5 +1,14 @@
 # Phase 2.2 known issues / blockers
 
+## Phase 2.3.1 blockers — 2026-12-05 UTC
+
+- PostgreSQL integration tests are still skipped locally (no disposable PG URL/service); CI service workflow has not yet produced a result. No measured old-vs-new SQL timing/round-trip profile or 50/150/250 ms test values.
+- Acceptance run remains outstanding: 3-machine/2-second workload for 10 minutes, ≥10 msg/s, live p95 ≤5 seconds, stable queue, then 3500-message history drain while live remains current, plus exact ID-set integrity and p50/p95.
+- No safe localhost synthetic workload/cleanup run was performed. The benchmark's cloud mode preflights read-only but has no automatic deletion/cleanup; do not execute cloud writes without explicit user approval and a reviewed cleanup strategy.
+- No real Supabase access or write was made. Do not read/copy `.env.cloud.local`, CA, cloud gateway config or SQLite queue as part of this phase.
+- Frontend build passes but Vite reports a >500 kB JavaScript chunk. Browser-level reconnect/fanout behavior is not yet validated end-to-end.
+- No Phase 2.3.1 commit/push or exact-SHA CI outcome yet; do not call phase complete.
+
 - No runtime `DATABASE_URL`, project URL or DB host secret in environment. Preflight exited 2 before connection: `DATABASE_URL is unset; set the runtime-role DSN securely in the current shell/secret manager.` No SQLAlchemy→Supabase connection was made.
 - No separate runtime DB role or fixture/migration DSN available. Do not use a postgres superuser for the running API; preflight explicitly rejects superuser runtime.
 - No service-role key or Auth Admin connector function; no test users/JWT/JWKS/auth session. Do not create Auth users by editing Supabase-managed `auth.*` tables.

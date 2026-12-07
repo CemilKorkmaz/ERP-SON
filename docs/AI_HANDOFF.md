@@ -1,5 +1,11 @@
 # ERP-SON AI / engineering handoff — Phase 2.2
 
+## Phase 2.3.1 handoff update — 2026-12-05 UTC
+
+Current branch is `arena/4f3d5417-erp-son`; Phase 2.3.1 is still unaccepted and uncommitted. See `docs/PHASE2_3_1_TECHNICAL_REPORT.md` for the source-of-truth test matrix. Latest local verification: `pytest -q` = 43 passed, 4 skipped, 1 warning; Python compile/config JSON/diff checks pass; frontend production build passes with a large-chunk warning. PostgreSQL opt-in tests skipped locally and CI has no result yet. No live Supabase test, 10-minute load, 3500-message drain, p50/p95 acceptance run or exact-SHA CI proof exists. Do not claim completion.
+
+Implementation in progress: backend batch persistence and measurement, gateway separate lane workers/lease-based ACK and metrics, frontend websocket event merging/history throttle and alarm/health refresh cadence. Preserve `.env.cloud.local`, CA, user gateway config and SQLite backlog; none were read or changed. No cloud writes were made. Continue first with isolated PostgreSQL verification and a safe local benchmark; do not run cloud writes because the current benchmark has no automatic cleanup.
+
 **Branch:** `arena/4f3d5417-erp-son` only. Session Pooler wizard/Secret Key commit `d6048f7822f0e9a38d498b6cf31deac2e3463db5` was pushed and passed exact-SHA CI run `47764599258`. No remote DB mutation was performed.
 
 ## Hard constraints

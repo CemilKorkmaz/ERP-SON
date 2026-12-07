@@ -1,99 +1,177 @@
 """OPC UA polling plus durable SQLite store-and-forward delivery."""
 from __future__ import annotations
-import hashlib, hmac, json, os, sqlite3, time, uuid, threading
+import hashlib, hmac, json, os, sqlite3, time, uuid, threading, statistics, logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 import httpx
 
 class StoreAndForward:
+    """Durable SQLite queue with additive migration, latest-per-machine live lane and leases."""
     def __init__(self, path: str = "gateway.sqlite3"):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db = sqlite3.connect(path, check_same_thread=False, timeout=30)
         self.lock = threading.RLock()
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
+        self.db.execute("PRAGMA busy_timeout=30000")
         self.db.execute("""CREATE TABLE IF NOT EXISTS outbound (
             message_id TEXT PRIMARY KEY, payload TEXT NOT NULL, created_at TEXT NOT NULL,
             attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT)""")
-        # Additive-only migration: retain all existing rows and IDs in the historic outbound queue.
         columns = {row[1] for row in self.db.execute("PRAGMA table_info(outbound)")}
-        for name, ddl in (("retry_after", "REAL NOT NULL DEFAULT 0"), ("lane", "TEXT NOT NULL DEFAULT 'history'"),
-                          ("last_attempt_at", "REAL")):
+        additions = (("retry_after", "REAL NOT NULL DEFAULT 0"), ("lane", "TEXT NOT NULL DEFAULT 'history'"),
+                     ("last_attempt_at", "REAL"), ("lease_owner", "TEXT"), ("lease_until", "REAL"),
+                     ("error_blocked", "INTEGER NOT NULL DEFAULT 0"))
+        for name, ddl in additions:
             if name not in columns: self.db.execute(f"ALTER TABLE outbound ADD COLUMN {name} {ddl}")
         self.db.execute("""CREATE TABLE IF NOT EXISTS error_queue (
             message_id TEXT PRIMARY KEY, payload TEXT NOT NULL, created_at TEXT NOT NULL,
             moved_at TEXT NOT NULL, attempts INTEGER NOT NULL, last_error TEXT NOT NULL)""")
+        self.db.execute("CREATE INDEX IF NOT EXISTS ix_outbound_lane_ready ON outbound(lane,error_blocked,retry_after,lease_until,created_at)")
         self.db.commit()
-    def enqueue(self, payload: dict[str, Any]) -> str:
-        message_id = payload.get("message_id") or str(uuid.uuid4())
+
+    @staticmethod
+    def _parse_stamp(payload: dict[str, Any]) -> datetime | None:
+        try:
+            stamp = datetime.fromisoformat(str(payload.get("timestamp", "")).replace("Z", "+00:00"))
+            return stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp.astimezone(timezone.utc)
+        except (TypeError, ValueError): return None
+
+    def enqueue(self, payload: dict[str, Any], live_window_seconds: float = 30) -> str:
+        message_id = str(payload.get("message_id") or uuid.uuid4())
         payload["message_id"] = message_id
+        now = datetime.now(timezone.utc); stamp = self._parse_stamp(payload)
+        lane = "live" if stamp and (now - stamp).total_seconds() <= live_window_seconds else "history"
         with self.lock:
-            try: sample_time = datetime.fromisoformat(str(payload.get("timestamp", "")).replace("Z", "+00:00"))
-            except ValueError: sample_time = datetime.now(timezone.utc)
-            age = (datetime.now(timezone.utc) - (sample_time if sample_time.tzinfo else sample_time.replace(tzinfo=timezone.utc))).total_seconds()
-            lane = "history" if age > 60 else "live"
+            if self.db.execute("SELECT 1 FROM outbound WHERE message_id=?",(message_id,)).fetchone(): return message_id
+            machine_id = payload.get("machine_id")
+            if machine_id and lane == "live":
+                live_rows = self.db.execute("SELECT message_id,payload FROM outbound WHERE lane='live' AND error_blocked=0").fetchall()
+                for old_id, raw in live_rows:
+                    try: old_payload = json.loads(raw)
+                    except ValueError: continue
+                    if old_payload.get("machine_id") != machine_id: continue
+                    old_stamp = self._parse_stamp(old_payload)
+                    if old_stamp is None or stamp >= old_stamp:
+                        self.db.execute("UPDATE outbound SET lane='history' WHERE message_id=?", (old_id,))
+                    else:
+                        lane = "history"
             self.db.execute("INSERT OR IGNORE INTO outbound(message_id,payload,created_at,lane) VALUES(?,?,?,?)",
-                            (message_id, json.dumps(payload, allow_nan=False), datetime.now(timezone.utc).isoformat(), lane))
+                (message_id,json.dumps(payload,allow_nan=False),now.isoformat(),lane))
             self.db.commit()
         return message_id
+
+    def refresh_lanes(self, live_window_seconds: float = 30) -> None:
+        cutoff = datetime.now(timezone.utc).timestamp() - live_window_seconds
+        with self.lock:
+            rows = self.db.execute("SELECT message_id,payload FROM outbound WHERE lane='live' AND error_blocked=0").fetchall()
+            stale=[]
+            for mid,raw in rows:
+                try: stamp=self._parse_stamp(json.loads(raw))
+                except (ValueError,TypeError): stamp=None
+                if stamp is None or stamp.timestamp() < cutoff: stale.append(mid)
+            if stale:
+                self.db.executemany("UPDATE outbound SET lane='history' WHERE message_id=?", [(mid,) for mid in stale])
+                self.db.commit()
+
     def pending(self, limit: int = 100) -> list[tuple[str, dict[str, Any]]]:
+        self.refresh_lanes()
         with self.lock:
-            rows = self.db.execute("SELECT message_id,payload FROM outbound WHERE retry_after<=? ORDER BY CASE lane WHEN 'live' THEN 0 ELSE 1 END, created_at LIMIT ?", (time.time(), limit)).fetchall()
-        return [(r[0], json.loads(r[1])) for r in rows]
+            rows=self.db.execute("SELECT message_id,payload FROM outbound WHERE error_blocked=0 AND retry_after<=? AND (lease_owner IS NULL OR lease_until<=?) ORDER BY CASE lane WHEN 'live' THEN 0 ELSE 1 END, created_at LIMIT ?",(time.time(),time.time(),limit)).fetchall()
+        return [(r[0],json.loads(r[1])) for r in rows]
+
     def pending_lanes(self, limit: int = 100) -> list[list[tuple[str, dict[str, Any]]]]:
-        """Alternating bounded live/history slices prevent a live backlog from starving old rows."""
+        self.refresh_lanes()
         with self.lock:
-            live = self.db.execute("SELECT message_id,payload FROM outbound WHERE lane='live' AND retry_after<=? ORDER BY created_at LIMIT ?", (time.time(), max(1, limit // 2))).fetchall()
-            history = self.db.execute("SELECT message_id,payload FROM outbound WHERE lane='history' AND retry_after<=? ORDER BY created_at LIMIT ?", (time.time(), max(1, limit // 2))).fetchall()
-        convert = lambda rows: [(r[0], json.loads(r[1])) for r in rows]
-        return [convert(live), convert(history)]
+            live=self.db.execute("SELECT message_id,payload FROM outbound WHERE lane='live' AND error_blocked=0 AND retry_after<=? AND (lease_owner IS NULL OR lease_until<=?) ORDER BY created_at DESC LIMIT ?",(time.time(),time.time(),max(1,limit//2))).fetchall()
+            history=self.db.execute("SELECT message_id,payload FROM outbound WHERE lane='history' AND error_blocked=0 AND retry_after<=? AND (lease_owner IS NULL OR lease_until<=?) ORDER BY created_at LIMIT ?",(time.time(),time.time(),max(1,limit//2))).fetchall()
+        convert=lambda rows:[(r[0],json.loads(r[1])) for r in rows]
+        return [convert(live),convert(history)]
+
     def pending_fair(self, limit: int = 100) -> list[tuple[str, dict[str, Any]]]:
-        live, history = self.pending_lanes(limit * 2)
-        result = []
-        for i in range(max(len(live), len(history))):
-            if i < len(live): result.append(live[i])
-            if i < len(history): result.append(history[i])
-        return result[:limit]
-    def failed(self, message_id: str, error: str, permanent: bool = False, max_attempts: int = 20) -> None:
+        live,history=self.pending_lanes(limit*2); out=[]
+        for i in range(max(len(live),len(history))):
+            if i<len(live): out.append(live[i])
+            if i<len(history): out.append(history[i])
+        return out[:limit]
+
+    def claim(self, lane: str, limit: int, worker_id: str, lease_seconds: float = 45) -> list[tuple[str, dict[str, Any]]]:
+        if lane not in {"live","history"}: raise ValueError("Unknown outbound lane")
+        self.refresh_lanes()
+        now=time.time()
         with self.lock:
-            row = self.db.execute("SELECT payload,created_at,attempts FROM outbound WHERE message_id=?", (message_id,)).fetchone()
-            if not row: return
-            attempts = row[2] + 1
-            if permanent or attempts >= max_attempts:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                rows=self.db.execute("SELECT message_id,payload FROM outbound WHERE lane=? AND error_blocked=0 AND retry_after<=? AND (lease_owner IS NULL OR lease_until<=?) ORDER BY created_at LIMIT ?",(lane,now,now,limit)).fetchall()
+                claimed=[]
+                for mid,raw in rows:
+                    cur=self.db.execute("UPDATE outbound SET lease_owner=?,lease_until=? WHERE message_id=? AND (lease_owner IS NULL OR lease_until<=?)",(worker_id,now+lease_seconds,mid,now))
+                    if cur.rowcount==1: claimed.append((mid,json.loads(raw)))
+                self.db.commit(); return claimed
+            except Exception:
+                self.db.rollback(); raise
+
+    def acknowledged(self, message_id: str, worker_id: str | None = None) -> bool:
+        with self.lock:
+            if worker_id:
+                cursor=self.db.execute("DELETE FROM outbound WHERE message_id=? AND lease_owner=?",(message_id,worker_id))
+            else:
+                cursor=self.db.execute("DELETE FROM outbound WHERE message_id=?",(message_id,))
+            self.db.commit();return cursor.rowcount==1
+
+    def failed(self, message_id: str, error: str, permanent: bool = False, worker_id: str | None = None, **_legacy) -> None:
+        """Retry transient failures forever with capped backoff; permanent rejects remain in SQLite and are manually reprocessable."""
+        with self.lock:
+            row=self.db.execute("SELECT payload,created_at,attempts,lease_owner FROM outbound WHERE message_id=?",(message_id,)).fetchone()
+            if not row or (worker_id is not None and row[3] != worker_id): return
+            attempts=row[2]+1
+            if permanent:
                 self.db.execute("INSERT OR REPLACE INTO error_queue(message_id,payload,created_at,moved_at,attempts,last_error) VALUES(?,?,?,?,?,?)",
                     (message_id,row[0],row[1],datetime.now(timezone.utc).isoformat(),attempts,error[:500]))
-                self.db.execute("DELETE FROM outbound WHERE message_id=?", (message_id,))
+                self.db.execute("UPDATE outbound SET attempts=?,last_error=?,error_blocked=1,lease_owner=NULL,lease_until=NULL,retry_after=0 WHERE message_id=?",
+                    (attempts,error[:500],message_id))
             else:
-                jittered = 0.5 * (2 ** min(attempts, 9)) * (0.8 + (uuid.uuid4().int % 4000) / 10000)
-                delay = min(300.0, jittered)
-                self.db.execute("UPDATE outbound SET attempts=?,last_error=?,retry_after=?,last_attempt_at=? WHERE message_id=?",
+                jittered=.5*(2**min(attempts,9))*(.8+(uuid.uuid4().int%4000)/10000)
+                delay=min(300.0,jittered)
+                self.db.execute("UPDATE outbound SET attempts=?,last_error=?,retry_after=?,last_attempt_at=?,lease_owner=NULL,lease_until=NULL WHERE message_id=?",
                     (attempts,error[:500],time.time()+delay,time.time(),message_id))
             self.db.commit()
+
     def requeue_errors(self, limit: int = 100) -> int:
         with self.lock:
             rows=self.db.execute("SELECT message_id,payload,created_at FROM error_queue ORDER BY moved_at LIMIT ?",(limit,)).fetchall()
             for mid,payload,created in rows:
                 self.db.execute("INSERT OR IGNORE INTO outbound(message_id,payload,created_at,lane) VALUES(?,?,?,'history')",(mid,payload,created))
+                self.db.execute("UPDATE outbound SET error_blocked=0,retry_after=0,attempts=0,last_error=NULL,lease_owner=NULL,lease_until=NULL WHERE message_id=?",(mid,))
                 self.db.execute("DELETE FROM error_queue WHERE message_id=?",(mid,))
-            self.db.commit()
-            return len(rows)
-    def metrics(self) -> dict[str, int]:
+            self.db.commit(); return len(rows)
+
+    def metrics(self) -> dict[str, Any]:
+        now=datetime.now(timezone.utc)
         with self.lock:
-            return {"pending": int(self.db.execute("SELECT count(*) FROM outbound").fetchone()[0]),
-                    "live_pending": int(self.db.execute("SELECT count(*) FROM outbound WHERE lane='live'").fetchone()[0]),
-                    "history_pending": int(self.db.execute("SELECT count(*) FROM outbound WHERE lane='history'").fetchone()[0]),
-                    "error_queue": int(self.db.execute("SELECT count(*) FROM error_queue").fetchone()[0])}
-    def acknowledged(self, message_id: str) -> None:
-        with self.lock:
-            self.db.execute("DELETE FROM outbound WHERE message_id=?", (message_id,)); self.db.commit()
+            rows=self.db.execute("SELECT created_at FROM outbound").fetchall()
+            counts={"pending":len(rows),"live_pending":int(self.db.execute("SELECT count(*) FROM outbound WHERE lane='live' AND error_blocked=0").fetchone()[0]),
+                "history_pending":int(self.db.execute("SELECT count(*) FROM outbound WHERE lane='history' AND error_blocked=0").fetchone()[0]),
+                "error_queue":int(self.db.execute("SELECT count(*) FROM error_queue").fetchone()[0]),
+                "blocked_pending":int(self.db.execute("SELECT count(*) FROM outbound WHERE error_blocked=1").fetchone()[0])}
+            ages=[]
+            for (created,) in rows:
+                try:
+                    stamp=datetime.fromisoformat(created); stamp=stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp.astimezone(timezone.utc)
+                    ages.append(max(0,(now-stamp).total_seconds()))
+                except ValueError: continue
+            counts["oldest_pending_age_seconds"]=round(max(ages),2) if ages else 0.0
+            counts["newest_pending_age_seconds"]=round(min(ages),2) if ages else 0.0
+            return counts
+
     def count(self) -> int:
         with self.lock: return int(self.db.execute("SELECT count(*) FROM outbound").fetchone()[0])
-    def contains(self, message_id: str) -> bool:
-        with self.lock:
-            return self.db.execute("SELECT 1 FROM outbound WHERE message_id=?", (message_id,)).fetchone() is not None
+    def contains(self,message_id:str)->bool:
+        with self.lock: return self.db.execute("SELECT 1 FROM outbound WHERE message_id=?",(message_id,)).fetchone() is not None
     def close(self):
-        with self.lock: self.db.close()
+        with self.lock:
+            self.db.execute("UPDATE outbound SET lease_owner=NULL,lease_until=NULL WHERE lease_until<=?",(time.time(),))
+            self.db.close()
 
 def _ack_signature(secret: str, body: dict[str, Any]) -> str:
     fields = (body.get("tenant_id"), body.get("factory_id"), body.get("gateway_id"),
@@ -149,71 +227,160 @@ class MqttDelivery:
         return sent
     def close(self): self.client.loop_stop(); self.client.disconnect()
 
-class HttpDelivery:
-    """Batched HTTP transfer; only per-message post-commit ACKs remove durable queue rows."""
-    def __init__(self, store: StoreAndForward, api_url: str, token: str, timeout: float = 8,
-                 batch_size: int = 100, max_concurrency: int = 2, identity: dict[str, str] | None = None):
-        self.store, self.api_url, self.token = store, api_url.rstrip("/"), token
-        self.timeout, self.batch_size, self.max_concurrency = timeout, max(1, min(500, batch_size)), max(1, min(8, max_concurrency))
-        self.identity = identity or {}
-    def heartbeat(self, metrics: dict[str, int]) -> bool:
-        if not all(self.identity.get(key) for key in ("tenant_id", "factory_id", "gateway_id")): return False
-        body = {**self.identity, "pending_count": metrics.get("pending", 0),
-                "live_pending": metrics.get("live_pending", 0), "history_pending": metrics.get("history_pending", 0),
-                "error_queue": metrics.get("error_queue", 0)}
-        try:
-            with httpx.Client(timeout=self.timeout) as client:
-                response = client.post(self.api_url + "/api/gateway/heartbeat", json=body,
-                    headers={"X-Gateway-Token": self.token})
-            response.raise_for_status()
-            return bool(response.json().get("accepted"))
-        except Exception as exc:
-            print(f"Gateway heartbeat failed ({type(exc).__name__})")
-            return False
-    def _send_batch(self, batch: list[tuple[str, dict[str, Any]]]) -> int:
-        try:
-            with httpx.Client(timeout=self.timeout) as client:
-                response = client.post(self.api_url + "/api/telemetry/ingest/batch",
-                    json={"messages": [payload for _, payload in batch]}, headers={"X-Gateway-Token": self.token})
-            response.raise_for_status()
-            outcomes = {str(item.get("message_id")): item for item in response.json().get("results", [])}
-            sent = 0
-            for mid, _ in batch:
-                result = outcomes.get(mid)
-                if result and result.get("accepted") is True:
-                    self.store.acknowledged(mid); sent += 1
-                elif result and result.get("status") == "rejected":
-                    self.store.failed(mid, str(result.get("error", "Permanent backend rejection")), permanent=True)
-                else:
-                    self.store.failed(mid, str((result or {}).get("error", "Missing per-message ACK")))
-            return sent
-        except httpx.HTTPStatusError as exc:
-            permanent = 400 <= exc.response.status_code < 500 and exc.response.status_code not in (408, 429)
-            for mid, _ in batch: self.store.failed(mid, f"HTTP {exc.response.status_code}", permanent=permanent)
-            return 0
-        except Exception as exc:
-            # Persist only exception class; request exceptions can contain URLs or credentials.
-            for mid, _ in batch: self.store.failed(mid, type(exc).__name__)
-            return 0
-    def flush_once(self) -> int:
-        from concurrent.futures import ThreadPoolExecutor
-        lanes = self.store.pending_lanes(self.batch_size * self.max_concurrency)
-        batches = []
-        # Round-robin slices enforce service for historical backlog while preserving live latency.
-        for pair in zip(*[iter(lanes)] * 2):
-            for lane in pair:
-                for start in range(0, len(lane), self.batch_size): batches.append(lane[start:start + self.batch_size])
-        # Include rows if one lane had no counterpart.
-        for lane in lanes:
-            for start in range(0, len(lane), self.batch_size):
-                candidate = lane[start:start + self.batch_size]
-                if candidate and candidate not in batches: batches.append(candidate)
-        batches = batches[:self.max_concurrency]
-        if not batches: return 0
-        with ThreadPoolExecutor(max_workers=self.max_concurrency) as pool:
-            return sum(pool.map(self._send_batch, batches))
+class GatewayMetrics:
+    def __init__(self):
+        self.lock=threading.Lock(); self.counts={}; self.totals={}; self.samples={}; self.last_read_at=None; self.last_report=None; self.last_pending=None; self.opcua_connected=False
+    def increment(self,key:str,n:int=1):
+        with self.lock:
+            self.counts[key]=self.counts.get(key,0)+n;self.totals[key]=self.totals.get(key,0)+n
+    def observe(self,key:str,value:float):
+        with self.lock:
+            values=self.samples.setdefault(key,[]); values.append(float(value))
+            if len(values)>1000: del values[:len(values)-1000]
+    def mark_read(self):
+        with self.lock: self.last_read_at=datetime.now(timezone.utc).isoformat()
+    @staticmethod
+    def _percentile(values:list[float],percentile:float)->float:
+        if not values:return 0.0
+        ordered=sorted(values); index=min(len(ordered)-1,max(0,int((len(ordered)-1)*percentile)))
+        return round(ordered[index],2)
+    def snapshot(self,store:StoreAndForward,poll_interval:float,opcua_connected:bool)->dict[str,Any]:
+        now=time.monotonic(); queue=store.metrics()
+        with self.lock:
+            previous=self.last_report or (now-30); elapsed=max(.001,now-previous); self.last_report=now
+            net_delta=queue["pending"]-(self.last_pending if self.last_pending is not None else queue["pending"])
+            self.last_pending=queue["pending"]
+            counts=dict(self.counts); totals=dict(self.totals); self.counts.clear(); samples={k:list(v) for k,v in self.samples.items()}
+            for values in self.samples.values(): values.clear()
+            return {"opcua_connected":opcua_connected,"poll_interval_seconds":poll_interval,
+                "last_successful_read_at":self.last_read_at,"new_messages":counts.get("new",0),
+                "total_generated":totals.get("new",0),"total_acknowledged":totals.get("ack",0),
+                "http_requests":counts.get("http_request",0),
+                "live_pending":queue["live_pending"],"history_pending":queue["history_pending"],
+                "pending":queue["pending"],"blocked_pending":queue["blocked_pending"],"error_queue":queue["error_queue"],
+                "oldest_pending_age_seconds":queue["oldest_pending_age_seconds"],
+                "newest_pending_age_seconds":queue["newest_pending_age_seconds"],
+                "inserted":counts.get("inserted",0),"duplicates":counts.get("duplicate",0),
+                "retry":counts.get("retry",0),"rejected":counts.get("rejected",0),"timeouts":counts.get("timeout",0),
+                "opcua_read_errors":counts.get("opcua_read_error",0),"opcua_reconnects":counts.get("opcua_reconnect",0),
+                "acked_per_second":round(counts.get("ack",0)/elapsed,2),"new_per_second":round(counts.get("new",0)/elapsed,2),
+                "net_queue_delta":net_delta,
+                "http_ms_p50":self._percentile(samples.get("http_ms",[]),.50),
+                "http_ms_p95":self._percentile(samples.get("http_ms",[]),.95),
+                "backend_ms_p50":self._percentile(samples.get("backend_ms",[]),.50),
+                "backend_ms_p95":self._percentile(samples.get("backend_ms",[]),.95),
+                "db_ms_p50":self._percentile(samples.get("db_ms",[]),.50),
+                "db_ms_p95":self._percentile(samples.get("db_ms",[]),.95),
+                "db_transaction_ms_p50":self._percentile(samples.get("db_tx_ms",[]),.50),
+                "db_transaction_ms_p95":self._percentile(samples.get("db_tx_ms",[]),.95),
+                "db_statements_p50":self._percentile(samples.get("db_statements",[]),.50),
+                "e2e_ms_p50":self._percentile(samples.get("e2e_ms",[]),.50),
+                "e2e_ms_p95":self._percentile(samples.get("e2e_ms",[]),.95),
+                "live_e2e_ms_p50":self._percentile(samples.get("e2e_live_ms",[]),.50),
+                "live_e2e_ms_p95":self._percentile(samples.get("e2e_live_ms",[]),.95),
+                "history_e2e_ms_p95":self._percentile(samples.get("e2e_history_ms",[]),.95),
+                "poll_ms_p95":self._percentile(samples.get("poll_ms",[]),.95),
+                "batch_size_p50":self._percentile(samples.get("batch_size",[]),.50),
+                "batch_size_p95":self._percentile(samples.get("batch_size",[]),.95)}
 
-async def poll_opcua(config: dict[str, Any], store: StoreAndForward) -> None:
+class HttpDelivery:
+    """Persistent pooled HTTP client and lease-backed, independently callable lane sender."""
+    def __init__(self,store:StoreAndForward,api_url:str,token:str,timeout:float=8,batch_size:int=100,
+                 max_concurrency:int=2,identity:dict[str,str]|None=None,connect_timeout:float=5,
+                 read_timeout:float|None=None,write_timeout:float|None=None,pool_timeout:float=5,
+                 max_connections:int|None=None,keepalive_connections:int|None=None):
+        self.store,self.api_url,self.token=store,api_url.rstrip("/"),token
+        self.batch_size=max(1,min(500,batch_size)); self.max_concurrency=max(2,min(8,max_concurrency))
+        self.identity=identity or {}; self.worker_id=f"{os.getpid()}-{uuid.uuid4().hex[:12]}"
+        pool_size=max(self.max_concurrency+1,int(max_connections or self.max_concurrency+2))
+        keepalive=max(1,min(pool_size,int(keepalive_connections or pool_size)))
+        limits=httpx.Limits(max_connections=pool_size,max_keepalive_connections=keepalive)
+        self.client=httpx.Client(timeout=httpx.Timeout(connect=connect_timeout,read=read_timeout or timeout,
+            write=write_timeout or timeout,pool=pool_timeout),limits=limits)
+        self.lease_seconds=max(45.0,connect_timeout+(read_timeout or timeout)+(write_timeout or timeout)+pool_timeout+10)
+        self.metrics=GatewayMetrics()
+
+    def heartbeat(self,metrics:dict[str,Any])->bool:
+        if not all(self.identity.get(k) for k in ("tenant_id","factory_id","gateway_id")):return False
+        body={**self.identity,"pending_count":metrics.get("pending",0),"live_pending":metrics.get("live_pending",0),
+            "history_pending":metrics.get("history_pending",0),"error_queue":metrics.get("error_queue",0),
+            "oldest_pending_age_seconds":metrics.get("oldest_pending_age_seconds",0),
+            "newest_pending_age_seconds":metrics.get("newest_pending_age_seconds",0),
+            "blocked_pending":metrics.get("blocked_pending",0)}
+        try:
+            response=self.client.post(self.api_url+"/api/gateway/heartbeat",json=body,headers={"X-Gateway-Token":self.token})
+            response.raise_for_status();return bool(response.json().get("accepted"))
+        except httpx.TimeoutException:
+            self.metrics.increment("timeout");logging.warning("gateway_heartbeat_failed category=timeout");return False
+        except httpx.HTTPStatusError as exc:
+            logging.warning("gateway_heartbeat_failed category=http_status status=%s",exc.response.status_code);return False
+        except Exception as exc:
+            logging.warning("gateway_heartbeat_failed category=%s",type(exc).__name__);return False
+
+    def send_lane_once(self,lane:str,worker_id:str|None=None)->int:
+        owner=worker_id or f"{self.worker_id}:{lane}:{uuid.uuid4().hex[:8]}"
+        batch=self.store.claim(lane,self.batch_size,owner,self.lease_seconds)
+        if not batch:return 0
+        request_start=time.perf_counter();self.metrics.increment("http_request")
+        try:
+            response=self.client.post(self.api_url+"/api/telemetry/ingest/batch",
+                json={"messages":[payload for _,payload in batch]},headers={"X-Gateway-Token":self.token})
+            elapsed=(time.perf_counter()-request_start)*1000;self.metrics.observe("http_ms",elapsed)
+            if response.status_code>=400:
+                permanent=response.status_code in (400,401,403,404,413,422)
+                category=f"http_{response.status_code}"
+                for mid,_ in batch:self.store.failed(mid,category,permanent=permanent,worker_id=owner)
+                self.metrics.increment("rejected" if permanent else "retry",len(batch))
+                logging.error("gateway_batch_failed lane=%s status=%s batch_size=%s",lane,response.status_code,len(batch))
+                return 0
+            body=response.json(); outcomes={str(item.get("message_id")):item for item in body.get("results",[])}
+            perf=body.get("performance",{})
+            if perf:
+                self.metrics.observe("backend_ms",float(perf.get("persistence_ms",0)))
+                self.metrics.observe("db_ms",float(perf.get("db_execute_ms",0)))
+                self.metrics.observe("db_tx_ms",float(perf.get("db_transaction_ms",0)))
+                self.metrics.observe("db_statements",float(perf.get("sql_statements",0)))
+            self.metrics.observe("batch_size",len(batch)); acked=0
+            for mid,queued_payload in batch:
+                item=outcomes.get(mid)
+                if item and item.get("accepted") is True:
+                    if self.store.acknowledged(mid,worker_id=owner):
+                        acked+=1;self.metrics.increment("duplicate" if item.get("duplicate") else "inserted")
+                        stamp=self.store._parse_stamp(queued_payload)
+                        if stamp:
+                            age_ms=max(0,(datetime.now(timezone.utc)-stamp).total_seconds()*1000)
+                            self.metrics.observe("e2e_ms",age_ms);self.metrics.observe("e2e_live_ms" if lane=="live" else "e2e_history_ms",age_ms)
+                    else: self.metrics.increment("lease_lost")
+                elif item and item.get("status")=="rejected":
+                    category=str(item.get("error_category") or item.get("status"))
+                    self.store.failed(mid,category,permanent=True,worker_id=owner)
+                    self.metrics.increment("rejected")
+                else:
+                    category=str((item or {}).get("error_category","missing_per_message_ack"))
+                    self.store.failed(mid,category,worker_id=owner);self.metrics.increment("retry")
+            self.metrics.increment("ack",acked)
+            if response.headers.get("X-Backend-Processing-Ms"):
+                self.metrics.observe("backend_ms",float(response.headers["X-Backend-Processing-Ms"]))
+            logging.info("gateway_batch lane=%s sent=%d acked=%d inserted=%d duplicate=%d retry=%d rejected=%d http_ms=%.2f backend_ms=%.2f db_ms=%.2f db_tx_ms=%.2f db_statements=%s",
+                lane,len(batch),acked,sum(x.get("status")=="inserted" for x in outcomes.values()),sum(bool(x.get("duplicate")) for x in outcomes.values()),
+                sum(x.get("status")=="retry" for x in outcomes.values()),body.get("rejected_count",0),elapsed,
+                perf.get("persistence_ms",0),perf.get("db_execute_ms",0),perf.get("db_transaction_ms",0),perf.get("sql_statements","n/a"))
+            return acked
+        except httpx.TimeoutException:
+            self.metrics.increment("timeout");self.metrics.increment("retry",len(batch))
+            for mid,_ in batch:self.store.failed(mid,"timeout",worker_id=owner)
+            logging.warning("gateway_batch_retry lane=%s category=timeout batch_size=%d",lane,len(batch));return 0
+        except httpx.HTTPStatusError as exc:
+            permanent=exc.response.status_code in (400,401,403,404,413,422)
+            for mid,_ in batch:self.store.failed(mid,f"http_{exc.response.status_code}",permanent=permanent,worker_id=owner)
+            self.metrics.increment("rejected" if permanent else "retry",len(batch));return 0
+        except Exception as exc:
+            for mid,_ in batch:self.store.failed(mid,type(exc).__name__,worker_id=owner)
+            self.metrics.increment("retry",len(batch));logging.error("gateway_batch_retry lane=%s category=%s",lane,type(exc).__name__);return 0
+
+    def close(self):self.client.close()
+
+async def poll_opcua(config: dict[str, Any], store: StoreAndForward, metrics: GatewayMetrics | None = None) -> None:
     """Read configured nodes and retry endpoint connections without dropping queued data."""
     import asyncio
     from asyncua import Client
@@ -225,7 +392,9 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward) -> None:
         try:
             async with Client(url=endpoint, timeout=float(config.get("timeout_seconds", 5))) as client:
                 reconnect_attempt = 0
+                if metrics: metrics.opcua_connected = True
                 while True:
+                    poll_started = time.perf_counter()
                     for machine in config["machines"]:
                         values, source_ts, quality = {}, None, "GOOD"
                         for tag in machine["tags"]:
@@ -237,6 +406,7 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward) -> None:
                                     source_ts = max(source_ts, stamp) if source_ts else stamp
                                 if not dv.StatusCode.is_good(): quality = "UNCERTAIN"
                             except Exception:
+                                if metrics: metrics.increment("opcua_read_error")
                                 quality = "BAD"
                         if values:
                             if values.get("sensor_quality") == "BAD": quality = "BAD"
@@ -247,10 +417,13 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward) -> None:
                                 "gateway_received_at": datetime.now(timezone.utc).isoformat(),
                                 "source": "simulation" if config.get("source") == "simulation" else "opcua",
                                 "values": values, "quality": quality})
+                            if metrics: metrics.increment("new"); metrics.mark_read()
+                    if metrics: metrics.observe("poll_ms",(time.perf_counter()-poll_started)*1000)
                     await asyncio.sleep(interval)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if metrics: metrics.opcua_connected = False; metrics.increment("opcua_reconnect")
             reconnect_attempt += 1
             base = float(config.get("reconnect_delay_seconds", 1))
             delay = min(float(config.get("reconnect_max_seconds", 60)), base * (2 ** min(reconnect_attempt - 1, 8)))
@@ -260,45 +433,86 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward) -> None:
 
 
 def run_http_gateway(config_path: str) -> None:
-    import asyncio
-    config = json.loads(Path(config_path).read_text(encoding="utf-8"))
-    transport = config.get("transport", "mqtt")
-    token = None
-    if transport != "mqtt":
-        token = os.getenv("GATEWAY_TOKEN")
+    import asyncio, sys
+    logging.basicConfig(level=getattr(logging,str(os.getenv("GATEWAY_LOG_LEVEL","INFO")).upper(),logging.INFO),
+        format="%(asctime)s %(levelname)s %(message)s",stream=sys.stdout,force=True)
+    config=json.loads(Path(config_path).read_text(encoding="utf-8"));transport=config.get("transport","mqtt")
+    token=None
+    if transport!="mqtt":
+        token=os.getenv("GATEWAY_TOKEN")
         if not token:
-            if os.getenv("APP_ENV", "local").lower() not in {"local", "demo", "test"}:
-                raise RuntimeError("GATEWAY_TOKEN is required outside local/demo/test mode")
-            token = "demo-gateway-token"
-    store = StoreAndForward(config.get("sqlite_path", "gateway-data/gateway.sqlite3"))
-    if transport == "mqtt":
-        delivery = MqttDelivery(store, config)
+            if os.getenv("APP_ENV","local").lower() not in {"local","demo","test"}:raise RuntimeError("GATEWAY_TOKEN is required outside local/demo/test mode")
+            token="demo-gateway-token"
+    store=StoreAndForward(config.get("sqlite_path","gateway-data/gateway.sqlite3"))
+    stats=GatewayMetrics()
+    if transport=="mqtt":delivery=MqttDelivery(store,config)
     else:
-        delivery = HttpDelivery(store, config["backend_url"], token,
-            timeout=float(config.get("http_timeout_seconds", 8)),
-            batch_size=int(config.get("batch_size", 100)),
-            max_concurrency=int(config.get("max_concurrency", 2)),
-            identity={key: str(config[key]) for key in ("tenant_id", "factory_id", "gateway_id")})
+        timeout=float(config.get("http_timeout_seconds",8))
+        delivery=HttpDelivery(store,config["backend_url"],token,timeout=timeout,
+            batch_size=int(config.get("batch_size",100)),max_concurrency=int(config.get("max_concurrency",2)),
+            identity={key:str(config[key]) for key in ("tenant_id","factory_id","gateway_id")},
+            connect_timeout=float(config.get("http_connect_timeout_seconds",min(timeout,5))),
+            read_timeout=float(config.get("http_read_timeout_seconds",timeout)),
+            write_timeout=float(config.get("http_write_timeout_seconds",timeout)),
+            pool_timeout=float(config.get("http_pool_timeout_seconds",min(timeout,5))),
+            max_connections=int(config.get("http_max_connections",int(config.get("max_concurrency",2))+2)),
+            keepalive_connections=int(config.get("http_max_keepalive_connections",int(config.get("max_concurrency",2))+2)))
+    logging.info("gateway_start transport=%s tenant=%s factory=%s gateway=%s poll_interval_s=%s batch_size=%s concurrency=%s queue=%s",
+        transport,config.get("tenant_id","n/a"),config.get("factory_id","n/a"),config.get("gateway_id","n/a"),
+        config.get("poll_interval_seconds",2),config.get("batch_size",100),getattr(delivery,"max_concurrency",1),store.metrics())
+
     async def run():
-        # Poll and drain independently so a cloud outage never stops PLC sampling.
-        polling = asyncio.create_task(poll_opcua(config, store))
-        try:
-            last_report = 0.0
-            last_heartbeat = 0.0
-            while True:
-                # Keep polling independent; delivery and heartbeat failures never block OPC UA sampling.
-                await asyncio.to_thread(delivery.flush_once)
-                now = time.monotonic()
-                if transport != "mqtt" and now - last_heartbeat >= float(config.get("heartbeat_interval_seconds", 30)):
-                    await asyncio.to_thread(delivery.heartbeat, store.metrics())
-                    last_heartbeat = now
-                if now - last_report >= 30:
-                    print(f"Gateway health transport={transport} queue={store.metrics()}")
-                    last_report = now
-                await asyncio.sleep(float(config.get("flush_interval_seconds", 1)))
+        import signal
+        stop_event=asyncio.Event();worker_tasks=[]
+        async def sleep_or_stop(seconds:float):
+            try:await asyncio.wait_for(stop_event.wait(),timeout=seconds)
+            except asyncio.TimeoutError:pass
+        loop=asyncio.get_running_loop()
+        for sig in (signal.SIGINT,signal.SIGTERM):
+            try:loop.add_signal_handler(sig,stop_event.set)
+            except (NotImplementedError,RuntimeError):
+                try:signal.signal(sig,lambda *_:loop.call_soon_threadsafe(stop_event.set))
+                except (ValueError,AttributeError):pass
+        async def sender(lane:str):
+            worker_id=f"{delivery.worker_id}:{lane}:{uuid.uuid4().hex[:8]}"
+            interval=float(config.get("live_flush_interval_seconds",.25) if lane=="live" else config.get("flush_interval_seconds",1))
+            while not stop_event.is_set():
+                try:sent=await asyncio.to_thread(delivery.send_lane_once,lane,worker_id)
+                except asyncio.CancelledError:raise
+                except Exception as exc:logging.error("gateway_sender_failed lane=%s category=%s",lane,type(exc).__name__);sent=0
+                await sleep_or_stop(min(.05,interval) if sent else interval)
+        async def heartbeat_loop():
+            interval=max(5.0,float(config.get("heartbeat_interval_seconds",30)))
+            while not stop_event.is_set():
+                await sleep_or_stop(interval)
+                if not stop_event.is_set():await asyncio.to_thread(delivery.heartbeat,store.metrics())
+        async def report_loop():
+            interval=max(5.0,float(config.get("metrics_interval_seconds",10)))
+            while not stop_event.is_set():
+                await sleep_or_stop(interval)
+                if not stop_event.is_set():
+                    snapshot=stats.snapshot(store,float(config.get("poll_interval_seconds",2)),bool(stats.opcua_connected))
+                    logging.info("gateway_metrics %s",json.dumps(snapshot,sort_keys=True,separators=(",",":")))
+        async def mqtt_sender():
+            while not stop_event.is_set():
+                sent=await asyncio.to_thread(delivery.flush_once)
+                if sent:logging.info("mqtt_publish_confirmed count=%d queue=%s",sent,store.metrics())
+                await sleep_or_stop(float(config.get("flush_interval_seconds",1)))
+        collector=asyncio.create_task(poll_opcua(config,store,stats),name="opcua-collector")
+        if transport=="mqtt":worker_tasks.append(asyncio.create_task(mqtt_sender(),name="mqtt-sender"))
+        else:
+            history_workers=max(1,delivery.max_concurrency-1)
+            worker_tasks.append(asyncio.create_task(sender("live"),name="live-telemetry-sender"))
+            worker_tasks.extend(asyncio.create_task(sender("history"),name=f"history-batch-sender-{i}") for i in range(history_workers))
+            worker_tasks.append(asyncio.create_task(heartbeat_loop(),name="gateway-heartbeat"))
+            worker_tasks.append(asyncio.create_task(report_loop(),name="gateway-metrics"))
+        try:await stop_event.wait()
         finally:
-            polling.cancel()
-            if hasattr(delivery, "close"): delivery.close()
+            stop_event.set();collector.cancel()
+            await asyncio.gather(collector,return_exceptions=True)
+            # Let already claimed HTTP requests finish/timeout before closing SQLite/client resources.
+            await asyncio.gather(*worker_tasks,return_exceptions=True)
+            if hasattr(delivery,"close"):delivery.close()
             store.close()
     asyncio.run(run())
 

@@ -1,5 +1,16 @@
 # Phase 2.2 next steps
 
+## Current Phase 2.3.1 next steps — 2026-12-05 UTC
+
+The older checklist below documents Phase 2.2 and is historical; the active priority is to complete reliability/performance verification without touching cloud credentials or user data.
+
+1. Run PostgreSQL 17 integration tests in an isolated disposable environment/CI. Verify they execute rather than skip; capture statement count, executemany calls, SQL/transaction times, concurrency/stale snapshot/alarm tests and artificial 50/150/250 ms statement-delay measurements.
+2. Perform a localhost-only bounded load test with synthetic data and a safe automatic cleanup plan (or fully disposable local DB). Measure the 3 virtual furnaces at 2-second sampling for at least 10 minutes; compare queue slope, accepted throughput, live p50/p95, history p50/p95, retry/reject rates and exact message-ID sets.
+3. Exercise 3500 queued history messages while new live messages continue, verify lane fairness and full backlog drain, restart/lease recovery, duplicate/retry safety and timestamp-conditional snapshot behavior.
+4. Validate browser reconnect/current snapshot and bounded WebSocket fanout. Resolve or document the Vite >500 kB chunk warning if appropriate.
+5. Do not run the current cloud benchmark: it does not automatically clean up inserted rows. Real Supabase testing requires explicit user approval, narrow synthetic IDs and reviewed automatic cleanup. Never inspect user secrets/config/queue files.
+6. Update technical report with measured results and limitations. Only when all acceptance gates pass, commit/push this active branch and verify CI for the exact SHA.
+
 1. Recheck Git state and finish local tests/secret scan. Commit/push only `arena/4f3d5417-erp-son`; verify CI for exact SHA.
 2. Wait for Supabase connector/API recovery; verify project ref and read back Auth URL/allowlist plus optional settings changed/normalized by update. Do not repeat mutation until state is read.
 3. Owner configures `.env.cloud.local` on an authorized workstation: exact project Connect host, TLS CA, restricted runtime DB DSN, separate fixture DSN/role, service-role key and unique test passwords. Never send credentials in chat.

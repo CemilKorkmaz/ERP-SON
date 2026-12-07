@@ -1,11 +1,11 @@
 import json
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from fastapi.testclient import TestClient
 
 from backend.app.main import app, SessionLocal, Telemetry, MachineLatestValue
-from gateway.core import StoreAndForward
+from gateway.core import StoreAndForward, HttpDelivery
 from sqlalchemy import select
 
 client = TestClient(app)
@@ -65,8 +65,9 @@ def test_e_permanent_rejection_is_retained_and_reprocessable(tmp_path):
     store.failed(mid, "temporary")
     assert store.count() == 1 and store.pending() == []  # backoff retains, but does not immediately resend
     store.failed(mid, "permanent", permanent=True)
-    assert store.metrics()["error_queue"] == 1 and store.count() == 0
-    assert store.requeue_errors() == 1 and store.count() == 1
+    assert store.metrics()["error_queue"] == 1 and store.count() == 1  # retained, only blocked from automatic retry
+    assert store.pending() == []
+    assert store.requeue_errors() == 1 and store.count() == 1 and store.pending()
     store.close()
 
 def test_f_gateway_batch_requires_authentication():
@@ -75,6 +76,73 @@ def test_f_gateway_batch_requires_authentication():
 def test_g_batch_size_is_capped_at_500():
     response = client.post("/api/telemetry/ingest/batch", json={"messages": [item()] * 501}, headers=HEADERS)
     assert response.status_code == 422
+
+def test_3500_history_rows_remain_while_latest_per_machine_is_claimed_once(tmp_path):
+    store = StoreAndForward(str(tmp_path / "backlog.sqlite3"))
+    base = datetime.now(timezone.utc) - timedelta(days=1)
+    rows=[]
+    for i in range(3500):
+        row=item(timestamp=(base+timedelta(milliseconds=i)).isoformat())
+        row["machine_id"]=["furnace-melt-01","furnace-hold-01","furnace-homo-01"][i%3]
+        rows.append((row["message_id"],json.dumps(row),base.isoformat(),0,None,0.0,"history",None,None,0))
+    with store.lock:
+        store.db.executemany("INSERT INTO outbound(message_id,payload,created_at,attempts,last_error,retry_after,lane,lease_owner,lease_until,error_blocked) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            [(r[0],r[1],r[2],r[3],r[4],r[5],r[6],r[7],r[8],r[9]) for r in rows]);store.db.commit()
+    live_ids=[]
+    for machine in ("furnace-melt-01","furnace-hold-01","furnace-homo-01"):
+        newest=item(timestamp=datetime.now(timezone.utc).isoformat());newest["machine_id"]=machine
+        live_ids.append(store.enqueue(newest))
+    live=store.claim("live",10,"live-1",lease_seconds=.05)
+    assert {mid for mid,_ in live}==set(live_ids) and store.count()==3503
+    assert store.claim("live",10,"live-2")==[]  # no duplicate concurrent claim
+    import time as _time;_time.sleep(.06)
+    recovered=store.claim("live",10,"live-2")
+    assert {mid for mid,_ in recovered}==set(live_ids)
+    assert not store.acknowledged(live_ids[0],worker_id="live-1")
+    assert store.acknowledged(live_ids[0],worker_id="live-2")
+    assert store.count()==3502 and len(store.claim("history",100,"history-1"))==100
+    store.close()
+
+def test_live_sender_finishes_while_history_http_request_is_slow(tmp_path):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    class Response:
+        status_code=200;headers={}
+        def __init__(self,ids):self.ids=ids
+        def json(self):return {"results":[{"message_id":mid,"accepted":True,"duplicate":False,"status":"inserted"} for mid in self.ids],
+            "accepted_count":len(self.ids),"rejected_count":0,"performance":{"persistence_ms":2,"db_execute_ms":1,"sql_statements":8}}
+    class FakeClient:
+        def post(self,url,json,headers):
+            if json["messages"][0]["timestamp"] < (datetime.now(timezone.utc)-timedelta(seconds=30)).isoformat():time.sleep(.5)
+            return Response([m["message_id"] for m in json["messages"]])
+        def close(self):pass
+    store=StoreAndForward(str(tmp_path/"independent.sqlite3"))
+    old=item(timestamp=(datetime.now(timezone.utc)-timedelta(hours=1)).isoformat());store.enqueue(old)
+    live=item(timestamp=datetime.now(timezone.utc).isoformat());store.enqueue(live)
+    delivery=HttpDelivery(store,"http://example.invalid","test-token",max_concurrency=2)
+    delivery.client=FakeClient()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        history=pool.submit(delivery.send_lane_once,"history")
+        live_sender=pool.submit(delivery.send_lane_once,"live")
+        assert live_sender.result(timeout=.25)==1
+        assert history.result(timeout=2)==1
+    assert store.count()==0
+    store.close()
+
+def test_transient_failures_never_drop_valid_queue_rows_after_attempt_limit(tmp_path):
+    store=StoreAndForward(str(tmp_path/"retry.sqlite3"));mid=store.enqueue(item(timestamp=datetime.now(timezone.utc).isoformat()))
+    for _ in range(25):store.failed(mid,"connection_reset",permanent=False)
+    assert store.count()==1 and store.metrics()["error_queue"]==0
+    store.close()
+
+def test_batch_sql_statement_count_is_bounded_and_reports_timings():
+    messages = [item(timestamp=f"2026-12-05T10:{i // 60:02d}:{i % 60:02d}Z", temp=700 + i) for i in range(40)]
+    response = client.post("/api/telemetry/ingest/batch", json={"messages": messages}, headers=HEADERS)
+    assert response.status_code == 200
+    stats = response.json()["performance"]
+    assert stats["sql_statements"] <= 10
+    assert stats["executemany_calls"] == 2
+    assert stats["db_transaction_ms"] >= 0 and stats["persistence_ms"] >= stats["db_transaction_ms"]
 
 def test_gateway_heartbeat_is_authenticated_and_dashboard_scoped():
     body = {"tenant_id": "demo-tenant", "factory_id": "demo-factory", "gateway_id": "demo-gateway",

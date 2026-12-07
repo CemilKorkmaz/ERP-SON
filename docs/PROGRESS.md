@@ -1,5 +1,9 @@
 # ERP-SON Phase 2.2 progress
 
+## Phase 2.3.1 status — 2026-12-05 UTC
+
+Phase 2.3.1 remains in progress and is **not accepted**. The current uncommitted branch has batch ingestion optimization, telemetry SQL timing, PostgreSQL opt-in tests/CI service, isolated gateway live/history senders and frontend event coalescing. Latest tests: 43 passed, 4 skipped (PostgreSQL), 1 warning; frontend build passed with a bundle-size warning. No CI result, real PG result, 10-minute load, backlog drain, p50/p95, ID-set proof or live Supabase write is available. No Supabase or user-file mutation occurred. The detailed evidence and safe next steps are in `docs/PHASE2_3_1_TECHNICAL_REPORT.md`.
+
 **Date:** 2026-12-05 UTC. **Branch:** `arena/4f3d5417-erp-son`.
 
 ## Actual outcome

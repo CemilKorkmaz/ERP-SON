@@ -1,5 +1,20 @@
 # Phase 2.2 test results
 
+## Phase 2.3.1 latest verification — 2026-12-05 UTC
+
+| Check | Result | Limits |
+|---|---|---|
+| `./.venv/bin/python -m pytest -q` | **43 passed, 4 skipped, 1 warning** | PostgreSQL opt-in integration tests skipped; no PG URL/service locally. |
+| Gateway/API/MQTT focused suite | **19 passed** | Includes latest unique lane lease-owner edits. |
+| Python `py_compile`, gateway example JSON, `git diff --check` | PASS | Ran after recent gateway changes. |
+| `frontend/npm run build` | PASS | Vite warns generated JS chunk is >500 kB. |
+| PostgreSQL 17 CI suite | NOT YET VERIFIED | Workflow now declares disposable PostgreSQL service; no CI run/result yet. |
+| Artificial 50/150/250 ms PG benchmark | NOT RUN | Must remain labelled synthetic delay, not real geographic RTT. |
+| 10-minute/3500 backlog/live p95/ID integrity benchmark | NOT RUN | No acceptance claim. |
+| Real Supabase writes | NOT RUN | No project writes or secret-file access. Benchmark script lacks cleanup. |
+
+Latest lease ownership change is included in the full test result. See `docs/PHASE2_3_1_TECHNICAL_REPORT.md` for implementation and unverified gates.
+
 **Date:** 2026-12-05 UTC. Cloud tests are opt-in and are not allowed to touch Supabase in ordinary pytest.
 
 ## Phase 2.2 checks run
