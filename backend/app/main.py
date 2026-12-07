@@ -1,0 +1,857 @@
+"""Small, auditable cloud API for telemetry, history and live updates.
+
+SQLite is the local default; set DATABASE_URL to PostgreSQL for deployments.
+This service is monitoring-only: it exposes no PLC write/control API.
+"""
+from __future__ import annotations
+
+import json
+import os
+import asyncio
+import hashlib
+import hmac
+import contextvars
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from typing import Any, Literal
+from uuid import UUID
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import select, text, tuple_, event
+from sqlalchemy.exc import IntegrityError
+
+from .database import Base, SessionLocal, engine
+from .auth import UserContext, current_user, user_from_token, websocket_user
+from .supabase_keys import supabase_admin_key
+from .models import (AlarmAcknowledgement, AlarmEvent, AuditLog, Factory, FactoryAccess,
+                     Gateway, Machine, MachineLatestValue, Permission, Profile, Role,
+                     Telemetry, TelemetryIngestionReceipt, Tenant, TenantMembership, utcnow,
+                     GatewayHealth, ProductionLine, PlcDevice, Tag, TagMapping, MaintenanceOrder, ProductionOrder)
+
+_ingest_sql_stats: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("ingest_sql_stats", default=None)
+
+@event.listens_for(engine, "before_cursor_execute")
+def _measure_ingest_sql_start(_conn, _cursor, _statement, _parameters, context, executemany):
+    stats = _ingest_sql_stats.get()
+    if stats is not None:
+        stats["sql_statements"] += 1
+        if executemany: stats["executemany_calls"] += 1
+    context._erp_ingest_sql_start = time.perf_counter()
+    artificial_ms = float(os.getenv("ERPSON_TEST_DB_RTT_MS", "0"))
+    if artificial_ms and os.getenv("APP_ENV", "local").lower() == "benchmark":
+        time.sleep(artificial_ms / 1000)
+
+@event.listens_for(engine, "after_cursor_execute")
+def _measure_ingest_sql_end(_conn, _cursor, _statement, _parameters, context, _executemany):
+    stats = _ingest_sql_stats.get()
+    start = getattr(context, "_erp_ingest_sql_start", None)
+    if stats is not None and start is not None:
+        stats["db_execute_ms"] += (time.perf_counter() - start) * 1000
+
+class TelemetryIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    schema_version: Literal[1] = 1
+    message_id: UUID
+    tenant_id: str = Field(min_length=1, max_length=100)
+    factory_id: str = Field(min_length=1, max_length=100)
+    gateway_id: str = Field(min_length=1, max_length=100)
+    machine_id: str = Field(min_length=1, max_length=100)
+    timestamp: datetime
+    gateway_received_at: datetime | None = None
+    source: Literal["simulation", "opcua", "unknown"]
+    values: dict[str, Any]
+    quality: Literal["GOOD", "UNCERTAIN", "BAD"] = "GOOD"
+
+    @field_validator("timestamp", "gateway_received_at")
+    @classmethod
+    def timestamps_are_utc_aware(cls, value: datetime | None) -> datetime | None:
+        if value is None: return value
+        if value.utcoffset() is None: raise ValueError("timestamp must include a timezone")
+        return value.astimezone(timezone.utc)
+
+class Hub:
+    """Bounded best-effort UI fanout; database ACK never waits on browser socket writes."""
+    def __init__(self) -> None:
+        self.clients: dict[WebSocket, UserContext] = {}
+        self.queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=2048)
+        self.dropped_events = 0
+        self.worker: asyncio.Task | None = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+    def start(self) -> None:
+        loop = asyncio.get_running_loop()
+        if self.loop is not loop:
+            # TestClient and embedded callers may create/close a loop per request. Production
+            # normally has one lifespan loop; never reuse an asyncio.Queue across loop owners.
+            self.worker = None
+            self.queue = asyncio.Queue(maxsize=2048)
+            self.clients.clear()
+            self.loop = loop
+        if self.worker is None or self.worker.done(): self.worker = asyncio.create_task(self._dispatch())
+    async def stop(self) -> None:
+        if self.worker:
+            self.worker.cancel()
+            try: await self.worker
+            except asyncio.CancelledError: pass
+            self.worker = None
+    async def connect(self, ws: WebSocket, user: UserContext) -> None:
+        await ws.accept()
+        if len(self.clients) >= 200:
+            await ws.close(code=1013, reason="WebSocket client limit reached")
+            return
+        self.clients[ws] = user
+    def disconnect(self, ws: WebSocket) -> None:
+        self.clients.pop(ws, None)
+    async def publish(self, payload: dict[str, Any]) -> None:
+        self.start()
+        try: self.queue.put_nowait(payload)
+        except asyncio.QueueFull: self.dropped_events += 1
+    async def _dispatch(self) -> None:
+        while True:
+            payload = await self.queue.get()
+            data = payload.get("data", {})
+            clients = []
+            for ws, user in tuple(self.clients.items()):
+                if isinstance(data, list):
+                    scoped = [item for item in data if user.can_access_factory(item.get("tenant_id", ""), item.get("factory_id", ""))]
+                    if scoped: clients.append((ws, {**payload, "data": scoped}))
+                elif user.can_access_factory(data.get("tenant_id", ""), data.get("factory_id", "")):
+                    clients.append((ws, payload))
+            async def send(ws: WebSocket, message: dict[str, Any]):
+                await asyncio.wait_for(ws.send_json(message), timeout=1.0)
+            outcomes = await asyncio.gather(*(send(ws, message) for ws, message in clients), return_exceptions=True)
+            for (ws, _), outcome in zip(clients, outcomes):
+                if isinstance(outcome, BaseException): self.disconnect(ws)
+            self.queue.task_done()
+
+hub = Hub()
+class MqttAckListener:
+    """API-process subscriber republishes worker-committed MQTT messages to WebSocket clients."""
+    def __init__(self) -> None:
+        self.loop = None
+        self.client = None
+    def start(self) -> None:
+        if os.getenv("MQTT_ACK_LISTENER_ENABLED", "false").lower() != "true": return
+        import paho.mqtt.client as mqtt
+        self.loop = asyncio.get_running_loop()
+        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="erp-api-ack-listener")
+        if os.getenv("MQTT_USERNAME"): self.client.username_pw_set(os.environ["MQTT_USERNAME"], os.getenv("MQTT_PASSWORD"))
+        if os.getenv("MQTT_TLS_CA"): self.client.tls_set(ca_certs=os.environ["MQTT_TLS_CA"])
+        self.client.on_connect = lambda client, _ud, _flags, rc, _props: client.subscribe("v1/+/+/+/ingestion-ack", qos=1) if rc == 0 else None
+        self.client.on_message = self._on_message
+        self.client.connect_async(os.getenv("MQTT_HOST", "127.0.0.1"), int(os.getenv("MQTT_PORT", "1883")), 30)
+        self.client.loop_start()
+    def _on_message(self, _client, _userdata, message) -> None:
+        try:
+            ack = json.loads(message.payload)
+            if not ack.get("accepted") or not ack.get("message_id"): return
+            parts = message.topic.split("/")
+            if len(parts) != 5 or parts[0] != "v1" or parts[4] != "ingestion-ack": return
+            _v, tenant, factory, gateway, _kind = parts
+            with SessionLocal() as db:
+                row = db.scalar(select(Telemetry).where(Telemetry.message_id == ack["message_id"],
+                    Telemetry.tenant_id == tenant, Telemetry.factory_id == factory, Telemetry.gateway_id == gateway))
+                if row is None: return
+                payload = _serialize(row)
+            if self.loop and not self.loop.is_closed():
+                asyncio.run_coroutine_threadsafe(hub.publish({"type":"telemetry","data":payload}), self.loop)
+        except Exception as exc: print(f"Rejected MQTT ingestion ACK: {exc}")
+    def stop(self) -> None:
+        if self.client: self.client.loop_stop(); self.client.disconnect()
+
+mqtt_ack_listener = MqttAckListener()
+
+def ensure_local_demo_seed() -> None:
+    """Seed two isolated demo tenants and the simulator registry only in local mode."""
+    if APP_ENV not in {"local", "demo", "test"}: return
+    tenants = [
+        ("demo-tenant", "Alüminyum Demo A.Ş.", "demo-factory", "İstanbul Demo Tesisi", "demo-gateway", "demo-plc-device",
+         [("furnace-melt-01","Eritme Fırını 01","aluminum_melting_furnace"),("furnace-hold-01","Bekletme Fırını 01","holding_furnace"),("furnace-homo-01","Homojenizasyon Fırını 01","homogenization_furnace")]),
+        ("other-demo-tenant", "İkinci Demo Müşteri Ltd.", "other-demo-factory", "İkinci Demo Tesisi", "other-demo-gateway", "other-demo-plc",
+         [("other-furnace-01","İkinci Müşteri Demo Fırını","aluminum_melting_furnace")]),
+    ]
+    with SessionLocal() as db:
+        for tenant_id, tenant_name, factory_id, factory_name, gateway_id, plc_id, machine_rows in tenants:
+            tenant=db.get(Tenant,tenant_id)
+            if not tenant: db.add(Tenant(id=tenant_id,name=tenant_name,slug=tenant_id))
+            if not db.get(Factory,factory_id): db.add(Factory(id=factory_id,tenant_id=tenant_id,name=factory_name,timezone="Europe/Istanbul"))
+            db.flush()
+            if not db.get(Gateway,gateway_id):
+                db.add(Gateway(id=gateway_id,tenant_id=tenant_id,factory_id=factory_id,name="Local Demo Gateway",
+                    credential_hash=hashlib.sha256(GATEWAY_TOKEN.encode()).hexdigest(),software_version="0.1.0"))
+            if not db.get(PlcDevice,plc_id):
+                db.add(PlcDevice(id=plc_id,tenant_id=tenant_id,factory_id=factory_id,gateway_id=gateway_id,
+                    name="OPC UA Simulator PLC",protocol="opcua",endpoint="opc.tcp://127.0.0.1:4840/freeopcua/server/",is_read_only=True))
+            db.flush()
+            for machine_id,name,machine_type in machine_rows:
+                if not db.get(Machine,machine_id):
+                    db.add(Machine(id=machine_id,tenant_id=tenant_id,factory_id=factory_id,gateway_id=gateway_id,
+                        plc_device_id=plc_id,name=name,machine_type=machine_type,is_active=True))
+            for code,title in (("tenant_admin","Müşteri Yöneticisi"),("viewer","İzleyici"),("operator","Operatör"),("automation_engineer","Otomasyon Mühendisi")):
+                if not db.scalar(select(Role).where(Role.tenant_id==tenant_id,Role.code==code)):
+                    db.add(Role(tenant_id=tenant_id,code=code,name=title,is_system=True))
+        db.flush()
+        demo_accounts = [
+            ("demo-user-viewer", "demo-tenant", "demo-factory", "viewer", "Demo İzleyici"),
+            ("demo-user-operator", "demo-tenant", "demo-factory", "operator", "Demo Operatör"),
+            ("demo-user-admin", "demo-tenant", "demo-factory", "tenant_admin", "Demo Yönetici"),
+            ("other-demo-user", "other-demo-tenant", "other-demo-factory", "viewer", "İkinci Demo İzleyici"),
+        ]
+        for user_id, tenant_id, factory_id, role_code, display_name in demo_accounts:
+            if not db.get(Profile, user_id):
+                db.add(Profile(id=user_id, display_name=display_name, is_active=True))
+            role=db.scalar(select(Role).where(Role.tenant_id==tenant_id,Role.code==role_code))
+            if not db.get(TenantMembership,(tenant_id,user_id)):
+                db.add(TenantMembership(tenant_id=tenant_id,user_id=user_id,role_id=role.id,status="active"))
+                db.flush()
+            if not db.get(FactoryAccess,(tenant_id,factory_id,user_id)):
+                db.add(FactoryAccess(tenant_id=tenant_id,factory_id=factory_id,user_id=user_id,role_id=role.id))
+        db.commit()
+
+@asynccontextmanager
+async def lifespan(_app):
+    ensure_local_demo_seed()
+    hub.start()
+    mqtt_ack_listener.start()
+    try: yield
+    finally:
+        await hub.stop()
+        mqtt_ack_listener.stop()
+
+app = FastAPI(title="Industrial ERP Telemetry API", version="0.1.0",
+              description="Monitoring API; physical PLC writes are intentionally unsupported.", lifespan=lifespan)
+
+APP_ENV = os.getenv("APP_ENV", "local").lower()
+_latency_raw = os.getenv("ERPSON_TEST_DB_RTT_MS", "0")
+try: _test_db_rtt_ms = float(_latency_raw)
+except ValueError as exc: raise RuntimeError("ERPSON_TEST_DB_RTT_MS must be numeric") from exc
+if _test_db_rtt_ms < 0 or _test_db_rtt_ms > 250:
+    raise RuntimeError("ERPSON_TEST_DB_RTT_MS must be between 0 and 250")
+if _test_db_rtt_ms and APP_ENV != "benchmark":
+    raise RuntimeError("Artificial DB latency is permitted only with APP_ENV=benchmark")
+GATEWAY_TOKEN = os.getenv("GATEWAY_TOKEN", "demo-gateway-token")
+try:
+    _gateway_allowlist = json.dumps({"demo-tenant/demo-factory/demo-gateway": GATEWAY_TOKEN})
+    AUTHORIZED_GATEWAYS = json.loads(os.getenv("AUTHORIZED_GATEWAYS", _gateway_allowlist)) if APP_ENV in {"local", "demo", "test"} else {}
+except json.JSONDecodeError as exc:
+    raise RuntimeError("AUTHORIZED_GATEWAYS must be a JSON object") from exc
+
+async def authorize_gateway_identity(tenant_id: str, factory_id: str, gateway_id: str, token: str | None) -> bool:
+    if not token: return False
+    identity = f"{tenant_id}/{factory_id}/{gateway_id}"
+    if APP_ENV in {"local", "demo", "test"}:
+        return hmac.compare_digest(str(AUTHORIZED_GATEWAYS.get(identity, "")), token)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    def lookup() -> bool:
+        with SessionLocal() as db:
+            row = db.scalar(select(Gateway).where(Gateway.id == gateway_id, Gateway.tenant_id == tenant_id,
+                Gateway.factory_id == factory_id, Gateway.revoked_at.is_(None)))
+            tenant = db.get(Tenant, tenant_id); factory = db.get(Factory, factory_id)
+            return bool(row and row.credential_hash and hmac.compare_digest(row.credential_hash, token_hash)
+                        and tenant and tenant.is_active and factory and factory.tenant_id == tenant_id and factory.is_active)
+    return await asyncio.to_thread(lookup)
+
+async def authorize_gateway(payload: TelemetryIn, token: str | None) -> bool:
+    return await authorize_gateway_identity(payload.tenant_id, payload.factory_id, payload.gateway_id, token)
+
+def require_aal2(user: UserContext) -> None:
+    if APP_ENV not in {"local", "demo", "test"} and user.assurance_level != "aal2":
+        raise HTTPException(403, "AAL2 multi-factor authentication is required for privileged actions")
+
+def _utc_iso(value: datetime | None) -> str | None:
+    if value is None: return None
+    if value.tzinfo is None: value = value.replace(tzinfo=timezone.utc)  # SQLite drops tzinfo on storage.
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+def _serialize(row: Telemetry) -> dict[str, Any]:
+    return {"message_id": row.message_id, "tenant_id": row.tenant_id, "factory_id": row.factory_id,
+            "gateway_id": row.gateway_id, "machine_id": row.machine_id,
+            "timestamp": _utc_iso(row.timestamp), "gateway_received_at": _utc_iso(row.gateway_received_at),
+            "received_at": _utc_iso(row.received_at),
+            "source": row.source, "quality": row.quality, "values": row.values_json}
+
+def _aware(value: datetime | None) -> datetime | None:
+    if value is None: return None
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+def _update_alarm_lifecycle(db, payload: TelemetryIn, active_map: dict[tuple[str, str, str, str], AlarmEvent] | None = None) -> None:
+    """Apply one ordered sample, optionally using a batch-prefetched active-alarm map."""
+    flags = {key: bool(value) for key, value in payload.values.items()
+             if key == "alarm_active" or key == "fault" or key.endswith("_alarm")}
+    for alarm_code, active in flags.items():
+        key = (payload.tenant_id, payload.factory_id, payload.machine_id, alarm_code)
+        current = active_map.get(key) if active_map is not None else db.scalar(select(AlarmEvent).where(
+            AlarmEvent.tenant_id == payload.tenant_id, AlarmEvent.factory_id == payload.factory_id,
+            AlarmEvent.machine_id == payload.machine_id, AlarmEvent.alarm_code == alarm_code, AlarmEvent.status == "active"))
+        if active and current:
+            current.last_seen_at = payload.timestamp
+        elif active:
+            current = AlarmEvent(tenant_id=payload.tenant_id, factory_id=payload.factory_id,
+                machine_id=payload.machine_id, alarm_code=alarm_code, title=alarm_code.replace("_", " ").title(),
+                source=payload.source, severity="warning", status="active", started_at=payload.timestamp,
+                last_seen_at=payload.timestamp)
+            db.add(current)
+            if active_map is not None: active_map[key] = current
+        elif current:
+            current.status = "ended"; current.ended_at = payload.timestamp; current.last_seen_at = payload.timestamp
+            if active_map is not None: active_map.pop(key, None)
+
+def persist_sync(payload: TelemetryIn) -> bool:
+    """Synchronous compatibility wrapper over the same atomic, race-safe batch path."""
+    result = persist_batch_sync([payload])[0]
+    if result["accepted"]: return not result["duplicate"]
+    if result["status"] == "rejected": raise ValueError(result.get("error", "Telemetry rejected"))
+    raise RuntimeError(result.get("error", "Telemetry persistence failed"))
+
+async def persist(payload: TelemetryIn) -> bool:
+    return await asyncio.to_thread(persist_sync, payload)
+
+
+def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
+    """Bulk-validate and persist one gateway batch with bounded SQL calls and conditional snapshot upserts."""
+    results: list[dict[str, Any] | None] = [None] * len(payloads)
+    hashes: list[str] = [""] * len(payloads)
+    values: list[dict[str, Any] | None] = [None] * len(payloads)
+    aliases: dict[int, int] = {}
+    seen: dict[str, tuple[str, int]] = {}
+    for i, payload in enumerate(payloads):
+        try:
+            canonical = json.dumps(payload.model_dump(mode="json"), sort_keys=True, separators=(",", ":"), allow_nan=False)
+            values_text = json.dumps(payload.values, sort_keys=True, allow_nan=False, separators=(",", ":"))
+            if len(values_text.encode("utf-8")) > 65536:
+                raise ValueError("Telemetry values exceed 64 KiB limit")
+            hashes[i] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            values[i] = json.loads(values_text)
+        except (TypeError, ValueError) as exc:
+            results[i] = {"message_id": str(payload.message_id), "accepted": False, "duplicate": False,
+                          "status": "rejected", "error": str(exc)[:160]}
+            continue
+        mid = str(payload.message_id)
+        if mid in seen:
+            prior_hash, owner = seen[mid]
+            if prior_hash == hashes[i]: aliases[i] = owner
+            else: results[i] = {"message_id": mid, "accepted": False, "duplicate": False,
+                                "status": "rejected", "error": "Message ID reused with different payload"}
+        else:
+            seen[mid] = (hashes[i], i)
+
+    candidate_indexes = [i for i, result in enumerate(results) if result is None and i not in aliases]
+    if not candidate_indexes:
+        return [results[i] or {"message_id": str(p.message_id), "accepted": False, "duplicate": False,
+                "status": "rejected", "error": "Message not processed"} for i, p in enumerate(payloads)]
+
+    tx_start = time.perf_counter()
+    try:
+        with SessionLocal() as db:
+            # Batch API scope is one principal. One joined lookup replaces per-message Tenant/Factory/Gateway gets.
+            first = payloads[candidate_indexes[0]]
+            scope = db.execute(select(Tenant, Factory, Gateway)
+                .join(Factory, Factory.tenant_id == Tenant.id)
+                .join(Gateway, (Gateway.tenant_id == Tenant.id) & (Gateway.factory_id == Factory.id))
+                .where(Tenant.id == first.tenant_id, Factory.id == first.factory_id, Gateway.id == first.gateway_id)).first()
+            scope_ok = bool(scope and scope[0].is_active and scope[1].is_active and scope[2].revoked_at is None
+                            and all((p.tenant_id, p.factory_id, p.gateway_id) == (first.tenant_id, first.factory_id, first.gateway_id)
+                                    for p in payloads))
+            machine_ids = {payloads[i].machine_id for i in candidate_indexes}
+            machine_rows = db.scalars(select(Machine).where(Machine.id.in_(machine_ids),
+                Machine.tenant_id == first.tenant_id, Machine.factory_id == first.factory_id,
+                Machine.gateway_id == first.gateway_id, Machine.is_active.is_(True))).all() if scope_ok else []
+            machines = {row.id: row for row in machine_rows}
+            message_ids = {str(payloads[i].message_id) for i in candidate_indexes}
+            receipt_rows = db.scalars(select(TelemetryIngestionReceipt).where(
+                TelemetryIngestionReceipt.message_id.in_(message_ids))).all()
+            receipts = {row.message_id: row for row in receipt_rows}
+
+            new_indexes: list[int] = []
+            for i in candidate_indexes:
+                p = payloads[i]; mid = str(p.message_id)
+                if not scope_ok or p.machine_id not in machines:
+                    results[i] = {"message_id": mid, "accepted": False, "duplicate": False, "status": "rejected",
+                                  "error": "Gateway, tenant, factory and assigned machine are not active or do not match"}
+                    continue
+                if APP_ENV == "production" and p.source == "simulation":
+                    results[i] = {"message_id": mid, "accepted": False, "duplicate": False, "status": "rejected",
+                                  "error": "Simulation telemetry is disabled in production"}
+                    continue
+                receipt = receipts.get(mid)
+                if receipt:
+                    same = (receipt.tenant_id, receipt.factory_id, receipt.gateway_id, receipt.payload_hash) == (
+                        p.tenant_id, p.factory_id, p.gateway_id, hashes[i])
+                    results[i] = {"message_id": mid, "accepted": same, "duplicate": same,
+                                  "status": "duplicate" if same else "rejected",
+                                  **({} if same else {"error": "Message ID was previously accepted with a different identity or payload"})}
+                    continue
+                new_indexes.append(i)
+
+            if new_indexes:
+                machine_keys = sorted({(payloads[i].tenant_id, payloads[i].machine_id) for i in new_indexes})
+                if db.bind.dialect.name == "postgresql":
+                    lock_keys = [f"{tenant_id}:{machine_id}" for tenant_id, machine_id in machine_keys]
+                    db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(k, 0)) "
+                                    "FROM unnest(CAST(:keys AS text[])) AS lock_keys(k) ORDER BY k"), {"keys": lock_keys})
+                snapshots = db.scalars(select(MachineLatestValue).where(
+                    tuple_(MachineLatestValue.tenant_id, MachineLatestValue.machine_id).in_(machine_keys)
+                ).with_for_update()).all()
+                snapshot_by_key = {(row.tenant_id, row.machine_id): row for row in snapshots}
+                old_timestamps = {key: (_aware(row.timestamp) or datetime.min.replace(tzinfo=timezone.utc))
+                                  for key, row in snapshot_by_key.items()}
+                for key in machine_keys: old_timestamps.setdefault(key, datetime.min.replace(tzinfo=timezone.utc))
+
+                telemetry_rows = []
+                receipt_bulk = []
+                for i in new_indexes:
+                    p = payloads[i]; mid = str(p.message_id)
+                    telemetry_rows.append({"message_id": mid, "tenant_id": p.tenant_id, "factory_id": p.factory_id,
+                        "gateway_id": p.gateway_id, "machine_id": p.machine_id, "timestamp": p.timestamp,
+                        "gateway_received_at": p.gateway_received_at or datetime.now(timezone.utc),
+                        "received_at": datetime.now(timezone.utc), "source": p.source, "quality": p.quality,
+                        "values_json": values[i]})
+                    receipt_bulk.append({"message_id": mid, "tenant_id": p.tenant_id, "factory_id": p.factory_id,
+                        "gateway_id": p.gateway_id, "payload_hash": hashes[i], "accepted_at": datetime.now(timezone.utc),
+                        "disposition": "inserted"})
+                db.execute(Telemetry.__table__.insert(), telemetry_rows)
+                db.execute(TelemetryIngestionReceipt.__table__.insert(), receipt_bulk)
+
+                # Only the newest candidate for each machine can become the snapshot. The database
+                # predicate is the final concurrency guard, not a Python read/compare/write.
+                newest_by_key: dict[tuple[str, str], int] = {}
+                for i in new_indexes:
+                    p = payloads[i]; key = (p.tenant_id, p.machine_id)
+                    stamp = _aware(p.timestamp) or datetime.min.replace(tzinfo=timezone.utc)
+                    if stamp > old_timestamps[key]:
+                        previous = newest_by_key.get(key)
+                        if previous is None or (stamp, str(p.message_id)) > (
+                            _aware(payloads[previous].timestamp) or datetime.min.replace(tzinfo=timezone.utc),
+                            str(payloads[previous].message_id)):
+                            newest_by_key[key] = i
+                snapshot_bulk = []
+                for key, i in newest_by_key.items():
+                    p = payloads[i]
+                    snapshot_bulk.append({"tenant_id": p.tenant_id, "machine_id": p.machine_id,
+                        "factory_id": p.factory_id, "gateway_id": p.gateway_id, "timestamp": p.timestamp,
+                        "message_id": str(p.message_id), "quality": p.quality, "source": p.source,
+                        "values_json": values[i]})
+                applied_keys: set[tuple[str, str]] = set()
+                if snapshot_bulk:
+                    if db.bind.dialect.name == "postgresql":
+                        from sqlalchemy.dialects.postgresql import insert as dialect_insert
+                    elif db.bind.dialect.name == "sqlite":
+                        from sqlalchemy.dialects.sqlite import insert as dialect_insert
+                    else:
+                        dialect_insert = None
+                    if dialect_insert is not None:
+                        table = MachineLatestValue.__table__
+                        statement = dialect_insert(table).values(snapshot_bulk)
+                        excluded = statement.excluded
+                        statement = statement.on_conflict_do_update(
+                            index_elements=[table.c.tenant_id, table.c.machine_id],
+                            set_={column: getattr(excluded, column) for column in
+                                  ("factory_id", "gateway_id", "timestamp", "message_id", "quality", "source", "values_json")},
+                            where=excluded.timestamp > table.c.timestamp
+                        ).returning(table.c.tenant_id, table.c.machine_id)
+                        applied_keys = {(row[0], row[1]) for row in db.execute(statement).all()}
+                    else:
+                        for row in snapshot_bulk:
+                            key = (row["tenant_id"], row["machine_id"])
+                            current = snapshot_by_key.get(key)
+                            if current is None:
+                                db.add(MachineLatestValue(**row)); applied_keys.add(key)
+                            elif row["timestamp"] > current.timestamp:
+                                for field, value in row.items(): setattr(current, field, value)
+                                applied_keys.add(key)
+
+                if applied_keys:
+                    active_rows = db.scalars(select(AlarmEvent).where(
+                        tuple_(AlarmEvent.tenant_id, AlarmEvent.machine_id).in_(sorted(applied_keys)),
+                        AlarmEvent.status == "active")).all()
+                    active_map = {(row.tenant_id, row.factory_id, row.machine_id, row.alarm_code): row for row in active_rows}
+                    for key in sorted(applied_keys):
+                        eligible = [i for i in new_indexes if (payloads[i].tenant_id, payloads[i].machine_id) == key
+                                    and (_aware(payloads[i].timestamp) or datetime.min.replace(tzinfo=timezone.utc)) > old_timestamps[key]]
+                        eligible.sort(key=lambda i: (_aware(payloads[i].timestamp), str(payloads[i].message_id)))
+                        for i in eligible: _update_alarm_lifecycle(db, payloads[i], active_map)
+                for i in new_indexes:
+                    results[i] = {"message_id": str(payloads[i].message_id), "accepted": True,
+                                  "duplicate": False, "status": "inserted"}
+                db.commit()
+
+            for alias, owner in aliases.items():
+                owner_result = results[owner]
+                if owner_result and owner_result.get("accepted"):
+                    results[alias] = {"message_id": str(payloads[alias].message_id), "accepted": True,
+                                      "duplicate": True, "status": "duplicate"}
+                else:
+                    results[alias] = {"message_id": str(payloads[alias].message_id), "accepted": False,
+                        "duplicate": False, "status": (owner_result or {}).get("status", "retry"),
+                        "error": (owner_result or {}).get("error", "Owner message did not commit")}
+            sql_stats = _ingest_sql_stats.get()
+            if sql_stats is not None: sql_stats["db_transaction_ms"] = (time.perf_counter() - tx_start) * 1000
+            return [r or {"message_id": str(p.message_id), "accepted": False, "duplicate": False,
+                    "status": "retry", "error": "Batch outcome missing"} for p, r in zip(payloads, results)]
+    except IntegrityError:
+        # The transaction rolled back. Do not optimistically ACK any candidate; the gateway's
+        # stable IDs make a retry safe and the next batch will classify committed races as duplicate.
+        for i in candidate_indexes:
+            if results[i] is None or results[i].get("status") == "inserted":
+                results[i] = {"message_id": str(payloads[i].message_id), "accepted": False,
+                              "duplicate": False, "status": "retry", "error": "Concurrent receipt conflict; retry"}
+        for alias, owner in aliases.items():
+            if results[owner] and results[owner].get("accepted"):
+                results[alias] = {"message_id": str(payloads[alias].message_id), "accepted": False,
+                                  "duplicate": False, "status": "retry", "error": "Owner transaction rolled back"}
+        return [r or {"message_id": str(p.message_id), "accepted": False, "duplicate": False,
+                "status": "retry", "error": "Batch integrity conflict; retry"} for p, r in zip(payloads, results)]
+    except Exception as exc:
+        category = type(exc).__name__
+        if APP_ENV == "test": category += ":" + str(getattr(exc, "orig", exc))[:120]
+        for i in candidate_indexes:
+            if results[i] is None or results[i].get("status") == "inserted":
+                results[i] = {"message_id": str(payloads[i].message_id), "accepted": False,
+                              "duplicate": False, "status": "retry", "error": f"Batch persistence error ({category})"}
+        for alias, owner in aliases.items():
+            if results[owner] and results[owner].get("accepted"):
+                results[alias] = {"message_id": str(payloads[alias].message_id), "accepted": False,
+                                  "duplicate": False, "status": "retry", "error": "Owner transaction rolled back"}
+        return [r or {"message_id": str(p.message_id), "accepted": False, "duplicate": False,
+                "status": "retry", "error": f"Batch persistence error ({category})"} for p, r in zip(payloads, results)]
+
+async def ingest(payload: TelemetryIn) -> dict[str, Any]:
+    created = await persist(payload)
+    if created: await hub.publish({"type": "telemetry", "data": payload.model_dump(mode="json")})
+    return {"accepted": True, "duplicate": not created, "message_id": str(payload.message_id)}
+
+@app.get("/live")
+def liveness() -> dict[str, str]:
+    return {"status": "ok"}
+
+@app.get("/ready")
+@app.get("/health")
+def health() -> dict[str, str]:
+    """Readiness probe: reports ready only after the configured database answers."""
+    try:
+        with engine.connect() as conn: conn.execute(text("SELECT 1"))
+    except Exception as exc: raise HTTPException(503, "Database unavailable") from exc
+    return {"status": "ok", "database": "connected"}
+
+@app.post("/api/telemetry/ingest")
+async def ingest_rest(payload: TelemetryIn, x_gateway_token: str | None = Header(default=None)) -> dict[str, Any]:
+    if not await authorize_gateway(payload, x_gateway_token):
+        raise HTTPException(401, "Gateway kimlik doğrulaması başarısız")
+    return await ingest(payload)
+
+class TelemetryBatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    messages: list[TelemetryIn] = Field(min_length=1, max_length=500)
+
+class GatewayHeartbeatIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tenant_id: str = Field(min_length=1, max_length=100)
+    factory_id: str = Field(min_length=1, max_length=100)
+    gateway_id: str = Field(min_length=1, max_length=100)
+    pending_count: int = Field(ge=0, le=10_000_000)
+    live_pending: int = Field(default=0, ge=0, le=10_000_000)
+    history_pending: int = Field(default=0, ge=0, le=10_000_000)
+    error_queue: int = Field(default=0, ge=0, le=10_000_000)
+    blocked_pending: int = Field(default=0, ge=0, le=10_000_000)
+    oldest_pending_age_seconds: float = Field(default=0, ge=0, le=315_360_000)
+    newest_pending_age_seconds: float = Field(default=0, ge=0, le=315_360_000)
+
+@app.post("/api/gateway/heartbeat")
+async def gateway_heartbeat(payload: GatewayHeartbeatIn, x_gateway_token: str | None = Header(default=None)) -> dict[str, Any]:
+    if not await authorize_gateway_identity(payload.tenant_id, payload.factory_id, payload.gateway_id, x_gateway_token):
+        raise HTTPException(401, "Gateway kimlik doğrulaması başarısız")
+    def save() -> str:
+        with SessionLocal() as db:
+            row = GatewayHealth(tenant_id=payload.tenant_id, gateway_id=payload.gateway_id, online=True,
+                pending_count=payload.pending_count, details_json={"live_pending": payload.live_pending,
+                "history_pending": payload.history_pending, "error_queue": payload.error_queue,
+                "blocked_pending": payload.blocked_pending,
+                "oldest_pending_age_seconds": payload.oldest_pending_age_seconds,
+                "newest_pending_age_seconds": payload.newest_pending_age_seconds})
+            db.add(row); db.commit(); return _utc_iso(row.observed_at) or ""
+    observed_at = await asyncio.to_thread(save)
+    return {"accepted": True, "observed_at": observed_at}
+
+@app.get("/api/gateway/health")
+def gateway_health(user: UserContext = Depends(current_user)) -> list[dict[str, Any]]:
+    """Latest authorized heartbeat per gateway; stale heartbeat is not reported online."""
+    with SessionLocal() as db:
+        rows = db.scalars(select(GatewayHealth).order_by(GatewayHealth.observed_at.desc()).limit(1000)).all()
+        latest: dict[str, GatewayHealth] = {}
+        for row in rows:
+            if row.gateway_id not in latest:
+                gateway = db.get(Gateway, row.gateway_id)
+                if gateway and user.can_access_factory(row.tenant_id, gateway.factory_id): latest[row.gateway_id] = row
+        now = datetime.now(timezone.utc); output = []
+        for row in latest.values():
+            observed = _aware(row.observed_at) or now
+            age = max(0, int((now - observed).total_seconds()))
+            output.append({"gateway_id": row.gateway_id, "tenant_id": row.tenant_id, "observed_at": _utc_iso(row.observed_at),
+                "age_seconds": age, "online": bool(row.online and age < 90), "pending_count": row.pending_count,
+                "details": row.details_json or {}})
+        return output
+
+@app.post("/api/telemetry/ingest/batch")
+async def ingest_batch(payload: TelemetryBatch, x_gateway_token: str | None = Header(default=None)) -> dict[str, Any]:
+    # A batch is scoped to one gateway principal; mixed identities are never authorized by one token.
+    first = payload.messages[0]
+    if any((m.tenant_id, m.factory_id, m.gateway_id) != (first.tenant_id, first.factory_id, first.gateway_id) for m in payload.messages):
+        raise HTTPException(422, "Batch must contain one tenant, factory and gateway identity")
+    if not await authorize_gateway(first, x_gateway_token):
+        raise HTTPException(401, "Gateway kimlik doğrulaması başarısız")
+    sql_stats: dict[str, Any] = {"sql_statements": 0, "executemany_calls": 0, "db_execute_ms": 0.0, "db_transaction_ms": 0.0}
+    context_token = _ingest_sql_stats.set(sql_stats)
+    persistence_started = time.perf_counter()
+    try:
+        outcomes = await asyncio.to_thread(persist_batch_sync, payload.messages)
+    finally:
+        persistence_ms = (time.perf_counter() - persistence_started) * 1000
+        _ingest_sql_stats.reset(context_token)
+    for outcome in outcomes:
+        if not outcome.get("accepted"):
+            error=str(outcome.get("error", ""))
+            if outcome.get("status")=="retry": outcome["error_category"]="database_retry"
+            elif "Message ID" in error: outcome["error_category"]="idempotency_conflict"
+            elif "Gateway," in error: outcome["error_category"]="identity_mismatch"
+            elif "Simulation" in error: outcome["error_category"]="source_not_allowed"
+            elif "values" in error.lower(): outcome["error_category"]="invalid_payload"
+            else: outcome["error_category"]="validation_rejected"
+    inserted_ids = {r["message_id"] for r in outcomes if r["accepted"] and r["status"] == "inserted"}
+    # One bounded post-commit fanout event per request; browser delivery never delays gateway ACK.
+    inserted_messages = [m.model_dump(mode="json") for m in payload.messages if str(m.message_id) in inserted_ids]
+    if inserted_messages: await hub.publish({"type": "telemetry_batch", "data": inserted_messages})
+    return {"results": outcomes, "accepted_count": sum(bool(r["accepted"]) for r in outcomes),
+            "rejected_count": sum(not bool(r["accepted"]) for r in outcomes),
+            "performance": {**sql_stats, "persistence_ms": round(persistence_ms, 3),
+                "artificial_db_statement_delay_ms": _test_db_rtt_ms if APP_ENV == "benchmark" else 0}}
+
+class TenantCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=200)
+    slug: str = Field(min_length=2, max_length=80, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+class FactoryCreate(BaseModel):
+    tenant_id: str
+    name: str = Field(min_length=2, max_length=200)
+    timezone: str = Field(default="Europe/Istanbul", max_length=64)
+
+class MachineCreate(BaseModel):
+    tenant_id: str
+    factory_id: str
+    name: str = Field(min_length=2, max_length=200)
+    machine_type: str = Field(min_length=2, max_length=80)
+    serial_number: str | None = None
+    manufacturer: str | None = None
+    production_line_id: str | None = None
+    gateway_id: str | None = None
+    plc_device_id: str | None = None
+
+class UserInvite(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    display_name: str = Field(min_length=1, max_length=200)
+    role_id: str = Field(min_length=1, max_length=36)
+    factory_ids: list[str] = Field(min_length=1, max_length=20)
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+        normalized=value.strip().lower()
+        if "@" not in normalized or any(ch.isspace() for ch in normalized):
+            raise ValueError("A valid email address is required")
+        return normalized
+
+@app.get("/api/tenants")
+def list_tenants(user: UserContext = Depends(current_user)) -> list[dict[str, Any]]:
+    with SessionLocal() as db:
+        query = select(Tenant)
+        if not user.platform_admin:
+            if not user.tenant_ids: return []
+            query = query.where(Tenant.id.in_(user.tenant_ids))
+        return [{"id": t.id, "name": t.name, "slug": t.slug, "is_active": t.is_active}
+                for t in db.scalars(query.order_by(Tenant.name)).all()]
+
+@app.post("/api/tenants", status_code=201)
+def create_tenant(body: TenantCreate, user: UserContext = Depends(current_user)) -> dict[str, Any]:
+    if not user.platform_admin: raise HTTPException(403, "Platform Super Admin permission required")
+    require_aal2(user)
+    with SessionLocal() as db:
+        tenant = Tenant(name=body.name, slug=body.slug)
+        db.add(tenant); db.flush()
+        db.add(AuditLog(user_id=user.subject, tenant_id=tenant.id, action="tenant.created",
+                        resource_type="tenant", resource_id=tenant.id, details_json={"slug": body.slug}))
+        db.commit()
+        return {"id": tenant.id, "name": tenant.name, "slug": tenant.slug}
+
+@app.get("/api/factories")
+def list_factories(user: UserContext = Depends(current_user)) -> list[dict[str, Any]]:
+    if not user.platform_admin and not user.tenant_ids: return []
+    with SessionLocal() as db:
+        query = select(Factory)
+        if not user.platform_admin: query = query.where(Factory.tenant_id.in_(user.tenant_ids))
+        rows = db.scalars(query.order_by(Factory.name)).all()
+        return [{"id": f.id, "tenant_id": f.tenant_id, "name": f.name, "timezone": f.timezone,
+                 "is_active": f.is_active} for f in rows if user.can_access_factory(f.tenant_id, f.id)]
+
+@app.post("/api/factories", status_code=201)
+def create_factory(body: FactoryCreate, user: UserContext = Depends(current_user)) -> dict[str, Any]:
+    if not user.can(body.tenant_id, "factory:manage"): raise HTTPException(403, "Factory management permission required")
+    require_aal2(user)
+    with SessionLocal() as db:
+        if not db.get(Tenant, body.tenant_id): raise HTTPException(404, "Tenant not found")
+        factory = Factory(tenant_id=body.tenant_id, name=body.name, timezone=body.timezone)
+        db.add(factory); db.flush()
+        db.add(AuditLog(user_id=user.subject, tenant_id=body.tenant_id, action="factory.created",
+                        resource_type="factory", resource_id=factory.id))
+        db.commit()
+        return {"id": factory.id, "tenant_id": factory.tenant_id, "name": factory.name, "timezone": factory.timezone}
+
+@app.post("/api/tenants/{tenant_id}/users/invite", status_code=202)
+async def invite_tenant_user(tenant_id: str, body: UserInvite, user: UserContext = Depends(current_user)) -> dict[str, Any]:
+    if not user.can(tenant_id, "user:invite"):
+        raise HTTPException(403, "User invitation permission required")
+    require_aal2(user)
+    supabase_url=os.getenv("SUPABASE_URL", "").rstrip("/")
+    admin_key=supabase_admin_key()
+    if not supabase_url or not admin_key:
+        raise HTTPException(503, "Supabase Auth Admin API is not configured")
+    with SessionLocal() as db:
+        tenant=db.get(Tenant,tenant_id)
+        role=db.scalar(select(Role).where(Role.id==body.role_id,Role.tenant_id==tenant_id))
+        if not tenant or not tenant.is_active or not role:
+            raise HTTPException(404,"Tenant or tenant role not found")
+        if not user.platform_admin and role.code in {"tenant_admin","owner","company_admin"}:
+            raise HTTPException(403,"Only a platform administrator may invite tenant administrators")
+        if db.scalar(select(Profile.id).where(Profile.email.ilike(body.email))):
+            raise HTTPException(409,"A profile with this email already exists")
+        factories=db.scalars(select(Factory).where(Factory.tenant_id==tenant_id,
+            Factory.id.in_(set(body.factory_ids)),Factory.is_active.is_(True))).all()
+        if {factory.id for factory in factories} != set(body.factory_ids):
+            raise HTTPException(404,"One or more factories are not active in this tenant")
+    redirect=os.getenv("SUPABASE_AUTH_INVITE_REDIRECT_URL", "").strip()
+    params={"redirect_to":redirect} if redirect else None
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response=await client.post(f"{supabase_url}/auth/v1/invite",params=params,
+                headers={"apikey":admin_key,"Authorization":f"Bearer {admin_key}","Content-Type":"application/json"},
+                json={"email":body.email,"data":{"display_name":body.display_name}})
+    except httpx.HTTPError as exc:
+        raise HTTPException(502,"Supabase invitation service unavailable") from exc
+    if response.status_code >= 400:
+        if response.status_code == 422: raise HTTPException(409,"Supabase rejected this invitation; the user may already exist")
+        raise HTTPException(502,"Supabase could not create the invitation")
+    try: auth_user=response.json(); subject=str(UUID(auth_user["id"]))
+    except Exception as exc: raise HTTPException(502,"Supabase invitation returned an invalid user identity") from exc
+    try:
+        with SessionLocal() as db:
+            # Recheck authorization and targets after the external Auth request; an unprovisioned
+            # invited user still cannot access ERP data if this DB transaction fails.
+            tenant=db.get(Tenant,tenant_id)
+            role=db.scalar(select(Role).where(Role.id==body.role_id,Role.tenant_id==tenant_id))
+            factories=db.scalars(select(Factory).where(Factory.tenant_id==tenant_id,
+                Factory.id.in_(set(body.factory_ids)),Factory.is_active.is_(True))).all()
+            if not tenant or not tenant.is_active or not role or {f.id for f in factories}!=set(body.factory_ids):
+                raise RuntimeError("Tenant or invitation target changed during Auth invite")
+            profile=db.get(Profile,subject)
+            if profile is None:
+                db.add(Profile(id=subject,email=body.email,display_name=body.display_name,is_active=True))
+            db.add(TenantMembership(tenant_id=tenant_id,user_id=subject,role_id=role.id,status="invited",invited_by=user.subject))
+            for factory in factories:
+                db.add(FactoryAccess(tenant_id=tenant_id,factory_id=factory.id,user_id=subject,role_id=role.id))
+            db.add(AuditLog(user_id=user.subject,tenant_id=tenant_id,action="user.invited",
+                resource_type="profile",resource_id=subject,details_json={"email":body.email,"role":role.code,
+                "factory_ids":sorted(body.factory_ids)}))
+            db.commit()
+    except Exception as exc:
+        raise HTTPException(500,"Auth invitation was sent but ERP membership provisioning failed; user access remains denied") from exc
+    return {"user_id":subject,"tenant_id":tenant_id,"email":body.email,"status":"invited",
+            "factory_ids":sorted(body.factory_ids)}
+
+@app.post("/api/me/tenants/{tenant_id}/accept", status_code=200)
+def accept_invited_membership(tenant_id: str, user: UserContext = Depends(current_user)) -> dict[str,str]:
+    if tenant_id not in user.pending_tenants:
+        raise HTTPException(404,"Pending membership not found")
+    with SessionLocal() as db:
+        membership=db.get(TenantMembership,(tenant_id,user.subject))
+        if not membership or membership.status!="invited": raise HTTPException(404,"Pending membership not found")
+        membership.status="active"
+        db.add(AuditLog(user_id=user.subject,tenant_id=tenant_id,action="membership.accepted",
+            resource_type="tenant_membership",resource_id=user.subject))
+        db.commit()
+    return {"tenant_id":tenant_id,"status":"active"}
+
+@app.get("/api/machines")
+def machines(user: UserContext = Depends(current_user)) -> list[dict[str, Any]]:
+    if not user.tenant_ids and not user.platform_admin: return []
+    with SessionLocal() as db:
+        query = select(MachineLatestValue)
+        if not user.platform_admin: query = query.where(MachineLatestValue.tenant_id.in_(user.tenant_ids))
+        rows = db.scalars(query.order_by(MachineLatestValue.timestamp.desc())).all()
+        result=[]
+        for r in rows:
+            if not user.can_access_factory(r.tenant_id, r.factory_id): continue
+            result.append({"machine_id":r.machine_id,"factory_id":r.factory_id,"tenant_id":r.tenant_id,
+                "gateway_id":r.gateway_id,"timestamp":_utc_iso(r.timestamp),"source":r.source,
+                "quality":r.quality,"values":r.values_json})
+        return result
+
+@app.post("/api/machines", status_code=201)
+def create_machine(body: MachineCreate, user: UserContext = Depends(current_user)) -> dict[str, Any]:
+    if not user.can_access_factory(body.tenant_id, body.factory_id) or not user.can(body.tenant_id, "machine:manage"):
+        raise HTTPException(403, "Machine management permission required for this factory")
+    require_aal2(user)
+    with SessionLocal() as db:
+        machine = Machine(tenant_id=body.tenant_id, factory_id=body.factory_id, name=body.name,
+            machine_type=body.machine_type, serial_number=body.serial_number, manufacturer=body.manufacturer,
+            production_line_id=body.production_line_id, gateway_id=body.gateway_id, plc_device_id=body.plc_device_id)
+        db.add(machine); db.flush()
+        db.add(AuditLog(user_id=user.subject, tenant_id=body.tenant_id, action="machine.created",
+                        resource_type="machine", resource_id=machine.id, details_json={"factory_id":body.factory_id}))
+        db.commit()
+        return {"id":machine.id,"tenant_id":machine.tenant_id,"factory_id":machine.factory_id,
+                "name":machine.name,"machine_type":machine.machine_type,"is_active":machine.is_active}
+
+@app.get("/api/telemetry/history")
+def history(machine_id: str = Query(min_length=1), limit: int = Query(300, ge=1, le=5000),
+           user: UserContext = Depends(current_user)) -> list[dict[str, Any]]:
+    with SessionLocal() as db:
+        machine = db.get(Machine, machine_id)
+        if not machine or not user.can_access_factory(machine.tenant_id, machine.factory_id):
+            raise HTTPException(404, "Machine not found")
+        rows = db.scalars(select(Telemetry).where(Telemetry.tenant_id == machine.tenant_id,
+                Telemetry.machine_id == machine_id).order_by(Telemetry.timestamp.desc()).limit(limit)).all()
+        return [_serialize(r) for r in reversed(rows)]
+
+@app.get("/api/alarms")
+def alarms(user: UserContext = Depends(current_user)) -> list[dict[str, Any]]:
+    if not user.tenant_ids and not user.platform_admin: return []
+    with SessionLocal() as db:
+        query=select(AlarmEvent)
+        if not user.platform_admin: query=query.where(AlarmEvent.tenant_id.in_(user.tenant_ids))
+        rows=db.scalars(query.order_by(AlarmEvent.started_at.desc()).limit(500)).all()
+        return [{"id":a.id,"tenant_id":a.tenant_id,"factory_id":a.factory_id,"machine_id":a.machine_id,
+            "alarm_code":a.alarm_code,"title":a.title,"source":a.source,"severity":a.severity,
+            "status":a.status,"timestamp":_utc_iso(a.started_at),"ended_at":_utc_iso(a.ended_at),
+            "occurrence_count":a.occurrence_count} for a in rows if user.can_access_factory(a.tenant_id,a.factory_id)]
+
+@app.post("/api/alarms/{alarm_id}/acknowledge", status_code=201)
+def acknowledge_alarm(alarm_id: str, note: str | None = None, user: UserContext = Depends(current_user)) -> dict[str, Any]:
+    with SessionLocal() as db:
+        alarm=db.get(AlarmEvent,alarm_id)
+        if not alarm or not user.can_access_factory(alarm.tenant_id,alarm.factory_id): raise HTTPException(404,"Alarm not found")
+        if not user.can(alarm.tenant_id,"alarm:ack"): raise HTTPException(403,"Alarm acknowledgement permission required")
+        ack=AlarmAcknowledgement(tenant_id=alarm.tenant_id,alarm_event_id=alarm.id,user_id=user.subject,note=note)
+        db.add(ack); db.add(AuditLog(tenant_id=alarm.tenant_id,user_id=user.subject,action="alarm.acknowledged",resource_type="alarm",resource_id=alarm.id))
+        db.commit()
+        return {"id":ack.id,"alarm_id":alarm.id,"acknowledged_at":_utc_iso(ack.acknowledged_at),"note":ack.note,
+                "machine_alarm_reset":False}
+
+@app.websocket("/api/ws/telemetry")
+async def telemetry_ws(ws: WebSocket, token: str = Query(default="")) -> None:
+    try: user=await websocket_user(ws,token)
+    except HTTPException:
+        await ws.close(code=1008); return
+    await hub.connect(ws,user)
+    try:
+        while True: await ws.receive_text()
+    except WebSocketDisconnect: hub.disconnect(ws)

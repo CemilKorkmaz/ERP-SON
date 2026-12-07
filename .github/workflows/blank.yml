@@ -1,36 +1,69 @@
-# This is a basic workflow to help you get started with Actions
-
 name: CI
-
-# Controls when the workflow will run
 on:
-  # Triggers the workflow on push or pull request events but only for the "main" branch
   push:
-    branches: [ "main" ]
+    branches: [main, 'arena/**']
   pull_request:
-    branches: [ "main" ]
-
-  # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
-
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
+    inputs:
+      run_ten_minute_load:
+        description: 'Run 10-minute normal-load and 10 msg/s disposable PostgreSQL tests'
+        required: false
+        type: boolean
+        default: false
 jobs:
-  # This workflow contains a single job called "build"
-  build:
-    # The type of runner that the job will run on
+  verify:
     runs-on: ubuntu-latest
-
-    # Steps represent a sequence of tasks that will be executed as part of the job
+    env:
+      ERPSON_PG_TEST_ENABLE: '1'
+      ERPSON_PG_TEST_LOAD: ${{ github.event_name == 'workflow_dispatch' && inputs.run_ten_minute_load == true && '1' || '0' }}
+      ERPSON_PG_TEST_URL: postgresql+psycopg://postgres:postgres@localhost:5432/erp_phase231
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: erp_phase231
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d erp_phase231"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
       - uses: actions/checkout@v4
-
-      # Runs a single command using the runners shell
-      - name: Run a one-line script
-        run: echo Hello, world!
-
-      # Runs a set of commands using the runners shell
-      - name: Run a multi-line script
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: python -m pip install -r backend/requirements.txt
+      - name: Run PostgreSQL-enabled test suite
+        shell: bash
         run: |
-          echo Add other actions to build,
-          echo test, and deploy your project.
+          set +e
+          pytest -q -s --tb=short > "$RUNNER_TEMP/pytest.log" 2>&1
+          result=$?
+          cat "$RUNNER_TEMP/pytest.log"
+          if [ "$result" -ne 0 ]; then
+            python - "$RUNNER_TEMP/pytest.log" <<'PY'
+          from pathlib import Path
+          import sys
+          import re
+          lines=Path(sys.argv[1]).read_text(errors="replace").splitlines()
+          matches=[line for line in lines if re.search(r"(^FAILED |^ERROR |^E  |AssertionError|OperationalError|ProgrammingError|psycopg.errors|== .*failed|Traceback)",line)]
+          for line in (matches or lines[-15:])[-15:]:
+              safe=line.replace("%","%25").replace("\r","%0D").replace("\n","%0A").replace(":","%3A")
+              print(f"::error title=pytest failure::{safe}")
+          PY
+          fi
+          exit "$result"
+      - run: npm ci --no-audit --no-fund
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
