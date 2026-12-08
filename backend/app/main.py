@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select, text, tuple_, event
@@ -327,6 +327,15 @@ async def lifespan(_app):
 
 app = FastAPI(title="Industrial ERP Telemetry API", version="0.1.0",
               description="Monitoring API; physical PLC writes are intentionally unsupported.", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def telemetry_batch_receive_stamp(request: Request, call_next):
+    if (request.url.path == "/api/telemetry/ingest/batch"
+            and _BENCHMARK_RUN_ID_RE.fullmatch(request.headers.get("x-benchmark-run-id", ""))):
+        request.state.telemetry_batch_received_at_utc = datetime.now(timezone.utc).isoformat()
+    return await call_next(request)
+
 
 APP_ENV = os.getenv("APP_ENV", "local").lower()
 _latency_raw = os.getenv("ERPSON_TEST_DB_RTT_MS", "0")
@@ -871,7 +880,8 @@ def gateway_health(user: UserContext = Depends(current_user)) -> list[dict[str, 
         return output
 
 @app.post("/api/telemetry/ingest/batch")
-async def ingest_batch(payload: TelemetryBatch, x_gateway_token: str | None = Header(default=None),
+async def ingest_batch(payload: TelemetryBatch, request: Request,
+                       x_gateway_token: str | None = Header(default=None),
                        x_benchmark_run_id: str | None = Header(default=None)) -> dict[str, Any]:
     # A batch is scoped to one gateway principal; mixed identities are never authorized by one token.
     first = payload.messages[0]
@@ -890,6 +900,8 @@ async def ingest_batch(payload: TelemetryBatch, x_gateway_token: str | None = He
         sql_stats["benchmark_run_id"] = run_id
     context_token = _ingest_sql_stats.set(sql_stats)
     stage = "gateway_authorization"
+    server_received_at_utc = (getattr(request.state, "telemetry_batch_received_at_utc", None)
+                              or datetime.now(timezone.utc).isoformat()) if run_id is not None else None
     request_started = time.perf_counter()
     persistence_ms = 0.0
     try:
@@ -945,6 +957,8 @@ async def ingest_batch(payload: TelemetryBatch, x_gateway_token: str | None = He
             stage = "post_commit_fanout"
             await hub.publish({"type": "telemetry_batch", "data": inserted_messages})
         public_stats = {key: value for key, value in sql_stats.items() if key not in {"sql_phase", "benchmark_run_id"}}
+        if server_received_at_utc is not None:
+            public_stats["server_received_at_utc"] = server_received_at_utc
         return {"results": outcomes, "accepted_count": sum(bool(r["accepted"]) for r in outcomes),
             "rejected_count": sum(not bool(r["accepted"]) for r in outcomes),
             "performance": {**public_stats, "persistence_ms": round(persistence_ms, 3),

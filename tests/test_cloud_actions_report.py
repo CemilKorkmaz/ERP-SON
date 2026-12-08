@@ -264,3 +264,47 @@ def test_cloud_env_preparation_fails_closed_without_secret_echo(tmp_path):
     assert result.returncode != 0
     assert "SECRET_NOT_FOR_LOG" not in result.stdout + result.stderr
     assert not env_file.exists() or "DATABASE_URL=" not in env_file.read_text()
+
+
+def test_gateway_backlog_report_is_in_general_report_and_duration_is_selected(tmp_path):
+    gateway = tmp_path / "gateway-backlog.json"
+    gateway.write_text(json.dumps({
+        "test": "gateway_historical_backlog_with_live_opcua",
+        "profile": "phase232_gateway_backlog", "status": "passed", "passed": True,
+        "duration_seconds": 42.5, "historical_source_count": 3500,
+        "historical_acknowledged": 3500, "live_source_count": 180,
+        "live_acknowledged": 180, "historical_backlog_drain_seconds": 195.75,
+        "live_source_to_ack_p95_ms": 158257.513, "demoted_message_count": 123,
+        "live_ack_over_10s_count": 90,
+        "live_delivery_delays": {"over_5s": 150, "over_10s": 90, "over_30s": 20, "over_60s": 2},
+        "source_sampling_gap_count": 1, "ack_delivery_gap_count": 80,
+        "db_arrival_gap_count": 75, "latest_snapshot_age_ms": 1100,
+        "per_machine_latest_state_gaps": {
+            f"machine_{i}": {"latest_snapshot_age_ms": 900 + i * 100,
+                             "source_sampling_gap_count": i - 1,
+                             "snapshot_update_gap_count": None}
+            for i in range(1, 4)},
+        "real_supabase_execution": True, "supavisor_behavior_verified": False,
+        "timing_coverage_notes": "Gateway stages use monotonic clocks; FastAPI reports per-batch auth/pool/transaction/commit durations and server-receive UTC. Latest-snapshot update gaps/ages are inferred from persisted source timestamps and DB arrival times; cross-host clock uncertainty remains unmeasured. API durations are batch-level mapped to each message.",
+        "message_ids": ["PRIVATE_MESSAGE_ID"], "token": "TOKEN_DO_NOT_LEAK",
+    }))
+    output = tmp_path / "gateway-general-report"
+    result = subprocess.run([
+        sys.executable, str(ROOT / "scripts/cloud_integration_report.py"),
+        "--gateway-backlog", str(gateway), "--gateway-backlog-requested",
+        "--workflow-status", "success", "--output-dir", str(output),
+    ], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    rendered = (output / "cloud-integration-report.json").read_text()
+    markdown = (output / "cloud-integration-report.md").read_text()
+    assert "TOKEN_DO_NOT_LEAK" not in rendered + markdown
+    assert "PRIVATE_MESSAGE_ID" not in rendered + markdown
+    report = json.loads(rendered)
+    assert report["selected_checks_passed"] is True
+    assert report["metrics"]["selected_test_duration_seconds"] == 42.5
+    assert report["metrics"]["gateway_backlog_live_source_to_ack_p95_ms"] == 158257.513
+    assert report["gateway_backlog_e2e"]["real_supabase_execution"] is True
+    assert report["gateway_backlog_e2e"]["supavisor_behavior_verified"] is False
+    assert report["gateway_backlog_e2e"]["timing_coverage_notes"] is not None
+    assert "Gateway historical backlog and live telemetry" in markdown
+    assert "158257.513" in markdown

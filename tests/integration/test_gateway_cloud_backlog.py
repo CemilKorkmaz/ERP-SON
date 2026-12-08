@@ -28,6 +28,8 @@ class ApiFaultAndDelayASGI:
         self.fail_next_batch = 0
         self.partial_ack_message_id = None
         self.response_delays: list[float] = []
+        self.response_delay_cycle: tuple[float, ...] = ()
+        self.response_delay_index = 0
         self.observed_delays: list[float] = []
         self.response_summaries: list[dict] = []
 
@@ -75,6 +77,9 @@ class ApiFaultAndDelayASGI:
         delay = 0.0
         if path == "/api/telemetry/ingest/batch" and self.response_delays:
             delay = self.response_delays.pop(0)
+        elif path == "/api/telemetry/ingest/batch" and self.response_delay_cycle:
+            delay = self.response_delay_cycle[self.response_delay_index % len(self.response_delay_cycle)]
+            self.response_delay_index += 1
         if path == "/api/telemetry/ingest/batch" and self.partial_ack_message_id:
             for message in messages:
                 if message.get("type") != "http.response.body" or not message.get("body"):
@@ -231,7 +236,7 @@ def _payload(message_id: str, machine_id: str, ctx, *, stamp=None) -> dict:
 @pytest.mark.integration
 def test_full_3500_gateway_backlog_with_live_sampling_and_restricted_postgres_role(real_api_postgres, tmp_path):
     from gateway_backlog_harness import (HISTORICAL_COUNT, LIVE_MINIMUM_COUNT, LIVE_WINDOW_SECONDS,
-        queue_snapshot, run_gateway_backlog, seed_historical_queue)
+        queue_snapshot, run_gateway_backlog, seed_historical_queue, timing_aggregates)
     from cloud_gateway_backlog_e2e import _database_reconcile, _measure, _blocked_report
     from backend.app.models import GatewayHealth, MachineLatestValue, Telemetry, TelemetryIngestionReceipt
     from sqlalchemy import func
@@ -275,6 +280,11 @@ def test_full_3500_gateway_backlog_with_live_sampling_and_restricted_postgres_ro
     watcher = threading.Thread(target=watch_role, daemon=True)
     watcher.start()
     run_id = uuid4().hex[:12]
+    slow_success_profile = os.getenv("ERPSON_PHASE232_SLOW_SUCCESS_PROFILE") == "1"
+    if slow_success_profile:
+        # Deterministic, successful response delay only; the real FastAPI endpoint still commits
+        # each batch before the ASGI wrapper delays its response to the production Gateway sender.
+        ctx["state"].response_delay_cycle = (3.0, 4.0, 6.0)
     started_at, started_epoch = datetime.now(timezone.utc), time.time()
     try:
         result = asyncio.run(run_gateway_backlog(sqlite_path=sqlite_path, manifest_path=manifest_path,
@@ -322,9 +332,36 @@ def test_full_3500_gateway_backlog_with_live_sampling_and_restricted_postgres_ro
     assert report["snapshots_match_latest_live"] is report["late_history_snapshot_guard_verified"] is True
     assert report["machine_snapshot_count"] == report["machines_with_late_history_after_live"] == 3
     assert report["sampling_interval_p95_seconds"] is not None
+    assert report["source_sampling_gap_count"] is not None
+    assert report["ack_delivery_gap_count"] is not None
+    assert report["db_arrival_gap_count"] is not None
+    assert report["latest_snapshot_update_gap_count"] is not None
+    assert set(report["per_machine_latest_state_gaps"]) == {"machine_1", "machine_2", "machine_3"}
     assert report["live_source_to_ack_p95_ms"] is not None
     assert report["historical_ack_throughput_per_second"] > 0
     assert report["server_settlement"] is True
+    stage_evidence = timing_aggregates(result["sqlite"])
+    assert stage_evidence["clock_or_stamp_anomaly_count"] == 0
+    assert stage_evidence["source_read_without_durable_enqueue_count"] == 0
+    assert stage_evidence["source_read_message_count"] == report["live_source_count"]
+    assert stage_evidence["server_receive_timestamp_count"] == report["total_source_ids"]
+    assert {"api_authentication_ms", "api_pool_acquisition_ms", "api_transaction_execution_ms", "api_commit_ms"} <= set(stage_evidence["api_reported_stage_durations_ms"])
+    assert result["sqlite"]["live_source_manifest_count"] == report["live_source_count"]
+    assert stage_evidence["manifest_source_witness_mismatch_count"] == 0
+    if slow_success_profile:
+        slow_evidence = {"response_delay_seconds_observed": sorted(set(ctx["state"].observed_delays)),
+            "demoted_message_count": stage_evidence["demoted_message_count"],
+            "live_ack_delay_over_10s_count": stage_evidence["delays"]["over_10s"],
+            "live_source_to_ack_p95_ms": stage_evidence["stages"]["source_sample_to_ack_ms"]["p95"],
+            "live_delivery_claim_count": stage_evidence["delivery_claimed_by_lane"]["live"],
+            "retry_count": report["retry_count"], "http_errors": report["http_errors"]}
+        if os.getenv("GITHUB_ACTIONS") == "true":
+            print("::notice title=slow-success aggregate evidence::" + json.dumps(slow_evidence, sort_keys=True))
+        assert {3.0, 4.0, 6.0} <= set(ctx["state"].observed_delays), slow_evidence
+        assert stage_evidence["demoted_message_count"] == 0, slow_evidence
+        assert stage_evidence["delays"]["over_10s"] == 0, slow_evidence
+        assert stage_evidence["stages"]["source_sample_to_ack_ms"]["p95"] <= 10_000, slow_evidence
+        assert stage_evidence["delivery_claimed_by_lane"]["live"] + stage_evidence["delivery_claimed_by_lane"]["history"] > 0, slow_evidence
 
     with ctx["admin"].connect() as connection:
         limit = connection.execute(text("SELECT rolconnlimit FROM pg_roles WHERE rolname=:role"),
@@ -359,7 +396,8 @@ def test_full_3500_gateway_backlog_with_live_sampling_and_restricted_postgres_ro
         "late_history_snapshot_guard_verified": report["late_history_snapshot_guard_verified"],
         "runtime_role_limit": 4, "runtime_peak_connections": peak_runtime[0],
         "api_pool_size": 3, "max_overflow": 0, "http_errors": report["http_errors"],
-        "retry_count": report["retry_count"], "server_settlement": report["server_settlement"]}
+        "retry_count": report["retry_count"], "server_settlement": report["server_settlement"],
+        "slow_success_profile": slow_success_profile, "gateway_stage_aggregates": stage_evidence}
     encoded_evidence = json.dumps(evidence, sort_keys=True, separators=(",", ":"), allow_nan=False)
     print(f"PHASE232_DISPOSABLE_GATEWAY_E2E {encoded_evidence}")
     if os.getenv("GITHUB_ACTIONS") == "true":

@@ -334,6 +334,7 @@ jobs:
           ERPSON_CLOUD_AUTH_REPORT: ${{ runner.temp }}/cloud-auth-report.json
           ERPSON_CLOUD_BROWSER_REPORT: ${{ runner.temp }}/cloud-browser-report.json
           ERPSON_CLOUD_E2E_REPORT: ${{ runner.temp }}/cloud-opcua-e2e.json
+          ERPSON_CLOUD_GATEWAY_BACKLOG_REPORT: ${{ runner.temp }}/gateway-backlog-report.json
           ERPSON_CLOUD_API_DIAGNOSTICS: ${{ runner.temp }}/api-database-diagnostics.jsonl
           ERPSON_CLOUD_CONNECTION_BUDGET_REPORT: ${{ runner.temp }}/cloud-connection-budget.json
           RUN_BENCHMARK: ${{ inputs.run_600s_http_benchmark }}
@@ -341,6 +342,7 @@ jobs:
           RUN_AUTH: ${{ inputs.run_auth_tenant_smoke }}
           RUN_BROWSER: ${{ inputs.run_playwright_browser_smoke }}
           RUN_OPCUA_E2E: ${{ inputs.run_opcua_gateway_supabase_e2e }}
+          RUN_GATEWAY_BACKLOG: ${{ inputs.run_gateway_cloud_backlog_e2e }}
           ERPSON_WORKFLOW_STARTED_AT: ${{ runner.temp }}/cloud-integration-start.epoch
           ERPSON_CLOUD_PREFLIGHT_PASSED: ${{ runner.temp }}/cloud-preflight-passed
         run: |
@@ -350,11 +352,13 @@ jobs:
           if [[ "$RUN_AUTH" == "true" ]]; then args+=(--auth-requested); fi
           if [[ "$RUN_BROWSER" == "true" ]]; then args+=(--browser-requested); fi
           if [[ "$RUN_OPCUA_E2E" == "true" ]]; then args+=(--opcua-e2e-requested); fi
+          if [[ "$RUN_GATEWAY_BACKLOG" == "true" ]]; then args+=(--gateway-backlog-requested); fi
           python scripts/cloud_integration_report.py \
             --benchmark "$ERPSON_CLOUD_BENCHMARK_REPORT" \
             --auth "$ERPSON_CLOUD_AUTH_REPORT" \
             --browser "$ERPSON_CLOUD_BROWSER_REPORT" \
             --opcua-e2e "$ERPSON_CLOUD_E2E_REPORT" \
+            --gateway-backlog "$ERPSON_CLOUD_GATEWAY_BACKLOG_REPORT" \
             --workflow-status "$ERPSON_WORKFLOW_STATUS" \
             --started-at-file "$ERPSON_WORKFLOW_STARTED_AT" \
             --preflight-passed-file "$ERPSON_CLOUD_PREFLIGHT_PASSED" \
