@@ -244,7 +244,9 @@ def _assert_provisioned_role_cap_and_api_burst(runtime_url, admin_conninfo, runt
                         main.Telemetry.tenant_id == tenant_id, main.Telemetry.gateway_id == gateway_id,
                         main.Telemetry.message_id.in_(message_ids))) == 0
                 assert engine.pool.checkedout() == 0
-                assert engine.pool.overflow() == 0
+                # QueuePool.overflow() is negative while the pool has free slots;
+                # zero is the saturation point when no extra overflow is allowed.
+                assert engine.pool.overflow() <= 0
                 pool_metrics = database_diagnostics.pool_snapshot(engine.pool, 2, 0, 30, 10)
                 assert pool_metrics["peak_checked_out_connections"] <= 2
                 assert pool_metrics["peak_overflow"] == 0
