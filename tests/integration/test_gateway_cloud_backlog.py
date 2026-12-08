@@ -335,7 +335,8 @@ def test_full_3500_gateway_backlog_with_live_sampling_and_restricted_postgres_ro
                                     {"role": ctx["role"]}).scalars().all()
     assert limit == 4 and active <= 3 and peak_runtime[0] <= 3
     assert labels == [ctx["app_name"]]
-    assert ctx["runtime_engine"].pool.size() == 3 and ctx["runtime_engine"].pool.overflow() == 0
+    assert ctx["runtime_engine"].pool.size() == 3
+    assert ctx["runtime_engine"].pool._max_overflow == 0
     from backend.app.runtime_connection_registry import active_backend_pids
     assert 1 <= len(active_backend_pids(str(ctx["registry"]), "cloud_api")) <= 3
 
