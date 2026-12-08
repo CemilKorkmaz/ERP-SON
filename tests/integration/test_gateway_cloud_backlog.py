@@ -120,6 +120,7 @@ def real_api_postgres(tmp_path_factory):
         db.add(PlcDevice(id=PLC, tenant_id=TENANT_A, factory_id=FACTORY, gateway_id=GATEWAY,
                          name="Disposable OPC UA simulator", protocol="opcua",
                          endpoint="opc.tcp://127.0.0.1:4840/freeopcua/server/", is_read_only=True))
+        db.flush()
         for index, machine_id in enumerate(MACHINES):
             db.add(Machine(id=machine_id, tenant_id=TENANT_A, factory_id=FACTORY,
                            gateway_id=GATEWAY, plc_device_id=PLC,
