@@ -38,9 +38,11 @@ def _assert_provisioned_role_cap_and_api_burst(runtime_url, admin_conninfo, runt
     additional_application_name = f"erp-son-ci-opcua-{uuid.uuid4().hex[:12]}"
     old_registry_path = os.environ.get("ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE")
     old_process_label = os.environ.get("ERPSON_DB_PROCESS_LABEL")
+    old_api_application_name = os.environ.get("ERPSON_DB_API_APPLICATION_NAME")
     registry_path = tmp_path / "live-runtime-pool.jsonl"
     os.environ["ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE"] = str(registry_path)
     os.environ["ERPSON_DB_PROCESS_LABEL"] = "cloud_api"
+    os.environ["ERPSON_DB_API_APPLICATION_NAME"] = api_application_name
     external_engine = create_engine(runtime_url, connect_args={"connect_timeout": 3,
         "application_name": "erp-son-ci-independent"}, pool_size=1, max_overflow=0)
     external_connection = external_engine.connect()
@@ -404,6 +406,10 @@ def _assert_provisioned_role_cap_and_api_burst(runtime_url, admin_conninfo, runt
             os.environ.pop("ERPSON_DB_PROCESS_LABEL", None)
         else:
             os.environ["ERPSON_DB_PROCESS_LABEL"] = old_process_label
+        if old_api_application_name is None:
+            os.environ.pop("ERPSON_DB_API_APPLICATION_NAME", None)
+        else:
+            os.environ["ERPSON_DB_API_APPLICATION_NAME"] = old_api_application_name
 
 
 @pytest.mark.skipif(
