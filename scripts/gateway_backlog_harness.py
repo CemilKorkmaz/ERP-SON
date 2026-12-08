@@ -107,6 +107,7 @@ def queue_snapshot(sqlite_path: Path, historical_ids: set[str] | None = None) ->
                 "in_flight": 0, "in_flight_batches": 0, "failed": 0, "generated_ids": set(), "attempted_ids": set(),
                 "acknowledged_ids": set(), "live_source_ids": set(), "live_source_manifest_ids": set(),
                 "live_source_manifest_count": 0, "live_origin_pending_ids": set(),
+                "retrying_pending_count": 0, "retry_attempts_max": 0, "retry_wait_seconds_max": 0.0,
                 "audit": [], "timing_audit": []}
     try:
         connection = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True, timeout=3)
@@ -119,6 +120,9 @@ def queue_snapshot(sqlite_path: Path, historical_ids: set[str] | None = None) ->
                 coalesce(sum(CASE WHEN lease_until>? THEN 1 ELSE 0 END),0)
                 FROM outbound""", (time.time(),)).fetchone()
             failed = int(connection.execute("SELECT count(*) FROM error_queue").fetchone()[0])
+            retrying_pending_count, retry_attempts_max, retry_wait_seconds_max = connection.execute(
+                "SELECT count(CASE WHEN attempts>0 THEN 1 END), coalesce(max(attempts),0), "
+                "coalesce(max(max(0.0,retry_after-?)),0.0) FROM outbound", (time.time(),)).fetchone()
             in_flight_batches = int(connection.execute(
                 "SELECT count(DISTINCT lease_owner) FROM outbound WHERE lease_until>? AND lease_owner IS NOT NULL",
                 (time.time(),)).fetchone()[0])
@@ -136,6 +140,7 @@ def queue_snapshot(sqlite_path: Path, historical_ids: set[str] | None = None) ->
                 "in_flight": None, "in_flight_batches": None, "failed": None, "generated_ids": set(), "attempted_ids": set(),
                 "acknowledged_ids": set(), "live_source_ids": set(), "live_source_manifest_ids": set(),
                 "live_source_manifest_count": 0, "live_origin_pending_ids": set(),
+                "retrying_pending_count": 0, "retry_attempts_max": 0, "retry_wait_seconds_max": 0.0,
                 "audit": [], "timing_audit": []}
     manifest_ids = set()
     manifest_path = sqlite_path.with_name("live-source-manifest.jsonl")
@@ -166,6 +171,9 @@ def queue_snapshot(sqlite_path: Path, historical_ids: set[str] | None = None) ->
             "live_generated_ids": generated - history, "live_source_ids": source_read_ids,
             "live_source_manifest_ids": manifest_ids, "live_source_manifest_count": len(manifest_ids),
             "live_origin_pending_ids": live_origin_pending_ids,
+            "retrying_pending_count": int(retrying_pending_count),
+            "retry_attempts_max": int(retry_attempts_max),
+            "retry_wait_seconds_max": round(float(retry_wait_seconds_max), 3),
             "oldest_live_origin_pending_age_seconds": round(max(pending_ages), 3) if pending_ages else None,
             "invalid_live_source_clock_count": invalid_live_source_clock_count,
             "attempted_ids": attempted,
@@ -188,6 +196,8 @@ def timing_aggregates(snapshot: dict) -> dict:
     by_id: dict[str, dict[str, list[dict]]] = {}
     invalid_stamps = 0
     api_stage_values: dict[str, list[float]] = {}
+    polling_measurements: dict[str, list[float]] = {name: [] for name in (
+        "opcua_machine_read_ms", "poll_start_drift_ms", "poll_elapsed_to_sample_ms")}
     server_receive_timestamp_count = 0
     for row in snapshot.get("timing_audit", []):
         stamp = row.get("monotonic_ns")
@@ -195,6 +205,12 @@ def timing_aggregates(snapshot: dict) -> dict:
             invalid_stamps += 1
             continue
         by_id.setdefault(row["message_id"], {}).setdefault(row["event"], []).append(row)
+        if row["event"] in polling_measurements:
+            value = row.get("duration_ms")
+            if not isinstance(value, (int, float)) or not math.isfinite(float(value)) or value < 0:
+                invalid_stamps += 1
+            else:
+                polling_measurements[row["event"]].append(float(value))
         if row["event"].startswith("api_") and row["event"].endswith("_ms"):
             value = row.get("duration_ms")
             if not isinstance(value, (int, float)) or not math.isfinite(float(value)) or value < 0:
@@ -264,8 +280,7 @@ def timing_aggregates(snapshot: dict) -> dict:
             ("claim_to_request_ms", "claimed", "http_request_started"),
             ("request_round_trip_ms", "http_request_started", "http_response_received"),
             ("response_to_valid_ack_ms", "http_response_received", "valid_ack_received"),
-            ("response_to_ack_commit_ms", "http_response_received", "sqlite_ack_commit_complete"),
-            ("gateway_source_read_to_ack_ms", "source_read", "sqlite_ack_commit_complete")):
+            ("response_to_ack_commit_ms", "http_response_received", "sqlite_ack_commit_complete")):
             value = elapsed(start, end)
             if value is not None:
                 stage_values[name].append(value)
@@ -317,6 +332,7 @@ def timing_aggregates(snapshot: dict) -> dict:
             "clock_or_stamp_anomaly_count": invalid_stamps,
             "clock_uncertainty_ms": None,
             "stages": {name: _percentiles(values) for name, values in stage_values.items()},
+            "polling_diagnostics_ms": {name: _percentiles(values) for name, values in polling_measurements.items()},
             "coverage_note": "Gateway stages use monotonic clocks; FastAPI reports per-batch auth/pool/transaction/commit durations and server-receive UTC. Latest-snapshot update gaps/ages are inferred from persisted source timestamps and DB arrival times; cross-host clock uncertainty remains unmeasured. API durations are batch-level mapped to each message."}
 
 

@@ -33,6 +33,11 @@ on:
         required: false
         type: boolean
         default: false
+      run_gateway_cloud_offline_recovery_e2e:
+        description: Run reviewed Phase 2.4.1 Gateway offline transport, abrupt restart and lost-ACK recovery against the fixed synthetic fixture
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -82,7 +87,7 @@ jobs:
 
   cloud-integration:
     needs: local-regression
-    if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/arena/4f3d5417-erp-son' || github.ref == 'refs/heads/main') && (!inputs.run_gateway_cloud_backlog_e2e || github.ref == 'refs/heads/main') && vars.ERPSON_CLOUD_TEST_ENABLED == 'true' && needs.local-regression.result == 'success' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/arena/4f3d5417-erp-son' || github.ref == 'refs/heads/main') && (!inputs.run_gateway_cloud_backlog_e2e || github.ref == 'refs/heads/main') && (!inputs.run_gateway_cloud_offline_recovery_e2e || github.ref == 'refs/heads/main') && vars.ERPSON_CLOUD_TEST_ENABLED == 'true' && needs.local-regression.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: supabase-integration-test
@@ -98,9 +103,9 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r backend/requirements.txt
       - name: Reject concurrent fixture-writing profiles
-        if: ${{ (inputs.run_gateway_cloud_backlog_e2e && (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e)) || (inputs.run_http_burst_diagnostic && (inputs.run_600s_http_benchmark || inputs.run_opcua_gateway_supabase_e2e)) || (inputs.run_600s_http_benchmark && inputs.run_opcua_gateway_supabase_e2e) }}
+        if: ${{ (inputs.run_gateway_cloud_backlog_e2e && (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_offline_recovery_e2e)) || (inputs.run_gateway_cloud_offline_recovery_e2e && (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e)) || (inputs.run_http_burst_diagnostic && (inputs.run_600s_http_benchmark || inputs.run_opcua_gateway_supabase_e2e)) || (inputs.run_600s_http_benchmark && inputs.run_opcua_gateway_supabase_e2e) }}
         run: |
-          echo "Select exactly one fixture-writing profile per dispatch: full HTTP, HTTP burst, short OPC UA E2E, or Gateway backlog." >&2
+          echo "Select exactly one fixture-writing profile per dispatch: full HTTP, HTTP burst, short OPC UA E2E, Gateway backlog, or Gateway offline recovery." >&2
           exit 2
       - uses: actions/setup-node@v7
         if: ${{ inputs.run_playwright_browser_smoke }}
@@ -121,8 +126,8 @@ jobs:
           ERPSON_EXPECTED_DB_HOST: ${{ vars.ERPSON_EXPECTED_DB_HOST }}
           ERPSON_SUPABASE_CA_B64: ${{ vars.ERPSON_SUPABASE_CA_B64 }}
           ERPSON_CLOUD_RUNTIME_DATABASE_URL: ${{ secrets.ERPSON_CLOUD_RUNTIME_DATABASE_URL }}
-          ERPSON_CLOUD_CLEANUP_DATABASE_URL: ${{ (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_backlog_e2e) && secrets.ERPSON_CLOUD_CLEANUP_DATABASE_URL || '' }}
-          ERPSON_CLOUD_TEST_GATEWAY_TOKEN: ${{ (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_backlog_e2e) && secrets.ERPSON_CLOUD_TEST_GATEWAY_TOKEN || '' }}
+          ERPSON_CLOUD_CLEANUP_DATABASE_URL: ${{ (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_backlog_e2e || inputs.run_gateway_cloud_offline_recovery_e2e) && secrets.ERPSON_CLOUD_CLEANUP_DATABASE_URL || '' }}
+          ERPSON_CLOUD_TEST_GATEWAY_TOKEN: ${{ (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_backlog_e2e || inputs.run_gateway_cloud_offline_recovery_e2e) && secrets.ERPSON_CLOUD_TEST_GATEWAY_TOKEN || '' }}
           ERPSON_CLOUD_OPCUA_E2E_ENABLED: ${{ vars.ERPSON_CLOUD_OPCUA_E2E_ENABLED }}
           ERPSON_CLOUD_CONNECTION_BUDGET_REPORT: ${{ runner.temp }}/cloud-connection-budget.json
           ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE: ${{ runner.temp }}/cloud-runtime-connections.jsonl
@@ -130,22 +135,24 @@ jobs:
           RUN_BURST_DIAGNOSTIC: ${{ inputs.run_http_burst_diagnostic }}
           RUN_OPCUA_E2E: ${{ inputs.run_opcua_gateway_supabase_e2e }}
           RUN_GATEWAY_BACKLOG: ${{ inputs.run_gateway_cloud_backlog_e2e }}
+          RUN_GATEWAY_OFFLINE_RECOVERY: ${{ inputs.run_gateway_cloud_offline_recovery_e2e }}
         run: |
           args=()
           if [[ "$RUN_BENCHMARK" == "true" ]]; then args+=(--require-benchmark); fi
           if [[ "$RUN_BURST_DIAGNOSTIC" == "true" ]]; then args+=(--require-burst-diagnostic); fi
           if [[ "$RUN_OPCUA_E2E" == "true" ]]; then args+=(--require-opcua-e2e); fi
           if [[ "$RUN_GATEWAY_BACKLOG" == "true" ]]; then args+=(--require-gateway-backlog); fi
+          if [[ "$RUN_GATEWAY_OFFLINE_RECOVERY" == "true" ]]; then args+=(--require-gateway-offline-recovery); fi
           python scripts/prepare_cloud_ci_env.py "${args[@]}"
       - name: Verify project, TLS, runtime role and application schema (read-only)
-        if: ${{ !inputs.run_auth_tenant_smoke && !inputs.run_600s_http_benchmark && !inputs.run_http_burst_diagnostic && !inputs.run_playwright_browser_smoke && !inputs.run_opcua_gateway_supabase_e2e && !inputs.run_gateway_cloud_backlog_e2e }}
+        if: ${{ !inputs.run_auth_tenant_smoke && !inputs.run_600s_http_benchmark && !inputs.run_http_burst_diagnostic && !inputs.run_playwright_browser_smoke && !inputs.run_opcua_gateway_supabase_e2e && !inputs.run_gateway_cloud_backlog_e2e && !inputs.run_gateway_cloud_offline_recovery_e2e }}
         shell: bash
         run: |
           source "$RUNNER_TEMP/phase231-cloud-env.sh"
           python backend/scripts/cloud_preflight.py
           touch "$RUNNER_TEMP/cloud-preflight-passed"
       - name: Verify read-only and start API with the same bounded connection pool
-        if: ${{ inputs.run_auth_tenant_smoke || inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_playwright_browser_smoke || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_backlog_e2e }}
+        if: ${{ inputs.run_auth_tenant_smoke || inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_playwright_browser_smoke || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_backlog_e2e || inputs.run_gateway_cloud_offline_recovery_e2e }}
         shell: bash
         run: |
           set -euo pipefail
@@ -308,6 +315,16 @@ jobs:
           set -euo pipefail
           source "$RUNNER_TEMP/phase231-cloud-env.sh"
           python scripts/cloud_gateway_backlog_e2e.py >/dev/null
+      - name: Run Phase 2.4.1 Gateway offline and crash recovery E2E
+        if: ${{ inputs.run_gateway_cloud_offline_recovery_e2e }}
+        shell: bash
+        env:
+          ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT: ${{ runner.temp }}/gateway-offline-recovery-report.json
+          ERPSON_API_URL: http://127.0.0.1:8000
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/phase231-cloud-env.sh"
+          python scripts/cloud_gateway_offline_recovery_e2e.py >/dev/null
       - name: Stop API and flush bounded database diagnostics
         if: always()
         shell: bash
@@ -365,6 +382,35 @@ jobs:
             --api-diagnostics "$ERPSON_CLOUD_API_DIAGNOSTICS" \
             --connection-budget "$ERPSON_CLOUD_CONNECTION_BUDGET_REPORT" \
             --output-dir "$RUNNER_TEMP/cloud-integration-artifacts" "${args[@]}"
+      - name: Ensure an offline recovery report exists when preflight blocks the run
+        if: always() && inputs.run_gateway_cloud_offline_recovery_e2e
+        env:
+          ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT: ${{ runner.temp }}/gateway-offline-recovery-report.json
+        run: |
+          if [[ ! -f "$ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT" ]]; then
+            python - <<'PY'
+          import json, os
+          from pathlib import Path
+          path=Path(os.environ['ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT'])
+          path.parent.mkdir(parents=True, exist_ok=True)
+          report={'test':'phase241_gateway_offline_recovery','status':'blocked','passed':False,
+                  'failure_category':'preflight_or_environment_blocked','failed_conditions':['preflight_or_environment_blocked'],
+                  'scenario_a':{'status':'blocked'},'scenario_b':{'status':'blocked'},'scenario_c':{'status':'blocked'},
+                  'secret_free':True}
+          path.write_text(json.dumps(report,indent=2,sort_keys=True)+'\n',encoding='utf-8'); path.chmod(0o600)
+          path.with_suffix('.md').write_text('# Phase 2.4.1 Gateway Recovery\n\n- Status: **BLOCKED**\n- Reason: workflow preflight or protected Environment did not start the recovery runner.\n',encoding='utf-8')
+          PY
+          fi
+      - name: Upload standalone Gateway offline recovery JSON and Markdown report
+        if: always() && inputs.run_gateway_cloud_offline_recovery_e2e
+        uses: actions/upload-artifact@v7
+        with:
+          name: gateway-offline-recovery-e2e-report-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/gateway-offline-recovery-report.json
+            ${{ runner.temp }}/gateway-offline-recovery-report.md
+          if-no-files-found: warn
+          retention-days: 14
       - name: Upload sanitized integration report
         if: always()
         uses: actions/upload-artifact@v7
@@ -394,6 +440,42 @@ jobs:
       - name: Report that cloud credentials were not exposed to normal CI
         if: always()
         run: echo "This job is workflow_dispatch-only and environment-gated. Push/PR CI never receives the Supabase secrets." >> "$GITHUB_STEP_SUMMARY"
+
+  offline-recovery-blocked-report:
+    needs: [local-regression, cloud-integration]
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.run_gateway_cloud_offline_recovery_e2e && (github.ref != 'refs/heads/main' || vars.ERPSON_CLOUD_TEST_ENABLED != 'true' || needs.local-regression.result != 'success') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Write sanitized blocked Phase 2.4.1 report
+        env:
+          ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT: ${{ runner.temp }}/gateway-offline-recovery-report.json
+          ERPSON_OFFLINE_RECOVERY_BLOCK_REASON: ${{ github.ref != 'refs/heads/main' && 'main_branch_only' || vars.ERPSON_CLOUD_TEST_ENABLED != 'true' && 'cloud_environment_disabled' || needs.local-regression.result != 'success' && 'local_regression_failed' || 'preflight_blocked' }}
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          path=Path(os.environ['ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT'])
+          path.parent.mkdir(parents=True, exist_ok=True)
+          reason=os.environ['ERPSON_OFFLINE_RECOVERY_BLOCK_REASON']
+          report={'test':'phase241_gateway_offline_recovery','status':'blocked','passed':False,
+                  'failure_category':reason,'failed_conditions':[reason],
+                  'scenario_a':{'status':'blocked'},'scenario_b':{'status':'blocked'},
+                  'scenario_c':{'status':'blocked'},'secret_free':True}
+          path.write_text(json.dumps(report,indent=2,sort_keys=True)+'\n',encoding='utf-8'); path.chmod(0o600)
+          md=path.with_suffix('.md')
+          md.write_text('# Phase 2.4.1 Gateway Recovery\n\n- Status: **BLOCKED**\n- Reason: `'+reason+'`\n',encoding='utf-8'); md.chmod(0o600)
+          PY
+      - name: Upload blocked Phase 2.4.1 report
+        uses: actions/upload-artifact@v7
+        with:
+          name: gateway-offline-recovery-blocked-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/gateway-offline-recovery-report.json
+            ${{ runner.temp }}/gateway-offline-recovery-report.md
+          if-no-files-found: error
+          retention-days: 14
 
   cloud-disabled:
     if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/arena/4f3d5417-erp-son' || github.ref == 'refs/heads/main') && vars.ERPSON_CLOUD_TEST_ENABLED != 'true' }}
