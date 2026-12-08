@@ -29,6 +29,7 @@ class ApiFaultAndDelayASGI:
         self.partial_ack_message_id = None
         self.response_delays: list[float] = []
         self.observed_delays: list[float] = []
+        self.response_summaries: list[dict] = []
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") != "http":
@@ -42,11 +43,35 @@ class ApiFaultAndDelayASGI:
                         "headers": [(b"content-type", b"application/json"),
                                     (b"content-length", str(len(body)).encode())]})
             await send({"type": "http.response.body", "body": body})
+            self.response_summaries.append({"status": 503, "result_statuses": []})
             return
         messages = []
         async def capture(message):
             messages.append(message)
         await self.app(scope, receive, capture)
+        response_start = next((item for item in messages if item.get("type") == "http.response.start"), {})
+        summary = {"status": int(response_start.get("status", 0)), "result_statuses": [], "error_categories": []}
+        for response_body in (item.get("body", b"") for item in messages if item.get("type") == "http.response.body"):
+            try:
+                response_json = json.loads(response_body)
+                allowed_statuses = {"inserted", "duplicate", "rejected", "retry"}
+                summary["result_statuses"] = [item.get("status") if item.get("status") in allowed_statuses else "other"
+                    for item in response_json.get("results", []) if isinstance(item, dict)]
+                allowed_categories = {"database_retry", "deadlock", "serialization_failure", "lock_timeout",
+                    "integrity_violation", "connection_failure", "postgres_connection_limit", "statement_timeout",
+                    "pool_timeout", "database_authentication_failure", "database_operational_error",
+                    "unexpected_application_error", "identity_mismatch", "source_not_allowed", "invalid_payload",
+                    "validation_rejected", "idempotency_conflict"}
+                detail = response_json.get("detail")
+                categories = [item.get("error_category") for item in response_json.get("results", [])
+                    if isinstance(item, dict) and item.get("error_category")]
+                if isinstance(detail, dict) and detail.get("error_category"):
+                    categories.append(detail.get("error_category"))
+                summary["error_categories"] = [value if value in allowed_categories else "other" for value in categories]
+                break
+            except (ValueError, TypeError):
+                continue
+        self.response_summaries.append(summary)
         delay = 0.0
         if path == "/api/telemetry/ingest/batch" and self.response_delays:
             delay = self.response_delays.pop(0)
@@ -261,7 +286,7 @@ def test_full_3500_gateway_backlog_with_live_sampling_and_restricted_postgres_ro
         stop_watch.set(); watcher.join(timeout=5)
     from cloud_gateway_backlog_e2e import _settle_api
     settlement = asyncio.run(_settle_api(ctx["api_url"], ctx["token"], run_id, timeout=30))
-    assert settlement["settled"] is True
+    assert settlement["settled"] is True, f"settlement_counts={settlement}; response_summaries={ctx['state'].response_summaries[-5:]}"
     generated_ids = result["sqlite"]["generated_ids"]
     assert generated_ids >= history_ids and len(generated_ids - history_ids) >= LIVE_MINIMUM_COUNT
     assert result["live_generation_window_seconds"] >= LIVE_WINDOW_SECONDS
@@ -360,7 +385,7 @@ def test_actual_gateway_sender_retries_same_id_partial_ack_and_latency_profiles(
             message_id = str(uuid4())
             store.enqueue(_payload(message_id, ctx["machine_ids"][0], ctx))
             start = time.perf_counter()
-            assert sender.send_lane_once("history") == 1
+            assert sender.send_lane_once("history") == 1, f"response={ctx['state'].response_summaries[-1:]} metrics={sender.metrics.totals_snapshot()}"
             assert time.perf_counter() - start >= delay_ms / 1000
             assert not store.contains(message_id)
         assert ctx["state"].observed_delays[-3:] == [.05, .15, .25]
@@ -372,18 +397,18 @@ def test_actual_gateway_sender_retries_same_id_partial_ack_and_latency_profiles(
         assert store.metrics()["pending"] == 1
         deadline = time.monotonic() + 3
         while not store.pending(1) and time.monotonic() < deadline: time.sleep(.05)
-        assert sender.send_lane_once("history") == 1 and not store.contains(transport_id)
+        assert sender.send_lane_once("history") == 1 and not store.contains(transport_id), f"response={ctx['state'].response_summaries[-1:]} metrics={sender.metrics.totals_snapshot()}"
 
         ids = [str(uuid4()), str(uuid4())]
         store.enqueue(_payload(ids[0], ctx["machine_ids"][0], ctx))
         store.enqueue(_payload(ids[1], ctx["machine_ids"][1], ctx))
         sender.batch_size = 2
         ctx["state"].partial_ack_message_id = ids[1]
-        assert sender.send_lane_once("history") == 1
+        assert sender.send_lane_once("history") == 1, f"response={ctx['state'].response_summaries[-1:]} metrics={sender.metrics.totals_snapshot()}"
         assert queue_snapshot(store_path)["outbound_ids"] == {ids[1]}
         deadline = time.monotonic() + 3
         while not store.pending(1) and time.monotonic() < deadline: time.sleep(.05)
-        assert sender.send_lane_once("history") == 1 and not store.contains(ids[1])
+        assert sender.send_lane_once("history") == 1 and not store.contains(ids[1]), f"response={ctx['state'].response_summaries[-1:]} metrics={sender.metrics.totals_snapshot()}"
         audit = store.audit_summary()
         assert audit["generated_ids"] >= set(ids) and audit["acknowledged_ids"] >= set(ids)
         assert audit["duplicate_count"] >= 1 and store.count() == 0
@@ -423,7 +448,8 @@ def test_late_older_gateway_history_keeps_newer_machine_snapshot(real_api_postgr
             assert snapshot is not None and snapshot.message_id == live_id
             assert db.get(TelemetryIngestionReceipt, old_id) is not None
         assert store.count() == 0
-        assert asyncio.run(_settle_api(ctx["api_url"], ctx["token"], run_id, timeout=10))["settled"]
+        settlement = asyncio.run(_settle_api(ctx["api_url"], ctx["token"], run_id, timeout=10))
+        assert settlement["settled"], f"settlement_counts={settlement}; response_summaries={ctx['state'].response_summaries[-5:]}"
     finally:
         sender.close(); store.close()
         ids = {live_id, old_id}
