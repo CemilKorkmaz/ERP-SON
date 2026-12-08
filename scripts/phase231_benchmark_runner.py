@@ -4,6 +4,7 @@ from __future__ import annotations
 import concurrent.futures
 import queue
 import random
+import re
 import threading
 import time
 from concurrent.futures import as_completed
@@ -17,6 +18,22 @@ SAFE_SERVER_ERROR_CATEGORIES = {"deadlock", "serialization_failure", "lock_timeo
     "integrity_violation", "connection_failure", "statement_timeout", "unexpected_application_error",
     "pool_timeout", "database_timeout", "database_retry", "idempotency_conflict",
     "identity_mismatch", "source_not_allowed", "invalid_payload", "validation_rejected"}
+SAFE_FAILURE_STAGES = {"gateway_authorization", "pool_checkout", "scope_validation", "machine_lookup",
+    "receipt_lookup", "advisory_lock", "snapshot_lock", "telemetry_insert", "receipt_insert",
+    "snapshot_upsert", "transaction_commit", "post_commit_fanout", "batch_persistence"}
+
+
+def safe_server_failure(source: dict) -> dict | None:
+    if not isinstance(source, dict):
+        return None
+    category = source.get("error_category")
+    if not isinstance(category, str) or category not in SAFE_SERVER_ERROR_CATEGORIES:
+        return None
+    stage = source.get("failure_stage")
+    sqlstate = source.get("sqlstate")
+    return {"error_category": category,
+        "failure_stage": stage if isinstance(stage, str) and stage in SAFE_FAILURE_STAGES else None,
+        "sqlstate": sqlstate.upper() if isinstance(sqlstate, str) and re.fullmatch(r"[0-9A-Za-z]{5}", sqlstate) else None}
 
 
 def percentile(values: list[float], fraction: float) -> float:
@@ -40,7 +57,8 @@ def _empty_batch_result(batch_index: int, rows: list[dict], failure_category: st
         "worker_unknown_ids": ids, "missing_ack_ids": set(), "retryable_error_ids": set(),
         "missing_ack_occurrences": 0, "retry_count": 0,
         "failed_attempt_count": 1, "transport_errors": {failure_category: 1},
-        "http_status_errors": {}, "server_failure_categories": {}, "retryable_server_errors": 0, "retry_delay_ms": 0.0,
+        "http_status_errors": {}, "server_failure_categories": {}, "server_failure_diagnostics": [],
+        "retryable_server_errors": 0, "retry_delay_ms": 0.0,
         "response_ms": [], "completion_ms": None, "server_metrics": {},
         "failure_categories": {failure_category: len(ids)}}
 
@@ -64,7 +82,8 @@ def send_batch_with_retry(client: httpx.Client, url: str, rows: list[dict], head
         "worker_unknown_ids": set(), "missing_ack_ids": set(), "retryable_error_ids": set(),
         "missing_ack_occurrences": 0, "retry_count": 0,
         "failed_attempt_count": 0, "transport_errors": {}, "http_status_errors": {},
-        "server_failure_categories": {}, "retryable_server_errors": 0, "retry_delay_ms": 0.0, "response_ms": [],
+        "server_failure_categories": {}, "server_failure_diagnostics": [],
+        "retryable_server_errors": 0, "retry_delay_ms": 0.0, "response_ms": [],
         "completion_ms": None, "server_metrics": {}, "failure_categories": {},
         "acknowledged_at_by_id": {}}
     started = time.perf_counter()
@@ -117,9 +136,10 @@ def send_batch_with_retry(client: httpx.Client, url: str, rows: list[dict], head
             if isinstance(error_body, dict):
                 detail = error_body.get("detail")
                 source = detail if isinstance(detail, dict) else error_body
-                category = source.get("error_category")
-                if isinstance(category, str) and category in SAFE_SERVER_ERROR_CATEGORIES:
-                    count(result["server_failure_categories"], category)
+                safe_failure = safe_server_failure(source)
+                if safe_failure is not None:
+                    count(result["server_failure_categories"], safe_failure["error_category"])
+                    result["server_failure_diagnostics"].append(safe_failure)
             result["failed_attempt_count"] += 1
             retryable = status_code in RETRYABLE_STATUS_CODES or 500 <= status_code <= 599
             current_ids = set(pending)
@@ -194,17 +214,20 @@ def send_batch_with_retry(client: httpx.Client, url: str, rows: list[dict], head
                     result["inserted_ids"].add(mid)
                 pending.pop(mid, None)
             elif outcome.get("status") == "retry":
-                category = outcome.get("error_category")
-                if isinstance(category, str) and category in SAFE_SERVER_ERROR_CATEGORIES:
-                    count(result["server_failure_categories"], category)
+                safe_failure = safe_server_failure(outcome)
+                if safe_failure is not None:
+                    count(result["server_failure_categories"], safe_failure["error_category"])
+                    result["server_failure_diagnostics"].append(safe_failure)
                 retry_ids.add(mid)
                 result["retryable_error_ids"].add(mid)
                 result["retryable_server_errors"] += 1
             else:
                 result["rejected_ids"].add(mid)
                 category = outcome.get("error_category")
-                if isinstance(category, str) and category in SAFE_SERVER_ERROR_CATEGORIES:
-                    count(result["server_failure_categories"], category)
+                safe_failure = safe_server_failure(outcome)
+                if safe_failure is not None:
+                    count(result["server_failure_categories"], safe_failure["error_category"])
+                    result["server_failure_diagnostics"].append(safe_failure)
                 category = category if isinstance(category, str) and category in SAFE_SERVER_ERROR_CATEGORIES else "application_rejected"
                 count(result["failure_categories"], category)
                 pending.pop(mid, None)
@@ -255,7 +278,8 @@ def _unsent_batch_result(batch_index: int, rows: list[dict], failure_category: s
         "worker_unknown_ids": set(), "missing_ack_ids": set(), "retryable_error_ids": set(),
         "unsent_ids": ids, "missing_ack_occurrences": 0, "retry_count": 0,
         "failed_attempt_count": 0, "transport_errors": {}, "http_status_errors": {},
-        "server_failure_categories": {}, "retryable_server_errors": 0, "retry_delay_ms": 0.0, "response_ms": [],
+        "server_failure_categories": {}, "server_failure_diagnostics": [],
+        "retryable_server_errors": 0, "retry_delay_ms": 0.0, "response_ms": [],
         "completion_ms": None, "server_metrics": {}, "failure_categories": {failure_category: len(ids)},
         "acknowledged_at_by_id": {}}
 
@@ -433,8 +457,9 @@ def aggregate_batch_results(results: list[dict]) -> dict:
     aggregate = {key: set() for key in set_keys}
     aggregate.update({"attempt_count": 0, "retry_count": 0, "failed_attempt_count": 0,
         "missing_ack_occurrences": 0, "retryable_server_errors": 0, "retry_delay_ms": 0.0,
-        "http_status_errors": {}, "server_failure_categories": {}, "transport_errors": {}, "failure_categories": {},
-        "response_ms": [], "completion_ms": [], "server_metrics": {}, "acknowledged_at_by_id": {}})
+        "http_status_errors": {}, "server_failure_categories": {}, "server_failure_diagnostics": [],
+        "transport_errors": {}, "failure_categories": {}, "response_ms": [], "completion_ms": [],
+        "server_metrics": {}, "acknowledged_at_by_id": {}})
     for result in results:
         for key in set_keys:
             aggregate[key].update(result.get(key, set()))
@@ -445,6 +470,7 @@ def aggregate_batch_results(results: list[dict]) -> dict:
         for key in ("http_status_errors", "server_failure_categories", "transport_errors", "failure_categories"):
             for name, value in result.get(key, {}).items():
                 aggregate[key][name] = aggregate[key].get(name, 0) + int(value)
+        aggregate["server_failure_diagnostics"].extend(result.get("server_failure_diagnostics", []))
         aggregate["response_ms"].extend(result.get("response_ms", []))
         aggregate["acknowledged_at_by_id"].update(result.get("acknowledged_at_by_id", {}))
         if result.get("completion_ms") is not None:
