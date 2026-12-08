@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import sys
 from datetime import datetime, timezone
@@ -109,3 +110,20 @@ def test_timing_aggregates_report_negative_cross_clock_stamps_without_clamping()
     assert report["stages"]["source_sample_to_gateway_receive_ms"]["count"] == 0
     assert report["clock_uncertainty_ms"] is None
     assert "private-clock-id" not in repr(report)
+
+
+def test_source_read_manifest_is_independent_valid_jsonl_before_enqueue(tmp_path):
+    manifest = tmp_path / "live-source-manifest.jsonl"
+    queue = StoreAndForward(str(tmp_path / "live-source.sqlite3"), audit_enabled=True)
+    try:
+        payload = {"message_id": "private-manifest-id", "machine_id": "private-machine",
+                   "timestamp": datetime.now(timezone.utc).isoformat()}
+        queue.source_read(payload, str(manifest))
+        records = [json.loads(line) for line in manifest.read_text().splitlines()]
+        assert len(records) == 1
+        assert records[0]["message_id"] == "private-manifest-id"
+        assert queue.count() == 0  # manifest witness precedes durable enqueue
+        queue.enqueue(payload)
+        assert queue.count() == 1
+    finally:
+        queue.close()

@@ -69,7 +69,7 @@ class StoreAndForward:
                     "machine_id": str(payload.get("machine_id") or ""),
                     "source_timestamp": str(payload.get("timestamp") or ""),
                     "source_read_at": datetime.now(timezone.utc).isoformat()},
-                    sort_keys=True, separators=(",", ":"), allow_nan=False).encode() + b"\\n"
+                    sort_keys=True, separators=(",", ":"), allow_nan=False).encode() + b"\n"
                 descriptor = os.open(manifest, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 try:
                     os.write(descriptor, encoded)
