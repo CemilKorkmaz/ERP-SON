@@ -92,6 +92,15 @@ def test_report_allowlists_optional_opcua_e2e_and_reports_scoped_cleanup(tmp_pat
         "duplicate_count": 0, "duplicate_enqueue_count": 0, "lost_unaccounted_messages": 0,
         "telemetry_count": 9, "receipt_count": 9, "machine_count": 3, "source_opcua_only": True,
         "message_id_integrity": True, "e2e_passed": True, "failed_conditions": [],
+        "shutdown_parent_budget_seconds": 51.0,
+        "shutdown_failure_stage": "opcua_disconnected",
+        "opcua_disconnect_fallback": False,
+        "shutdown_stages": {
+            "signal_received": {"completed": True, "elapsed_seconds": 0.0, "duration_seconds": 0.0},
+            "opcua_disconnected": {"completed": False, "elapsed_seconds": 2.5, "duration_seconds": 2.5,
+                                   "secret": "DO_NOT_LEAK_STAGE"},
+            "attacker_controlled": {"credential": "DO_NOT_LEAK_STAGE"},
+        },
         "gateway_sqlite_queue_start": 0,
         "gateway_sqlite_queue_end": 0, "gateway_sqlite_error_queue_end": 0,
         "gateway_sqlite_blocked_end": 0, "opcua_to_db_persist_ms_p50": 12.0,
@@ -108,7 +117,7 @@ def test_report_allowlists_optional_opcua_e2e_and_reports_scoped_cleanup(tmp_pat
     assert result.returncode == 0
     rendered = (output / "cloud-integration-report.json").read_text()
     markdown = (output / "cloud-integration-report.md").read_text()
-    for forbidden in ("SECRET_NOT_LOGGED", "JWT_NOT_LOGGED", "RAW_ID_NOT_LOGGED", "postgresql://"):
+    for forbidden in ("SECRET_NOT_LOGGED", "JWT_NOT_LOGGED", "RAW_ID_NOT_LOGGED", "postgresql://", "DO_NOT_LEAK_STAGE", "attacker_controlled"):
         assert forbidden not in rendered
         assert forbidden not in markdown
     report = json.loads(rendered)
@@ -125,6 +134,11 @@ def test_report_allowlists_optional_opcua_e2e_and_reports_scoped_cleanup(tmp_pat
     assert report["metrics"]["ending_queue_count"] == 0
     assert report["metrics"]["api_ack_latency_ms_p95"] is None
     assert report["metrics"]["opcua_to_db_persist_latency_ms_p95"] == 25.0
+    assert report["metrics"]["shutdown_stages"]["signal_received"]["completed"] is True
+    assert report["metrics"]["shutdown_stages"]["opcua_disconnected"]["elapsed_seconds"] == 2.5
+    assert "attacker_controlled" not in report["metrics"]["shutdown_stages"]
+    assert report["metrics"]["shutdown_failure_stage"] == "opcua_disconnected"
+    assert report["metrics"]["shutdown_parent_budget_seconds"] == 51.0
 
 
 def test_ci_benchmark_profile_is_distinct_from_mac_fixture():

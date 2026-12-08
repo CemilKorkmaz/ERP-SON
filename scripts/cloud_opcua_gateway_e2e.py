@@ -25,10 +25,17 @@ if str(ROOT) not in sys.path:
 
 from backend.scripts.cloud_ci_roles import (GATEWAY, MACHINES, PROJECT_REF, TENANT_A, FACTORY)
 
+SHUTDOWN_STAGE_KEYS = (
+    "signal_received", "collector_stopped", "drain_started", "drain_finished",
+    "sender_workers_stopped", "heartbeat_stopped", "opcua_disconnected", "http_client_closed",
+    "sqlite_closed", "main_coroutine_finished", "asyncio_run_shutdown_started",
+    "default_executor_shutdown", "process_exited",
+)
 REPORT_KEYS = (
     "test", "project_ref", "duration_seconds", "simulator_started", "gateway_started",
     "fastapi_ready", "gateway_process_exit_zero", "gateway_exit_code", "shutdown_reason",
-    "shutdown_duration_seconds", "queue_drain_duration_seconds", "total_generated_messages",
+    "shutdown_duration_seconds", "queue_drain_duration_seconds", "shutdown_parent_budget_seconds",
+    "shutdown_stages", "shutdown_failure_stage", "opcua_disconnect_fallback", "total_generated_messages",
     "unique_telemetry_ids", "unique_receipt_ids", "acknowledged_messages", "pending_messages",
     "in_flight_messages", "in_flight_messages_at_shutdown", "retry_count", "duplicate_count", "duplicate_enqueue_count",
     "lost_unaccounted_messages", "telemetry_count", "receipt_count", "machine_count",
@@ -43,6 +50,33 @@ def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def shutdown_budget(config: dict) -> float:
+    """Collector deadline + queue-drain budget + one bounded HTTP request + small close margin."""
+    collector = float(config.get("shutdown_collector_timeout_seconds", 12))
+    drain = float(config.get("shutdown_drain_timeout_seconds", 20))
+    request = sum(float(config.get(key, default)) for key, default in (
+        ("http_connect_timeout_seconds", 2), ("http_read_timeout_seconds", 5),
+        ("http_write_timeout_seconds", 5), ("http_pool_timeout_seconds", 2)))
+    return round(collector + drain + request + 5, 3)
+
+
+def sanitized_shutdown_stages(raw: object) -> dict:
+    """Keep only the fixed stage names and boolean/numeric timing fields."""
+    raw = raw if isinstance(raw, dict) else {}
+    result = {}
+    for stage in SHUTDOWN_STAGE_KEYS:
+        item = raw.get(stage, {})
+        item = item if isinstance(item, dict) else {}
+        elapsed = item.get("elapsed_seconds")
+        duration = item.get("duration_seconds")
+        result[stage] = {
+            "completed": item.get("completed") is True,
+            "elapsed_seconds": elapsed if isinstance(elapsed, (int, float)) else None,
+            "duration_seconds": duration if isinstance(duration, (int, float)) else None,
+        }
+    return result
 
 
 def percentile(values: list[float], fraction: float) -> float | None:
@@ -86,6 +120,8 @@ def gateway_config(endpoint: str, sqlite_path: Path, config_path: Path) -> None:
         "reconnect_max_seconds": 3,
         "sqlite_path": str(sqlite_path),
         "e2e_audit_enabled": True,
+        "opcua_disconnect_timeout_seconds": 4,
+        "shutdown_collector_timeout_seconds": 12,
         "shutdown_drain_timeout_seconds": 20,
         "shutdown_status_path": str(sqlite_path.with_suffix(".shutdown.json")),
         "machines": machines,
@@ -142,6 +178,9 @@ async def exercise_path(report: dict, cleanup, token: str, tmp: Path) -> None:
     config_path = tmp / "ci-gateway.json"
     status_path = sqlite_path.with_suffix(".shutdown.json")
     gateway_config(endpoint, sqlite_path, config_path)
+    gateway_config_values = json.loads(config_path.read_text(encoding="utf-8"))
+    parent_shutdown_budget = shutdown_budget(gateway_config_values)
+    report["shutdown_parent_budget_seconds"] = parent_shutdown_budget
     async with httpx.AsyncClient(timeout=3) as client:
         response = await client.get("http://127.0.0.1:8000/ready")
         response.raise_for_status()
@@ -224,7 +263,7 @@ async def exercise_path(report: dict, cleanup, token: str, tmp: Path) -> None:
             shutdown_requested_at = time.monotonic()
             proc.send_signal(signal.SIGTERM)
             try:
-                proc.wait(timeout=38)  # 20s queue-drain budget + bounded HTTP request timeout margin
+                proc.wait(timeout=parent_shutdown_budget)
             except subprocess.TimeoutExpired:
                 report["_forced_termination"] = True
                 proc.kill()
@@ -235,20 +274,41 @@ async def exercise_path(report: dict, cleanup, token: str, tmp: Path) -> None:
             report["_observed_shutdown_duration_seconds"] = round(time.monotonic() - shutdown_requested_at, 3)
         gateway_log.close()
 
+        status = {}
         if status_path.is_file():
             try:
                 status = json.loads(status_path.read_text(encoding="utf-8"))
-                report["shutdown_reason"] = status.get("shutdown_reason")
-                report["shutdown_duration_seconds"] = status.get("shutdown_duration_seconds")
-                report["queue_drain_duration_seconds"] = status.get("queue_drain_duration_seconds")
-                report["gateway_sqlite_queue_start"] = status.get("queue_start")
             except (OSError, ValueError):
-                report["shutdown_reason"] = "status_unavailable"
-        elif report.get("_forced_termination"):
-            report["shutdown_reason"] = "forced_termination"
-        else:
-            report["shutdown_reason"] = "status_unavailable"
-            report["shutdown_duration_seconds"] = report.get("_observed_shutdown_duration_seconds")
+                status = {}
+        observed = report.get("_observed_shutdown_duration_seconds")
+        elapsed = observed if isinstance(observed, (int, float)) else None
+        stage_map = sanitized_shutdown_stages(status.get("shutdown_stages"))
+        stage_map["process_exited"] = {
+            "completed": proc is not None and proc.poll() is not None,
+            "elapsed_seconds": elapsed,
+            "duration_seconds": 0.0 if proc is not None and proc.poll() is not None else None,
+        }
+        status["shutdown_stages"] = stage_map
+        status["gateway_exit_code"] = report["gateway_exit_code"]
+        status["shutdown_stages"] = stage_map
+        try:
+            temp_status = status_path.with_suffix(status_path.suffix + ".parent.tmp")
+            temp_status.write_text(json.dumps(status, sort_keys=True), encoding="utf-8")
+            temp_status.chmod(0o600)
+            temp_status.replace(status_path)
+        except OSError:
+            pass
+        report["shutdown_stages"] = stage_map
+        failure_stage = status.get("shutdown_failure_stage")
+        if report.get("_forced_termination") and failure_stage not in SHUTDOWN_STAGE_KEYS:
+            failure_stage = next((name for name in SHUTDOWN_STAGE_KEYS
+                                  if name != "process_exited" and not stage_map[name]["completed"]), None)
+        report["shutdown_failure_stage"] = failure_stage if failure_stage in SHUTDOWN_STAGE_KEYS else None
+        report["opcua_disconnect_fallback"] = status.get("opcua_disconnect_fallback") is True
+        report["shutdown_reason"] = "forced_termination" if report.get("_forced_termination") else status.get("shutdown_reason", "status_unavailable")
+        report["shutdown_duration_seconds"] = status.get("shutdown_duration_seconds")
+        report["queue_drain_duration_seconds"] = status.get("queue_drain_duration_seconds")
+        report["gateway_sqlite_queue_start"] = status.get("queue_start", 0)
 
         if engine is not None:
             # Inventory after the gateway exits but before the scoped compensating cleanup.
@@ -318,6 +378,14 @@ async def exercise_path(report: dict, cleanup, token: str, tmp: Path) -> None:
     if not production_stopped: failed_conditions.append("producer_not_quiesced")
     if report.get("_forced_termination"): failed_conditions.append("gateway_shutdown_timeout_forced")
     if not report["gateway_process_exit_zero"]: failed_conditions.append("gateway_process_exit_nonzero")
+    if report.get("shutdown_reason") != "signal_sigterm": failed_conditions.append("shutdown_signal_not_recorded")
+    if not isinstance(report.get("shutdown_duration_seconds"), (int, float)):
+        failed_conditions.append("shutdown_duration_unmeasured")
+    if not isinstance(report.get("queue_drain_duration_seconds"), (int, float)):
+        failed_conditions.append("queue_drain_duration_unmeasured")
+    if not all(report["shutdown_stages"].get(name, {}).get("completed") is True
+               for name in SHUTDOWN_STAGE_KEYS):
+        failed_conditions.append("shutdown_stage_incomplete")
     if not machines_seen == set(MACHINES): failed_conditions.append("machine_coverage_mismatch")
     if not report["source_opcua_only"]: failed_conditions.append("source_or_payload_mismatch")
     if not report["message_id_integrity"]: failed_conditions.append("generated_persisted_receipt_ack_id_mismatch")
@@ -349,6 +417,10 @@ def main() -> int:
         "shutdown_reason": None,
         "shutdown_duration_seconds": None,
         "queue_drain_duration_seconds": None,
+        "shutdown_parent_budget_seconds": None,
+        "shutdown_stages": sanitized_shutdown_stages({}),
+        "shutdown_failure_stage": None,
+        "opcua_disconnect_fallback": False,
         "total_generated_messages": 0,
         "unique_telemetry_ids": 0,
         "unique_receipt_ids": 0,

@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 import httpx
+from gateway.shutdown_progress import ShutdownProgress
 
 class StoreAndForward:
     """Durable SQLite queue with additive migration, latest-per-machine live lane and leases."""
@@ -283,7 +284,7 @@ class MqttDelivery:
 
 class GatewayMetrics:
     def __init__(self):
-        self.lock=threading.Lock(); self.counts={}; self.totals={}; self.samples={}; self.last_read_at=None; self.last_report=None; self.last_pending=None; self.opcua_connected=False
+        self.lock=threading.Lock(); self.counts={}; self.totals={}; self.samples={}; self.last_read_at=None; self.last_report=None; self.last_pending=None; self.opcua_connected=False; self.opcua_disconnect_fallback=False
     def increment(self,key:str,n:int=1):
         with self.lock:
             self.counts[key]=self.counts.get(key,0)+n;self.totals[key]=self.totals.get(key,0)+n
@@ -434,56 +435,96 @@ class HttpDelivery:
 
     def close(self):self.client.close()
 
-async def poll_opcua(config: dict[str, Any], store: StoreAndForward, metrics: GatewayMetrics | None = None) -> None:
-    """Read configured nodes and retry endpoint connections without dropping queued data."""
+async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
+                     metrics: GatewayMetrics | None = None,
+                     stop_event=None) -> None:
+    """Poll OPC UA until quiesced, then close the client with an explicit finite timeout."""
     import asyncio
     from asyncua import Client
     endpoint = config["endpoint"]
     tenant_id, factory_id, gateway_id = config["tenant_id"], config["factory_id"], config["gateway_id"]
     interval = float(config.get("poll_interval_seconds", 2))
+    disconnect_timeout = float(config.get("opcua_disconnect_timeout_seconds", 5))
     reconnect_attempt = 0
-    while True:
+
+    def stopping() -> bool:
+        return stop_event is not None and stop_event.is_set()
+
+    async def sleep_or_stop(seconds: float) -> None:
+        if stop_event is None:
+            await asyncio.sleep(seconds)
+            return
         try:
-            async with Client(url=endpoint, timeout=float(config.get("timeout_seconds", 5))) as client:
-                reconnect_attempt = 0
-                if metrics: metrics.opcua_connected = True
-                while True:
-                    poll_started = time.perf_counter()
-                    for machine in config["machines"]:
-                        values, source_ts, quality = {}, None, "GOOD"
-                        for tag in machine["tags"]:
-                            try:
-                                dv = await client.get_node(tag["node_id"]).read_data_value()
-                                values[tag["name"]] = dv.Value.Value
-                                if dv.SourceTimestamp:
-                                    stamp = dv.SourceTimestamp.astimezone(timezone.utc)
-                                    source_ts = max(source_ts, stamp) if source_ts else stamp
-                                if not dv.StatusCode.is_good(): quality = "UNCERTAIN"
-                            except Exception:
-                                if metrics: metrics.increment("opcua_read_error")
-                                quality = "BAD"
-                        if values:
-                            if values.get("sensor_quality") == "BAD": quality = "BAD"
-                            elif values.get("sensor_quality") == "UNCERTAIN" and quality == "GOOD": quality = "UNCERTAIN"
-                            store.enqueue({"schema_version": 1, "message_id": str(uuid.uuid4()),
-                                "tenant_id": tenant_id, "factory_id": factory_id, "gateway_id": gateway_id,
-                                "machine_id": machine["machine_id"], "timestamp": (source_ts or datetime.now(timezone.utc)).isoformat(),
-                                "gateway_received_at": datetime.now(timezone.utc).isoformat(),
-                                "source": "simulation" if config.get("source") == "simulation" else "opcua",
-                                "values": values, "quality": quality})
-                            if metrics: metrics.increment("new"); metrics.mark_read()
-                    if metrics: metrics.observe("poll_ms",(time.perf_counter()-poll_started)*1000)
-                    await asyncio.sleep(interval)
+            await asyncio.wait_for(stop_event.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            pass
+
+    while not stopping():
+        client = Client(url=endpoint, timeout=float(config.get("timeout_seconds", 5)))
+        connected = False
+        try:
+            await client.connect()
+            connected = True
+            reconnect_attempt = 0
+            if metrics: metrics.opcua_connected = True
+            while not stopping():
+                poll_started = time.perf_counter()
+                for machine in config["machines"]:
+                    if stopping(): break
+                    values, source_ts, quality = {}, None, "GOOD"
+                    for tag in machine["tags"]:
+                        if stopping(): break
+                        try:
+                            dv = await client.get_node(tag["node_id"]).read_data_value()
+                            values[tag["name"]] = dv.Value.Value
+                            if dv.SourceTimestamp:
+                                stamp = dv.SourceTimestamp.astimezone(timezone.utc)
+                                source_ts = max(source_ts, stamp) if source_ts else stamp
+                            if not dv.StatusCode.is_good(): quality = "UNCERTAIN"
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            if metrics: metrics.increment("opcua_read_error")
+                            quality = "BAD"
+                    if values:
+                        if values.get("sensor_quality") == "BAD": quality = "BAD"
+                        elif values.get("sensor_quality") == "UNCERTAIN" and quality == "GOOD": quality = "UNCERTAIN"
+                        store.enqueue({"schema_version": 1, "message_id": str(uuid.uuid4()),
+                            "tenant_id": tenant_id, "factory_id": factory_id, "gateway_id": gateway_id,
+                            "machine_id": machine["machine_id"], "timestamp": (source_ts or datetime.now(timezone.utc)).isoformat(),
+                            "gateway_received_at": datetime.now(timezone.utc).isoformat(),
+                            "source": "simulation" if config.get("source") == "simulation" else "opcua",
+                            "values": values, "quality": quality})
+                        if metrics: metrics.increment("new"); metrics.mark_read()
+                if metrics: metrics.observe("poll_ms", (time.perf_counter()-poll_started)*1000)
+                if stopping(): break
+                await sleep_or_stop(interval)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if stopping(): break
             if metrics: metrics.opcua_connected = False; metrics.increment("opcua_reconnect")
             reconnect_attempt += 1
             base = float(config.get("reconnect_delay_seconds", 1))
             delay = min(float(config.get("reconnect_max_seconds", 60)), base * (2 ** min(reconnect_attempt - 1, 8)))
             jittered = min(float(config.get("reconnect_max_seconds", 60)), delay * (0.8 + (uuid.uuid4().int % 4000) / 10000))
             print(f"OPC UA unavailable ({type(exc).__name__}); retry in {jittered:.1f}s")
-            await asyncio.sleep(jittered)
+            await sleep_or_stop(jittered)
+        finally:
+            if connected:
+                try:
+                    await asyncio.wait_for(client.disconnect(), timeout=disconnect_timeout)
+                except asyncio.TimeoutError:
+                    # Closing the socket is the bounded fallback; queued telemetry remains intact.
+                    client.disconnect_socket()
+                    if metrics: metrics.opcua_disconnect_fallback = True
+                except asyncio.CancelledError:
+                    client.disconnect_socket()
+                    raise
+                except Exception:
+                    client.disconnect_socket()
+                    if metrics: metrics.opcua_disconnect_fallback = True
+            if metrics: metrics.opcua_connected = False
 
 
 def run_http_gateway(config_path: str) -> None:
@@ -491,6 +532,7 @@ def run_http_gateway(config_path: str) -> None:
     logging.basicConfig(level=getattr(logging,str(os.getenv("GATEWAY_LOG_LEVEL","INFO")).upper(),logging.INFO),
         format="%(asctime)s %(levelname)s %(message)s",stream=sys.stdout,force=True)
     config=json.loads(Path(config_path).read_text(encoding="utf-8"));transport=config.get("transport","mqtt")
+    progress=ShutdownProgress(config.get("shutdown_status_path"))
     token=None
     if transport!="mqtt":
         token=os.getenv("GATEWAY_TOKEN")
@@ -518,16 +560,28 @@ def run_http_gateway(config_path: str) -> None:
 
     async def run():
         import signal
-        stop_event=asyncio.Event();collector_stopped=asyncio.Event();worker_tasks=[]
+        stop_event=asyncio.Event();collector_stopped=asyncio.Event()
+        sender_tasks=[];background_tasks=[];heartbeat_task=None;report_task=None
         shutdown_reason={"value":"normal_exit"};shutdown_started={"at":None}
         drain_timeout=float(config.get("shutdown_drain_timeout_seconds",20))
+        collector_timeout=float(config.get("shutdown_collector_timeout_seconds",12))
+        disconnect_timeout=float(config.get("opcua_disconnect_timeout_seconds",5))
+        ua_request_timeout=float(config.get("timeout_seconds",5))
+        if not 0.1 <= disconnect_timeout <= 30:
+            raise ValueError("opcua_disconnect_timeout_seconds must be between 0.1 and 30")
+        if collector_timeout < ua_request_timeout + disconnect_timeout + 1:
+            raise ValueError("shutdown_collector_timeout_seconds must cover one OPC UA request and disconnect")
         if not 0 <= drain_timeout <= 300:
             raise ValueError("shutdown_drain_timeout_seconds must be between 0 and 300")
+        if not 1 <= collector_timeout <= 60:
+            raise ValueError("shutdown_collector_timeout_seconds must be between 1 and 60")
         def request_stop(sig=None):
             if shutdown_started["at"] is None:
                 shutdown_started["at"]=time.monotonic()
             if sig is not None:
                 shutdown_reason["value"]=f"signal_{sig.name.lower()}"
+                progress.update(shutdown_reason=shutdown_reason["value"])
+                progress.complete("signal_received")
             stop_event.set()
         async def sleep_or_stop(seconds:float):
             try:await asyncio.wait_for(stop_event.wait(),timeout=seconds)
@@ -579,52 +633,92 @@ def run_http_gateway(config_path: str) -> None:
                 if stop_event.is_set():await asyncio.sleep(.25)
                 else:await sleep_or_stop(float(config.get("flush_interval_seconds",1)))
         drain_deadline={"at":float("inf")}
-        collector=asyncio.create_task(poll_opcua(config,store,stats),name="opcua-collector")
-        if transport=="mqtt":worker_tasks.append(asyncio.create_task(mqtt_sender(),name="mqtt-sender"))
+        collector=asyncio.create_task(poll_opcua(config,store,stats,stop_event),name="opcua-collector")
+        if transport=="mqtt":sender_tasks.append(asyncio.create_task(mqtt_sender(),name="mqtt-sender"))
         else:
             history_workers=max(1,delivery.max_concurrency-1)
-            worker_tasks.append(asyncio.create_task(sender("live"),name="live-telemetry-sender"))
-            worker_tasks.extend(asyncio.create_task(sender("history"),name=f"history-batch-sender-{i}") for i in range(history_workers))
-            worker_tasks.append(asyncio.create_task(heartbeat_loop(),name="gateway-heartbeat"))
-            worker_tasks.append(asyncio.create_task(report_loop(),name="gateway-metrics"))
+            sender_tasks.append(asyncio.create_task(sender("live"),name="live-telemetry-sender"))
+            sender_tasks.extend(asyncio.create_task(sender("history"),name=f"history-batch-sender-{i}") for i in range(history_workers))
+            heartbeat_task=asyncio.create_task(heartbeat_loop(),name="gateway-heartbeat")
+            report_task=asyncio.create_task(report_loop(),name="gateway-metrics")
+            background_tasks.extend((heartbeat_task,report_task))
         try:
             await stop_event.wait()
         finally:
             request_stop()
-            collector.cancel()
-            await asyncio.gather(collector,return_exceptions=True)
-            # Collector is now quiescent: no further SQLite enqueue can race the drain.
+            progress.begin("main_coroutine_finished")
+            # Signal the poller cooperatively; it finishes the current bounded UA read and
+            # performs a separately timed disconnect instead of being cancelled inside __aexit__.
+            progress.begin("collector_stopped")
+            progress.begin("opcua_disconnected")
+            try:
+                await asyncio.wait_for(asyncio.shield(collector), timeout=collector_timeout)
+            except asyncio.TimeoutError:
+                # Bounded fallback: cancel only after the cooperative stop deadline expires.
+                collector.cancel()
+                await asyncio.gather(collector,return_exceptions=True)
             collector_stopped.set()
+            progress.complete("collector_stopped")
+            progress.complete("opcua_disconnected")
+            progress.update(opcua_disconnect_fallback=bool(stats.opcua_disconnect_fallback))
+
             drain_started=time.monotonic()
-            queue_at_drain={"start":store.count()}
+            queue_start=store.count()
             store.prepare_shutdown_drain()
             drain_deadline["at"]=drain_started+drain_timeout
-            # Let currently leased HTTP requests finish and allow retryable queue rows to be
-            # delivered until the finite deadline; error-blocked rows remain durable.
-            await asyncio.gather(*worker_tasks,return_exceptions=True)
+            progress.update(queue_start=queue_start)
+            progress.begin("drain_started")
+            progress.complete("drain_started")
+            sender_future=asyncio.gather(*sender_tasks,return_exceptions=True)
+            background_future=asyncio.gather(*background_tasks,return_exceptions=True)
+            progress.begin("drain_finished")
+            progress.begin("sender_workers_stopped")
+            progress.begin("heartbeat_stopped")
+            await sender_future
+            # If workers stop early with durable rows still pending, preserve the full configured
+            # drain window before declaring failure; this is bounded by drain_deadline.
+            if store.count() and time.monotonic() < drain_deadline["at"]:
+                await asyncio.sleep(drain_deadline["at"] - time.monotonic())
+            progress.complete("drain_finished")
+            progress.complete("sender_workers_stopped")
+            await background_future
+            progress.complete("heartbeat_stopped")
+
             shutdown_duration=time.monotonic()-(shutdown_started["at"] or time.monotonic())
             queue=store.metrics()
             drain_duration=time.monotonic()-drain_started
             status={"shutdown_reason":shutdown_reason["value"],"shutdown_duration_seconds":round(shutdown_duration,3),
-                "queue_drain_duration_seconds":round(drain_duration,3),"queue_start":queue_at_drain["start"],
+                "queue_drain_duration_seconds":round(drain_duration,3),"queue_start":queue_start,
                 "queue_end":queue["pending"],"in_flight_end":queue["in_flight"],
                 "error_queue_end":queue["error_queue"],"blocked_end":queue["blocked_pending"],
                 "drain_timed_out":bool(queue["pending"] and time.monotonic()>=drain_deadline["at"])}
+            progress.update(**status)
             logging.info("gateway_shutdown reason=%s shutdown_duration_s=%.3f queue_drain_duration_s=%.3f queue_start=%d queue_end=%d in_flight=%d error_queue=%d blocked=%d drain_timed_out=%s",
                 status["shutdown_reason"],status["shutdown_duration_seconds"],status["queue_drain_duration_seconds"],
                 status["queue_start"],queue["pending"],queue["in_flight"],queue["error_queue"],queue["blocked_pending"],status["drain_timed_out"])
-            status_path=config.get("shutdown_status_path")
-            if status_path:
-                try:
-                    target=Path(status_path);target.parent.mkdir(parents=True,exist_ok=True)
-                    temp_target=target.with_suffix(target.suffix+".tmp")
-                    temp_target.write_text(json.dumps(status,sort_keys=True),encoding="utf-8")
-                    temp_target.chmod(0o600);temp_target.replace(target)
-                except Exception as exc:
-                    logging.error("gateway_shutdown_status_write_failed category=%s",type(exc).__name__)
-            if hasattr(delivery,"close"):delivery.close()
-            store.close()
-    asyncio.run(run())
+            try:
+                progress.begin("http_client_closed")
+                if hasattr(delivery,"close"):
+                    delivery.close()
+                progress.complete("http_client_closed")
+            finally:
+                progress.begin("sqlite_closed")
+                store.close()
+                progress.complete("sqlite_closed")
+            progress.update(shutdown_duration_seconds=round(time.monotonic()-(shutdown_started["at"] or time.monotonic()),3))
+            progress.complete("main_coroutine_finished")
+    async def run_managed():
+        try:
+            await run()
+        finally:
+            # asyncio.run begins async-generator/task cleanup after this wrapper returns.
+            progress.begin("asyncio_run_shutdown_started")
+
+    asyncio.run(run_managed())
+    # asyncio.run returns only after async generators and the default executor have shut down.
+    progress.complete("asyncio_run_shutdown_started")
+    progress.complete("default_executor_shutdown")
+
 
 if __name__ == "__main__":
     import argparse
