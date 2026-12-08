@@ -172,7 +172,7 @@ class StoreAndForward:
         with self.lock:
             self.db.execute("BEGIN IMMEDIATE")
             try:
-                rows=self.db.execute("SELECT message_id,payload FROM outbound WHERE lane=? AND error_blocked=0 AND retry_after<=? AND (lease_owner IS NULL OR lease_until<=?) ORDER BY created_at LIMIT ?",(lane,now,now,limit)).fetchall()
+                rows=self.db.execute("SELECT message_id,payload FROM outbound WHERE lane=? AND error_blocked=0 AND retry_after<=? AND (lease_owner IS NULL OR lease_until<=?) ORDER BY created_at,message_id LIMIT ?",(lane,now,now,limit)).fetchall()
                 claimed=[]
                 for mid,raw in rows:
                     cur=self.db.execute("UPDATE outbound SET lease_owner=?,lease_until=? WHERE message_id=? AND (lease_owner IS NULL OR lease_until<=?)",(worker_id,now+lease_seconds,mid,now))
@@ -388,6 +388,38 @@ class HttpDelivery:
             write=write_timeout or timeout,pool=pool_timeout),limits=limits)
         self.lease_seconds=max(45.0,connect_timeout+(read_timeout or timeout)+(write_timeout or timeout)+pool_timeout+10)
         self.metrics=GatewayMetrics()
+        # Live batches may be sent concurrently, but response completion/ACK must remain in
+        # the same FIFO order as their claims so a fast newer response cannot overtake old work.
+        self._live_claim_lock=threading.Lock()
+        self._live_ack_condition=threading.Condition()
+        self._live_ack_tickets=[]
+
+    def _claim_lane_batch(self,lane:str,limit:int,owner:str):
+        if lane!="live":
+            return self.store.claim(lane,limit,owner,self.lease_seconds),None
+        with self._live_claim_lock:
+            batch=self.store.claim(lane,limit,owner,self.lease_seconds)
+            if not batch:return batch,None
+            with self.store.lock:
+                row=self.store.db.execute("SELECT created_at FROM outbound WHERE message_id=?",(batch[0][0],)).fetchone()
+            ticket=(row[0] if row else "",batch[0][0])
+            with self._live_ack_condition:
+                self._live_ack_tickets.append(ticket)
+                self._live_ack_tickets.sort()
+            return batch,ticket
+
+    def _wait_live_ack_turn(self,ticket):
+        if ticket is None:return
+        with self._live_ack_condition:
+            while ticket in self._live_ack_tickets and self._live_ack_tickets[0]!=ticket:
+                self._live_ack_condition.wait()
+
+    def _finish_live_ack_turn(self,ticket):
+        if ticket is None:return
+        with self._live_ack_condition:
+            if ticket in self._live_ack_tickets:
+                self._live_ack_tickets.remove(ticket)
+            self._live_ack_condition.notify_all()
 
     def heartbeat(self,metrics:dict[str,Any])->bool:
         if not all(self.identity.get(k) for k in ("tenant_id","factory_id","gateway_id")):return False
@@ -411,15 +443,16 @@ class HttpDelivery:
 
     def send_lane_once(self,lane:str,worker_id:str|None=None)->int:
         owner=worker_id or f"{self.worker_id}:{lane}:{uuid.uuid4().hex[:8]}"
-        batch=self.store.claim(lane,self.batch_size,owner,self.lease_seconds)
+        batch,ticket=self._claim_lane_batch(lane,self.batch_size,owner)
         if not batch:return 0
-        request_start=time.perf_counter();self.metrics.increment("http_request")
-        if self.store.audit_enabled:
-            with self.store.lock:
-                for message_id, _payload in batch:
-                    self.store._audit_locked("http_request_started", message_id)
-                self.store.db.commit()
+        request_start=time.perf_counter()
         try:
+            self.metrics.increment("http_request")
+            if self.store.audit_enabled:
+                with self.store.lock:
+                    for message_id, _payload in batch:
+                        self.store._audit_locked("http_request_started", message_id)
+                    self.store.db.commit()
             headers={"X-Gateway-Token":self.token}
             if self.run_id:
                 headers["X-Benchmark-Run-Id"]=self.run_id
@@ -431,6 +464,7 @@ class HttpDelivery:
                     for message_id, _payload in batch:
                         self.store._audit_locked("http_response_received", message_id)
                     self.store.db.commit()
+            self._wait_live_ack_turn(ticket)
             if response.status_code>=400:
                 self.metrics.increment("http_error")
                 permanent=response.status_code in (400,401,403,404,413,422)
@@ -494,18 +528,23 @@ class HttpDelivery:
                 perf.get("persistence_ms",0),perf.get("db_execute_ms",0),perf.get("db_transaction_ms",0),perf.get("sql_statements","n/a"))
             return acked
         except httpx.TimeoutException:
+            self._wait_live_ack_turn(ticket)
             self.metrics.increment("http_error");self.metrics.increment("timeout");self.metrics.increment("retry",len(batch))
             for mid,_ in batch:self.store.failed(mid,"timeout",worker_id=owner)
             logging.warning("gateway_batch_retry lane=%s category=timeout batch_size=%d",lane,len(batch));return 0
         except httpx.HTTPStatusError as exc:
+            self._wait_live_ack_turn(ticket)
             self.metrics.increment("http_error")
             permanent=exc.response.status_code in (400,401,403,404,413,422)
             for mid,_ in batch:self.store.failed(mid,f"http_{exc.response.status_code}",permanent=permanent,worker_id=owner)
             self.metrics.increment("rejected" if permanent else "retry",len(batch));return 0
         except Exception as exc:
+            self._wait_live_ack_turn(ticket)
             self.metrics.increment("http_error")
             for mid,_ in batch:self.store.failed(mid,type(exc).__name__,worker_id=owner)
             self.metrics.increment("retry",len(batch));logging.error("gateway_batch_retry lane=%s category=%s",lane,type(exc).__name__);return 0
+        finally:
+            self._finish_live_ack_turn(ticket)
 
     def close(self):self.client.close()
 
@@ -713,8 +752,9 @@ def run_http_gateway(config_path: str) -> None:
         collector=asyncio.create_task(poll_opcua(config,store,stats,stop_event),name="opcua-collector")
         if transport=="mqtt":sender_tasks.append(asyncio.create_task(mqtt_sender(),name="mqtt-sender"))
         else:
-            history_workers=max(1,delivery.max_concurrency-1)
-            sender_tasks.append(asyncio.create_task(sender("live"),name="live-telemetry-sender"))
+            live_workers=max(1,min(delivery.max_concurrency-1,int(config.get("live_sender_workers",1))))
+            history_workers=max(1,delivery.max_concurrency-live_workers)
+            sender_tasks.extend(asyncio.create_task(sender("live"),name=f"live-telemetry-sender-{i}") for i in range(live_workers))
             sender_tasks.extend(asyncio.create_task(sender("history"),name=f"history-batch-sender-{i}") for i in range(history_workers))
             heartbeat_task=asyncio.create_task(heartbeat_loop(),name="gateway-heartbeat")
             report_task=asyncio.create_task(report_loop(),name="gateway-metrics")

@@ -26,7 +26,8 @@ LIVE_WINDOW_SECONDS = 120.0
 LIVE_MINIMUM_COUNT = 180
 POLL_INTERVAL_SECONDS = 2.0
 BATCH_SIZE = 50
-SENDER_CONCURRENCY = 2
+SENDER_CONCURRENCY = 3
+LIVE_SENDER_WORKERS = 2
 ACTIVE_DEADLINE_SECONDS = 600.0
 DRAIN_TIMEOUT_SECONDS = 180.0
 
@@ -334,6 +335,7 @@ def gateway_config(endpoint: str, sqlite_path: Path, status_path: Path, run_id: 
             "http_write_timeout_seconds": 10, "http_pool_timeout_seconds": 5,
             "http_max_connections": 3, "http_max_keepalive_connections": 3,
             "batch_size": BATCH_SIZE, "max_concurrency": SENDER_CONCURRENCY,
+            "live_sender_workers": LIVE_SENDER_WORKERS,
             "live_flush_interval_seconds": 0.2, "flush_interval_seconds": 0.5,
             "heartbeat_interval_seconds": 5, "metrics_interval_seconds": 5,
             "reconnect_delay_seconds": 0.5, "reconnect_max_seconds": 3,

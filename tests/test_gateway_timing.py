@@ -1,11 +1,12 @@
 import json
 import sqlite3
 import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from gateway.core import StoreAndForward
+from gateway.core import HttpDelivery, StoreAndForward
 from gateway_backlog_harness import timing_aggregates
 
 
@@ -127,3 +128,26 @@ def test_source_read_manifest_is_independent_valid_jsonl_before_enqueue(tmp_path
         assert queue.count() == 1
     finally:
         queue.close()
+
+
+def test_live_ack_turn_waits_for_older_claim_ticket():
+    delivery = object.__new__(HttpDelivery)
+    delivery._live_ack_condition = threading.Condition()
+    delivery._live_ack_tickets = [("2026-12-05T00:00:00+00:00", "older"),
+                                  ("2026-12-05T00:00:01+00:00", "newer")]
+    newer_finished = threading.Event()
+    newer_ticket = ("2026-12-05T00:00:01+00:00", "newer")
+
+    def finish_newer():
+        delivery._wait_live_ack_turn(newer_ticket)
+        newer_finished.set()
+        delivery._finish_live_ack_turn(newer_ticket)
+
+    worker = threading.Thread(target=finish_newer)
+    worker.start()
+    assert not newer_finished.wait(0.05)
+    delivery._finish_live_ack_turn(("2026-12-05T00:00:00+00:00", "older"))
+    assert newer_finished.wait(1)
+    worker.join(timeout=1)
+    assert not worker.is_alive()
+    assert delivery._live_ack_tickets == []
