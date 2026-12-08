@@ -365,9 +365,11 @@ def test_postgresql_600_message_burst_collects_every_batch(pg_schema):
 def test_postgresql_http_producer_preserves_schedule_and_measures_auth_roundtrips(pg_schema):
     import importlib.util
     from fastapi.testclient import TestClient
-    import sys
-    if str(ROOT) not in sys.path:sys.path.insert(0,str(ROOT))
-    from scripts.phase231_benchmark_runner import run_bounded_normal_producer, send_batch_with_retry
+    runner_spec=importlib.util.spec_from_file_location("phase231_pg_http_runner",ROOT/"scripts/phase231_benchmark_runner.py")
+    runner=importlib.util.module_from_spec(runner_spec)
+    runner_spec.loader.exec_module(runner)
+    run_bounded_normal_producer=runner.run_bounded_normal_producer
+    send_batch_with_retry=runner.send_batch_with_retry
     main=pg_schema["main"]
     original_env=main.APP_ENV;original_persist=main.persist_batch_sync
     main.APP_ENV="cloud_test"
