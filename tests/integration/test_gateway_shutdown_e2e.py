@@ -148,14 +148,17 @@ def _start_gateway(config_path: Path, disconnect_delay: float = 0.0) -> subproce
     patch_dir = config_path.parent / "subprocess-patches"
     if disconnect_delay > 0:
         patch_dir.mkdir(exist_ok=True)
-        (patch_dir / "sitecustomize.py").write_text(
-            "import asyncio, os\\n"
-            "from asyncua import Client\\n"
-            "_disconnect = Client.disconnect\\n"
-            "async def _delayed_disconnect(self):\\n"
-            "    await asyncio.sleep(float(os.environ['ERPSON_TEST_DISCONNECT_DELAY']))\\n"
-            "    await _disconnect(self)\\n"
-            "Client.disconnect = _delayed_disconnect\\n", encoding="utf-8")
+        patch_source = chr(10).join((
+            "import asyncio, os",
+            "from asyncua import Client",
+            "_disconnect = Client.disconnect",
+            "async def _delayed_disconnect(self):",
+            "    await asyncio.sleep(float(os.environ['ERPSON_TEST_DISCONNECT_DELAY']))",
+            "    await _disconnect(self)",
+            "Client.disconnect = _delayed_disconnect",
+            "",
+        ))
+        (patch_dir / "sitecustomize.py").write_text(patch_source, encoding="utf-8")
     pythonpath = os.pathsep.join(([str(patch_dir)] if disconnect_delay > 0 else []) + [str(ROOT)])
     env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": pythonpath,
            "APP_ENV": "cloud_test", "PYTHONUNBUFFERED": "1",
