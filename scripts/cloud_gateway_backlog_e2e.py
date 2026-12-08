@@ -182,8 +182,8 @@ def _blocked_report() -> dict:
 
 async def _settle_api(api_url: str, token: str, run_id: str, timeout: float = 60.0) -> dict:
     import httpx
-    headers = {"X-Gateway-Token": token, "tenant_id": TENANT_A,
-               "factory_id": FACTORY, "gateway_id": GATEWAY}
+    headers = {"X-Gateway-Token": token, "Tenant-Id": TENANT_A,
+               "Factory-Id": FACTORY, "Gateway-Id": GATEWAY}
     endpoint = api_url.rstrip("/") + "/api/telemetry/ingest/benchmark-settlement"
     deadline = time.monotonic() + timeout
     started = completed = 0

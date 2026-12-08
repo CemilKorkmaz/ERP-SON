@@ -385,7 +385,7 @@ def test_actual_gateway_sender_retries_same_id_partial_ack_and_latency_profiles(
             message_id = str(uuid4())
             store.enqueue(_payload(message_id, ctx["machine_ids"][0], ctx))
             start = time.perf_counter()
-            assert sender.send_lane_once("history") == 1, f"response={ctx['state'].response_summaries[-1:]} metrics={sender.metrics.totals_snapshot()}"
+            assert sender.send_lane_once("live") == 1, f"response={ctx['state'].response_summaries[-1:]} metrics={sender.metrics.totals_snapshot()}"
             assert time.perf_counter() - start >= delay_ms / 1000
             assert not store.contains(message_id)
         assert ctx["state"].observed_delays[-3:] == [.05, .15, .25]
@@ -393,22 +393,22 @@ def test_actual_gateway_sender_retries_same_id_partial_ack_and_latency_profiles(
         transport_id = str(uuid4())
         store.enqueue(_payload(transport_id, ctx["machine_ids"][1], ctx))
         ctx["state"].fail_next_batch = 1
-        assert sender.send_lane_once("history") == 0 and store.contains(transport_id)
+        assert sender.send_lane_once("live") == 0 and store.contains(transport_id)
         assert store.metrics()["pending"] == 1
         deadline = time.monotonic() + 3
         while not store.pending(1) and time.monotonic() < deadline: time.sleep(.05)
-        assert sender.send_lane_once("history") == 1 and not store.contains(transport_id), f"response={ctx['state'].response_summaries[-1:]} metrics={sender.metrics.totals_snapshot()}"
+        assert sender.send_lane_once("live") == 1 and not store.contains(transport_id), f"response={ctx['state'].response_summaries[-1:]} metrics={sender.metrics.totals_snapshot()}"
 
         ids = [str(uuid4()), str(uuid4())]
         store.enqueue(_payload(ids[0], ctx["machine_ids"][0], ctx))
         store.enqueue(_payload(ids[1], ctx["machine_ids"][1], ctx))
         sender.batch_size = 2
         ctx["state"].partial_ack_message_id = ids[1]
-        assert sender.send_lane_once("history") == 1, f"response={ctx['state'].response_summaries[-1:]} metrics={sender.metrics.totals_snapshot()}"
+        assert sender.send_lane_once("live") == 1, f"response={ctx['state'].response_summaries[-1:]} metrics={sender.metrics.totals_snapshot()}"
         assert queue_snapshot(store_path)["outbound_ids"] == {ids[1]}
         deadline = time.monotonic() + 3
         while not store.pending(1) and time.monotonic() < deadline: time.sleep(.05)
-        assert sender.send_lane_once("history") == 1 and not store.contains(ids[1]), f"response={ctx['state'].response_summaries[-1:]} metrics={sender.metrics.totals_snapshot()}"
+        assert sender.send_lane_once("live") == 1 and not store.contains(ids[1]), f"response={ctx['state'].response_summaries[-1:]} metrics={sender.metrics.totals_snapshot()}"
         audit = store.audit_summary()
         assert audit["generated_ids"] >= set(ids) and audit["acknowledged_ids"] >= set(ids)
         assert audit["duplicate_count"] >= 1 and store.count() == 0
