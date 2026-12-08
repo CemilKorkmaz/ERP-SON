@@ -10,6 +10,8 @@ import stat
 import subprocess
 import sys
 
+import pytest
+
 from backend.scripts import cloud_ci_roles
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -163,11 +165,70 @@ def test_role_policy_selection_and_sqlalchemy_dsn_to_libpq_conversion():
 
 
 def test_setup_role_policy_constants_are_fixed_ci_only():
+    assert cloud_ci_roles.ROLE_POLICY_NAMES == {
+        "erp_cloud_ci_runtime": "runtime_scope",
+        "erp_cloud_ci_cleanup": "cleanup_scope",
+    }
     assert set(cloud_ci_roles.RUNTIME_POLICIES) == cloud_ci_roles.RUNTIME_SELECT
     assert set(cloud_ci_roles.CLEANUP_POLICIES) == cloud_ci_roles.CLEANUP_SELECT
     assert cloud_ci_roles.CLEANUP_DELETE <= cloud_ci_roles.CLEANUP_SELECT
     assert "phase231-ci-factory-a" in cloud_ci_roles.RUNTIME_POLICIES["factories"]
     assert "phase22-int-factory-a" not in json.dumps(cloud_ci_roles.RUNTIME_POLICIES)
+
+
+def test_ci_benchmark_normal_and_burst_rows_only_use_validated_ci_machine_ids():
+    from datetime import datetime, timezone
+    benchmark_path = ROOT / "scripts/phase231_mac_benchmark.py"
+    benchmark_spec = importlib.util.spec_from_file_location("phase231_benchmark_ids_test", benchmark_path)
+    benchmark = importlib.util.module_from_spec(benchmark_spec)
+    assert benchmark_spec.loader is not None
+    benchmark_spec.loader.exec_module(benchmark)
+
+    profile = benchmark.FIXTURE_PROFILES["phase231_ci"]
+    config = {"tenant_id": profile["tenant_id"], "factory_id": profile["factory_id"],
+              "gateway_id": profile["gateway_id"]}
+    machine_ids = tuple(sorted(profile["machines"]))
+    normal = benchmark.generate_profile_rows(config, machine_ids, "test-run", datetime.now(timezone.utc), 0)
+    burst = benchmark.generate_profile_rows(config, machine_ids, "test-run", datetime.now(timezone.utc), 3,
+                                  count=600, interval_ms=1)
+    assert {row["machine_id"] for row in normal} == set(machine_ids)
+    assert {row["machine_id"] for row in burst} == set(machine_ids)
+    assert all(not row["machine_id"].startswith("furnace-") for row in normal + burst)
+    assert len(burst) == 600
+    assert set(cloud_ci_roles.MACHINES) == set(machine_ids)
+
+
+def test_cleanup_preflight_rejects_wrong_host_with_safe_tls_category():
+    path = ROOT / "scripts/cloud_cleanup_preflight.py"
+    spec = importlib.util.spec_from_file_location("cloud_cleanup_preflight_test", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+
+    secret_dsn = "postgresql://erp_cloud_ci_cleanup:NEVER_LEAK@wrong.invalid:5432/ci_role_e2e_test?sslmode=disable"
+    with pytest.raises(module.CleanupPreflightError) as failure:
+        module.verify_cleanup_readonly({}, "PRIVATE_GATEWAY_TOKEN", secret_dsn, "127.0.0.1")
+    assert failure.value.category == "tls_or_connection_error"
+    assert failure.value.stage == "cleanup_connection"
+    assert failure.value.read_only_transaction is False
+    assert "NEVER_LEAK" not in str(failure.value)
+    assert "PRIVATE_GATEWAY_TOKEN" not in str(failure.value)
+
+
+def test_local_tls_override_is_only_for_named_loopback_disposable_database(monkeypatch):
+    from sqlalchemy.engine import make_url
+    from backend.scripts.local_pg_test_security import is_disposable_ci_pg_url
+
+    monkeypatch.setenv("ERPSON_CI_ROLE_SETUP_E2E", "1")
+    monkeypatch.setenv("ERPSON_CI_ROLE_TEST_URL", "postgresql://postgres:postgres@localhost:5432/erp_phase231")
+    allowed = make_url("postgresql://erp_fixture:test@localhost:5432/ci_role_e2e_abc?sslmode=disable")
+    denied_remote = make_url("postgresql://erp_fixture:test@db.example.invalid:5432/ci_role_e2e_abc?sslmode=disable")
+    denied_database = make_url("postgresql://erp_fixture:test@localhost:5432/postgres?sslmode=disable")
+    assert is_disposable_ci_pg_url(allowed, "erp_fixture")
+    assert not is_disposable_ci_pg_url(denied_remote, "erp_fixture")
+    assert not is_disposable_ci_pg_url(denied_database, "erp_fixture")
+    monkeypatch.setenv("ERPSON_CI_ROLE_SETUP_E2E", "0")
+    assert not is_disposable_ci_pg_url(allowed, "erp_fixture")
 
 
 def test_e2e_config_uses_only_opcua_simulator_and_fresh_runner_sqlite(tmp_path):

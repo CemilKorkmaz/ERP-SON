@@ -49,6 +49,13 @@ RUNTIME_POLICIES = {
     "alarm_events": f"tenant_id='{TENANT_A}' AND factory_id='{FACTORY}' AND machine_id IN ({MACHINE_SQL})",
 }
 
+# Central names are part of the deployed catalog. In particular, the already-provisioned
+# cleanup role uses `cleanup_scope`; do not rename/recreate its policies as a repair.
+ROLE_POLICY_NAMES = {
+    "erp_cloud_ci_runtime": "runtime_scope",
+    "erp_cloud_ci_cleanup": "cleanup_scope",
+}
+
 CLEANUP_POLICIES = {
     "tenants": f"id='{TENANT_A}'",
     "factories": f"tenant_id='{TENANT_A}' AND id='{FACTORY}'",

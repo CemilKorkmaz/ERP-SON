@@ -63,7 +63,11 @@ def main()->int:
         raise RuntimeError("Exact host, existing erp_fixture role, fixture DSN and separate CI-only gateway token are required.")
     from sqlalchemy.engine import make_url
     url=make_url(dsn);query=dict(url.query)
-    if not url.drivername.startswith("postgresql") or url.host!=expected_host or query.get("sslmode")!="verify-full" or not query.get("sslrootcert") or not Path(str(query["sslrootcert"])).is_file():
+    tls_verified=(query.get("sslmode")=="verify-full" and query.get("sslrootcert")
+        and Path(str(query["sslrootcert"])).is_file())
+    from backend.scripts.local_pg_test_security import is_disposable_ci_pg_url
+    if (not url.drivername.startswith("postgresql") or url.host!=expected_host
+            or not tls_verified and not is_disposable_ci_pg_url(url,"erp_fixture")):
         raise RuntimeError("Fixture DSN must use the exact project host and verified TLS CA.")
     os.environ["DATABASE_URL"]=dsn
     from sqlalchemy import select,text
