@@ -1,17 +1,48 @@
 #!/usr/bin/env python3
 """Create allowlisted, credential-free JSON and Markdown summaries for the cloud workflow."""
 from __future__ import annotations
-import argparse, json, time
+import argparse, json, math, time
 from pathlib import Path
 
 BENCH_KEYS = (
-    "run_id", "scope", "fixture_profile", "duration_seconds", "normal_window_duration_seconds", "normal_sampling_seconds", "virtual_machines",
-    "normal_generated", "total_generated_including_burst", "accepted", "inserted", "duplicates",
-    "retry", "rejected", "http_errors", "normal_message_rate", "capacity_burst_messages_per_second",
-    "api_ack_ms", "source_to_api_ack_ms", "server_persistence_ms", "sql_statement_calls_per_batch",
-    "message_id_integrity", "cleanup_succeeded", "run_error", "cleanup_error",
+    "run_id", "scope", "fixture_profile", "duration_seconds", "normal_window_duration_seconds",
+    "normal_sampling_seconds", "virtual_machines", "normal_generated", "total_generated_including_burst",
+    "accepted", "inserted", "duplicates", "duplicate_db_records", "duplicate_telemetry_records",
+    "duplicate_receipt_records", "idempotent_duplicate_acks", "retry", "failed_attempt_count",
+    "rejected", "http_errors", "unresolved_http_errors", "transport_exception_attempts",
+    "transport_error_categories", "http_status_error_attempts", "retryable_server_error_count",
+    "missing_ack_occurrences", "missing_ack_ids_count", "failure_categories", "normal_message_rate",
+    "normal_acknowledged_rate", "capacity_burst_messages_per_second", "burst_generated_rate_per_second",
+    "burst_elapsed_seconds", "normal", "burst", "api_ack_ms", "burst_api_ack_ms",
+    "source_to_api_ack_ms", "server_persistence_ms", "burst_server_persistence_ms",
+    "sql_statement_calls_per_batch", "burst_sql_statement_calls_per_batch", "database_pool_acquisition_ms",
+    "burst_database_pool_acquisition_ms", "authentication_ms", "burst_authentication_ms",
+    "transaction_execution_ms", "burst_transaction_execution_ms", "commit_ms", "burst_commit_ms",
+    "batch_response_ms", "burst_batch_response_ms", "retry_scheduling_delay_ms",
+    "normal_sample_delay_ms", "normal_sample_interval_ms", "normal_sample_delays_over_100ms",
+    "normal_sample_delays_over_1000ms", "missed_or_delayed_sample_count", "generated_ids_count",
+    "attempted_ids_count", "acknowledged_ids_count", "persisted_telemetry_ids_count",
+    "persisted_receipt_ids_count", "persisted_but_ack_missing_ids_count",
+    "acknowledged_but_not_persisted_ids_count", "unsent_ids_count", "confirmed_missing_ids_count",
+    "unknown_unverified_ids_count", "database_reconciliation_available",
+    "database_reconciliation_error_category", "message_id_integrity", "cleanup_succeeded",
+    "cleanup_error_category", "run_error", "batches_submitted", "batches_successfully_acknowledged",
     "gateway_sqlite_queue", "history_backlog_test", "browser_render_latency", "note",
+    "burst_batches_submitted", "burst_batch_size", "burst_workers",
 )
+BENCH_SUMMARY_KEYS = ("count", "p50", "p95", "p99", "max")
+LANE_KEYS = ("generated", "attempted", "acknowledged", "inserted_acknowledgements",
+    "idempotent_duplicate_acks", "rejected", "unresolved_http_errors", "retry_count",
+    "failed_attempt_count", "throughput_generated_per_second", "throughput_acknowledged_per_second",
+    "api_ack_ms", "request_response_ms", "batch_completion_ms", "retry_scheduling_delay_ms", "database_metrics")
+DB_METRIC_KEYS = ("sql_statements_per_batch", "server_persistence_ms", "database_execute_ms",
+    "database_transaction_ms", "database_pool_acquisition_ms", "authentication_ms",
+    "transaction_execution_ms", "commit_ms", "advisory_lock_wait_ms", "snapshot_lock_wait_ms")
+SAFE_EXCEPTION_NAMES = {"ReadError", "ReadTimeout", "WriteError", "WriteTimeout", "ConnectError",
+    "ConnectTimeout", "PoolTimeout", "RemoteProtocolError", "ProtocolError", "TimeoutException",
+    "IntegrityError", "OperationalError", "ProgrammingError", "DatabaseError", "HTTPStatusError",
+    "ValueError", "RuntimeError", "ReadError", "worker_result_missing", "worker_exception",
+    "missing_ack", "application_rejected"}
 AUTH_KEYS = ("test", "project_ref", "duration_seconds", "login", "tenant_isolation", "http_statuses", "passed", "failure")
 BROWSER_KEYS = ("test", "project_ref", "duration_seconds", "stage", "error_category", "browser_started", "auth_form_rendered", "login_succeeded", "dashboard_rendered", "passed", "secrets_written")
 SHUTDOWN_STAGE_KEYS = (
@@ -31,6 +62,129 @@ E2E_KEYS = ("test", "project_ref", "duration_seconds", "simulator_started", "gat
     "gateway_sqlite_error_queue_end", "gateway_sqlite_blocked_end", "opcua_to_db_persist_ms_p50",
     "opcua_to_db_persist_ms_p95", "cleanup_attempted", "cleanup_succeeded", "e2e_passed",
     "failed_conditions", "passed", "failure")
+
+
+def _safe_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if isinstance(value, int) or math.isfinite(value) else None
+
+
+def sanitize_metric_summary(raw):
+    raw = raw if isinstance(raw, dict) else {}
+    return {key: _safe_number(raw.get(key)) for key in BENCH_SUMMARY_KEYS}
+
+
+def sanitize_category_counts(raw, status_codes=False):
+    raw = raw if isinstance(raw, dict) else {}
+    clean = {}
+    for name, value in raw.items():
+        if status_codes and str(name).isdigit() and len(str(name)) == 3:
+            key = str(name)
+        elif str(name) in SAFE_EXCEPTION_NAMES or str(name) in {
+                "database_retry", "idempotency_conflict", "identity_mismatch", "source_not_allowed",
+                "invalid_payload", "validation_rejected", "http_400", "http_401", "http_403",
+                "http_404", "http_408", "http_409", "http_413", "http_425", "http_429",
+                "http_422", "http_500", "http_502", "http_503", "http_504", "http_505"}:
+            key = str(name)
+        else:
+            key = "other"
+        count = _safe_number(value)
+        if count is not None:
+            clean[key] = clean.get(key, 0) + count
+    return clean
+
+
+def sanitize_retry_delays(raw):
+    raw = raw if isinstance(raw, dict) else {}
+    return {"total": _safe_number(raw.get("total")),
+            "per_batch": sanitize_metric_summary(raw.get("per_batch"))}
+
+
+def sanitize_lane(raw):
+    raw = raw if isinstance(raw, dict) else {}
+    lane = {key: _safe_number(raw.get(key)) for key in LANE_KEYS
+            if key not in {"api_ack_ms", "request_response_ms", "batch_completion_ms",
+                           "retry_scheduling_delay_ms", "database_metrics"}}
+    lane.update({"api_ack_ms": sanitize_metric_summary(raw.get("api_ack_ms")),
+        "request_response_ms": sanitize_metric_summary(raw.get("request_response_ms")),
+        "batch_completion_ms": sanitize_metric_summary(raw.get("batch_completion_ms")),
+        "retry_scheduling_delay_ms": sanitize_retry_delays(raw.get("retry_scheduling_delay_ms"))})
+    raw_db = raw.get("database_metrics") if isinstance(raw.get("database_metrics"), dict) else {}
+    lane["database_metrics"] = {key: sanitize_metric_summary(raw_db.get(key)) for key in DB_METRIC_KEYS}
+    return lane
+
+
+def sanitize_benchmark(raw):
+    if not isinstance(raw, dict):
+        return {}
+    nested_keys = {"normal", "burst", "api_ack_ms", "burst_api_ack_ms", "source_to_api_ack_ms",
+        "server_persistence_ms", "burst_server_persistence_ms", "sql_statement_calls_per_batch",
+        "burst_sql_statement_calls_per_batch", "database_pool_acquisition_ms",
+        "burst_database_pool_acquisition_ms", "authentication_ms", "burst_authentication_ms",
+        "transaction_execution_ms", "burst_transaction_execution_ms", "commit_ms", "burst_commit_ms",
+        "batch_response_ms", "burst_batch_response_ms", "retry_scheduling_delay_ms",
+        "normal_sample_delay_ms", "normal_sample_interval_ms", "transport_error_categories",
+        "http_status_error_attempts", "failure_categories", "database_reconciliation_error_category",
+        "cleanup_error_category", "run_error", "gateway_sqlite_queue", "note",
+        "history_backlog_test", "browser_render_latency"}
+    count_keys = {"duration_seconds", "normal_window_duration_seconds", "normal_sampling_seconds",
+        "virtual_machines", "normal_generated", "total_generated_including_burst", "accepted", "inserted",
+        "duplicates", "duplicate_db_records", "duplicate_telemetry_records", "duplicate_receipt_records",
+        "idempotent_duplicate_acks", "retry", "failed_attempt_count", "rejected", "http_errors",
+        "unresolved_http_errors", "transport_exception_attempts", "retryable_server_error_count",
+        "missing_ack_occurrences", "missing_ack_ids_count", "normal_message_rate", "normal_acknowledged_rate",
+        "capacity_burst_messages_per_second", "burst_generated_rate_per_second", "burst_elapsed_seconds",
+        "normal_sample_delays_over_100ms", "normal_sample_delays_over_1000ms",
+        "missed_or_delayed_sample_count", "generated_ids_count", "attempted_ids_count",
+        "acknowledged_ids_count", "persisted_telemetry_ids_count", "persisted_receipt_ids_count",
+        "persisted_but_ack_missing_ids_count", "acknowledged_but_not_persisted_ids_count", "unsent_ids_count",
+        "confirmed_missing_ids_count", "unknown_unverified_ids_count", "batches_submitted",
+        "batches_successfully_acknowledged", "burst_batches_submitted", "burst_batch_size", "burst_workers"}
+    bool_keys = {"database_reconciliation_available", "message_id_integrity", "cleanup_succeeded"}
+    clean = {}
+    for key in BENCH_KEYS:
+        if key not in raw or key in nested_keys:
+            continue
+        if key in count_keys:
+            clean[key] = _safe_number(raw[key])
+        elif key in bool_keys:
+            clean[key] = raw[key] if isinstance(raw[key], bool) else None
+        elif key == "run_id":
+            run_id = raw[key]
+            clean[key] = run_id if isinstance(run_id, str) and len(run_id) == 12 and all(
+                character in "0123456789abcdef" for character in run_id.lower()) else None
+        elif key == "fixture_profile":
+            clean[key] = raw[key] if isinstance(raw[key], str) and raw[key] in {"phase22", "phase231_ci"} else None
+        elif key == "scope":
+            clean[key] = "fixed synthetic test fixture only"
+    if "normal" in raw: clean["normal"] = sanitize_lane(raw.get("normal"))
+    if "burst" in raw: clean["burst"] = sanitize_lane(raw.get("burst"))
+    for key in ("api_ack_ms", "burst_api_ack_ms", "source_to_api_ack_ms", "server_persistence_ms",
+                "burst_server_persistence_ms", "sql_statement_calls_per_batch",
+                "burst_sql_statement_calls_per_batch", "database_pool_acquisition_ms",
+                "burst_database_pool_acquisition_ms", "authentication_ms", "burst_authentication_ms",
+                "transaction_execution_ms", "burst_transaction_execution_ms", "commit_ms",
+                "burst_commit_ms", "batch_response_ms", "burst_batch_response_ms",
+                "normal_sample_delay_ms", "normal_sample_interval_ms"):
+        if key in raw: clean[key] = sanitize_metric_summary(raw.get(key))
+    if "retry_scheduling_delay_ms" in raw:
+        clean["retry_scheduling_delay_ms"] = sanitize_retry_delays(raw.get("retry_scheduling_delay_ms"))
+    if "transport_error_categories" in raw:
+        clean["transport_error_categories"] = sanitize_category_counts(raw.get("transport_error_categories"))
+    if "http_status_error_attempts" in raw:
+        clean["http_status_error_attempts"] = sanitize_category_counts(raw.get("http_status_error_attempts"), True)
+    if "failure_categories" in raw:
+        clean["failure_categories"] = sanitize_category_counts(raw.get("failure_categories"))
+    if "gateway_sqlite_queue" in raw:
+        queue = raw.get("gateway_sqlite_queue") if isinstance(raw.get("gateway_sqlite_queue"), dict) else {}
+        clean["gateway_sqlite_queue"] = {"before": _safe_number(queue.get("before")),
+            "after": _safe_number(queue.get("after")), "touched": queue.get("touched") is True}
+    for key in ("database_reconciliation_error_category", "cleanup_error_category", "run_error"):
+        if key in raw:
+            value = raw.get(key)
+            clean[key] = value if isinstance(value, str) and value in SAFE_EXCEPTION_NAMES else ("other" if value else None)
+    return clean
 
 
 def sanitize_shutdown_stages(raw):
@@ -57,6 +211,27 @@ def load(path):
         return None
 
 
+def benchmark_acceptance_passed(data):
+    if not isinstance(data, dict):
+        return False
+    return (data.get("message_id_integrity") is True and data.get("cleanup_succeeded") is True
+        and data.get("database_reconciliation_available") is True
+        and data.get("normal_window_duration_seconds", 0) >= 600
+        and data.get("normal_sampling_seconds") == 2
+        and data.get("normal_generated") == 900 and data.get("total_generated_including_burst") == 1500
+        and data.get("burst_batches_submitted") == 12 and data.get("burst_batch_size") == 50
+        and data.get("burst_workers") == 6
+        and data.get("accepted") == 1500 and data.get("persisted_telemetry_ids_count") == 1500
+        and data.get("persisted_receipt_ids_count") == 1500
+        and data.get("unsent_ids_count") == 0 and data.get("confirmed_missing_ids_count") == 0
+        and data.get("unknown_unverified_ids_count") == 0
+        and data.get("persisted_but_ack_missing_ids_count") == 0
+        and data.get("acknowledged_but_not_persisted_ids_count") == 0
+        and data.get("retry") == 0
+        and data.get("duplicate_db_records") == 0 and data.get("http_errors") == 0
+        and data.get("rejected") == 0 and not data.get("run_error"))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--benchmark")
@@ -73,7 +248,7 @@ def main():
     parser.add_argument("--preflight-passed-file")
     args = parser.parse_args()
     benchmark, auth, browser, opcua_e2e = load(args.benchmark), load(args.auth), load(args.browser), load(args.opcua_e2e)
-    sanitized_benchmark = {key: benchmark[key] for key in BENCH_KEYS if benchmark and key in benchmark}
+    sanitized_benchmark = sanitize_benchmark(benchmark)
     sanitized_auth = {key: auth[key] for key in AUTH_KEYS if auth and key in auth}
     sanitized_browser = {key: browser[key] for key in BROWSER_KEYS if browser and key in browser}
     sanitized_e2e = {key: opcua_e2e[key] for key in E2E_KEYS if opcua_e2e and key in opcua_e2e}
@@ -81,20 +256,20 @@ def main():
         sanitized_e2e["shutdown_stages"] = sanitize_shutdown_stages(opcua_e2e.get("shutdown_stages"))
         failure_stage = opcua_e2e.get("shutdown_failure_stage")
         sanitized_e2e["shutdown_failure_stage"] = failure_stage if failure_stage in SHUTDOWN_STAGE_KEYS else None
+    benchmark_report = sanitized_benchmark
     run_tested = benchmark is not None
     auth_tested = auth is not None
     browser_tested = browser is not None
     e2e_tested = opcua_e2e is not None
-    selected_checks_passed = args.workflow_status == "success" and (not args.benchmark_requested or (run_tested and
-        benchmark.get("message_id_integrity") is True and benchmark.get("cleanup_succeeded") is True and
-        not benchmark.get("http_errors") and not benchmark.get("retry") and not benchmark.get("rejected"))) and (
+    selected_checks_passed = args.workflow_status == "success" and (not args.benchmark_requested or
+        (run_tested and benchmark_acceptance_passed(benchmark))) and (
         not args.auth_requested or (auth_tested and auth.get("passed") is True)) and (
         not args.browser_requested or (browser_tested and browser.get("passed") is True)) and (
         not args.opcua_e2e_requested or (e2e_tested and opcua_e2e.get("e2e_passed", opcua_e2e.get("passed")) is True
             and opcua_e2e.get("message_id_integrity") is True and opcua_e2e.get("cleanup_succeeded") is True))
-    generated = (int(benchmark.get("total_generated_including_burst", 0)) if run_tested else
+    generated = (int(benchmark_report.get("total_generated_including_burst") or 0) if run_tested else
                  (int(opcua_e2e.get("total_generated_messages", 0)) if e2e_tested else None))
-    recorded = (int(benchmark.get("inserted", 0)) if run_tested else
+    recorded = (int(benchmark_report.get("inserted") or 0) if run_tested else
                 (int(opcua_e2e.get("unique_telemetry_ids", 0)) if e2e_tested else None))
     preflight_passed = bool(args.preflight_passed_file and Path(args.preflight_passed_file).is_file())
     failed_tests = []
@@ -114,12 +289,21 @@ def main():
         failed_tests.append("opcua_scoped_cleanup")
     if run_tested and not (benchmark.get("message_id_integrity") and benchmark.get("cleanup_succeeded")):
         failed_tests.append("message_integrity_or_cleanup")
-    if run_tested and (benchmark.get("http_errors") or benchmark.get("retry") or benchmark.get("rejected")):
+    if run_tested and (benchmark.get("database_reconciliation_available") is not True
+        or benchmark.get("unknown_unverified_ids_count", 1) != 0
+        or benchmark.get("unsent_ids_count", 1) != 0
+        or benchmark.get("confirmed_missing_ids_count", 1) != 0):
+        failed_tests.append("benchmark_id_reconciliation_incomplete")
+    if run_tested and (benchmark.get("http_errors") or benchmark.get("unresolved_http_errors")
+                       or benchmark.get("rejected")):
         failed_tests.append("telemetry_http_ingestion")
+    if args.benchmark_requested and run_tested and not benchmark_acceptance_passed(benchmark):
+        failed_tests.append("benchmark_acceptance_target")
     if auth_tested and not auth.get("passed"): failed_tests.append("auth_tenant_isolation")
     if browser_tested and not browser.get("passed"): failed_tests.append("playwright_browser_smoke")
-    durations = [float(item.get("duration_seconds", 0)) for item in (benchmark, auth, browser, opcua_e2e) if item]
-    ack = benchmark.get("api_ack_ms", {}) if run_tested else {}
+    durations = [float(item.get("duration_seconds", 0)) for item in
+        (benchmark_report if run_tested else None, auth, browser, opcua_e2e) if isinstance(item, dict)]
+    ack = benchmark_report.get("api_ack_ms", {}) if run_tested else {}
     e2e_ack = sanitized_e2e if e2e_tested else {}
     workflow_elapsed = None
     if args.started_at_file and Path(args.started_at_file).is_file():
@@ -145,22 +329,48 @@ def main():
         "opcua_disconnect_fallback": e2e_ack.get("opcua_disconnect_fallback") if e2e_tested else None,
         "starting_queue_count": e2e_ack.get("gateway_sqlite_queue_start") if e2e_tested else None,
         "ending_queue_count": e2e_ack.get("gateway_sqlite_queue_end") if e2e_tested else None,
-        "throughput_messages_per_second": benchmark.get("normal_message_rate") if run_tested else None,
+        "throughput_messages_per_second": benchmark_report.get("normal_message_rate") if run_tested else None,
+        "burst_acknowledged_messages_per_second": benchmark_report.get("capacity_burst_messages_per_second") if run_tested else None,
+        "normal_api_ack_latency_ms_p50": ack.get("p50") if run_tested else None,
+        "normal_api_ack_latency_ms_p95": ack.get("p95") if run_tested else None,
+        "normal_api_ack_latency_ms_p99": ack.get("p99") if run_tested else None,
         "api_ack_latency_ms_p50": ack.get("p50") if run_tested else None,
         "api_ack_latency_ms_p95": ack.get("p95") if run_tested else None,
+        "burst_api_ack_latency_ms_p50": benchmark_report.get("burst_api_ack_ms", {}).get("p50") if run_tested else None,
+        "burst_api_ack_latency_ms_p95": benchmark_report.get("burst_api_ack_ms", {}).get("p95") if run_tested else None,
+        "burst_api_ack_latency_ms_p99": benchmark_report.get("burst_api_ack_ms", {}).get("p99") if run_tested else None,
+        "database_pool_acquisition_ms_p95": benchmark_report.get("database_pool_acquisition_ms", {}).get("p95") if run_tested else None,
+        "burst_database_pool_acquisition_ms_p95": benchmark_report.get("burst_database_pool_acquisition_ms", {}).get("p95") if run_tested else None,
+        "authentication_ms_p95": benchmark_report.get("authentication_ms", {}).get("p95") if run_tested else None,
+        "burst_authentication_ms_p95": benchmark_report.get("burst_authentication_ms", {}).get("p95") if run_tested else None,
+        "commit_ms_p95": benchmark_report.get("commit_ms", {}).get("p95") if run_tested else None,
+        "burst_commit_ms_p95": benchmark_report.get("burst_commit_ms", {}).get("p95") if run_tested else None,
+        "normal_sampling_delay_ms_p95": benchmark_report.get("normal_sample_delay_ms", {}).get("p95") if run_tested else None,
+        "normal_delayed_sample_count": benchmark_report.get("missed_or_delayed_sample_count") if run_tested else None,
         "opcua_to_db_persist_latency_ms_p50": e2e_ack.get("opcua_to_db_persist_ms_p50") if e2e_tested else None,
         "opcua_to_db_persist_latency_ms_p95": e2e_ack.get("opcua_to_db_persist_ms_p95") if e2e_tested else None,
-        "estimated_lost_message_count": (max(0, generated - int(benchmark.get("accepted", 0))) if run_tested
-            else (e2e_ack.get("lost_unaccounted_messages") if e2e_tested else None)),
+        "estimated_lost_message_count": (
+            benchmark_report.get("confirmed_missing_ids_count") if run_tested and benchmark_report.get("database_reconciliation_available") is True
+            else (None if run_tested else (e2e_ack.get("lost_unaccounted_messages") if e2e_tested else None))),
+        "confirmed_missing_id_count": benchmark_report.get("confirmed_missing_ids_count") if run_tested else None,
+        "unsent_id_count": benchmark_report.get("unsent_ids_count") if run_tested else None,
+        "unknown_unverified_id_count": benchmark_report.get("unknown_unverified_ids_count") if run_tested else None,
+        "database_reconciliation_available": benchmark_report.get("database_reconciliation_available") if run_tested else None,
+        "attempted_message_count": benchmark_report.get("attempted_ids_count") if run_tested else None,
+        "persisted_telemetry_count": benchmark_report.get("persisted_telemetry_ids_count") if run_tested else None,
+        "persisted_receipt_count": benchmark_report.get("persisted_receipt_ids_count") if run_tested else None,
+        "persisted_but_ack_missing_count": benchmark_report.get("persisted_but_ack_missing_ids_count") if run_tested else None,
+        "duplicate_db_record_count": benchmark_report.get("duplicate_db_records") if run_tested else None,
+        "idempotent_duplicate_ack_count": benchmark_report.get("idempotent_duplicate_acks") if run_tested else None,
         "lost_unaccounted_message_count": e2e_ack.get("lost_unaccounted_messages") if e2e_tested else None,
-        "duplicate_count": benchmark.get("duplicates") if run_tested else (e2e_ack.get("duplicate_count") if e2e_tested else None),
-        "retry_count": benchmark.get("retry") if run_tested else (e2e_ack.get("retry_count") if e2e_tested else None),
+        "duplicate_count": benchmark_report.get("duplicates") if run_tested else (e2e_ack.get("duplicate_count") if e2e_tested else None),
+        "retry_count": benchmark_report.get("retry") if run_tested else (e2e_ack.get("retry_count") if e2e_tested else None),
         "error_queue_count": e2e_ack.get("gateway_sqlite_error_queue_end") if e2e_tested else None,
         "blocked_queue_count": e2e_ack.get("gateway_sqlite_blocked_end") if e2e_tested else None,
-        "error_count": ((int(benchmark.get("http_errors", 0)) + int(benchmark.get("rejected", 0))) if run_tested
+        "error_count": ((int(benchmark_report.get("http_errors", 0)) + int(benchmark_report.get("rejected", 0))) if run_tested
             else (e2e_ack.get("gateway_sqlite_error_queue_end") if e2e_tested else None)),
         "failed_tests": failed_tests,
-        "cleanup_result": (benchmark.get("cleanup_succeeded") if run_tested else
+        "cleanup_result": (benchmark_report.get("cleanup_succeeded") if run_tested else
             (e2e_ack.get("cleanup_succeeded") if e2e_tested else
              ("not completed; no benchmark report" if args.benchmark_requested or args.opcua_e2e_requested
               else "not applicable / benchmark not selected"))),
@@ -208,13 +418,23 @@ def main():
             f"- Duration: {b.get('duration_seconds', 'n/a')} s",
             f"- Generated: {b.get('total_generated_including_burst', 'n/a')} (normal window {b.get('normal_generated', 'n/a')})",
             f"- Accepted / inserted: {b.get('accepted', 'n/a')} / {b.get('inserted', 'n/a')}",
+            f"- Burst profile: {b.get('burst_batches_submitted', 'n/a')} batches × {b.get('burst_batch_size', 'n/a')} messages, {b.get('burst_workers', 'n/a')} workers",
             f"- Start/end Gateway queue: **not measured** (direct HTTP bypass)",
-            f"- Normal API rate / burst capacity: {b.get('normal_message_rate', 'n/a')} / {b.get('capacity_burst_messages_per_second', 'n/a')} msg/s",
-            f"- API ACK latency p50/p95: {b.get('api_ack_ms', {}).get('p50', 'n/a')} / {b.get('api_ack_ms', {}).get('p95', 'n/a')} ms",
-            f"- Source-to-API ACK p50/p95: {b.get('source_to_api_ack_ms', {}).get('p50', 'n/a')} / {b.get('source_to_api_ack_ms', {}).get('p95', 'n/a')} ms",
-            f"- Estimated unaccepted IDs: {max(0, int(b.get('total_generated_including_burst', 0)) - int(b.get('accepted', 0)))}",
-            f"- Duplicates / retries / rejects / HTTP errors: {b.get('duplicates', 'n/a')} / {b.get('retry', 'n/a')} / {b.get('rejected', 'n/a')} / {b.get('http_errors', 'n/a')}",
-            f"- Message-ID integrity / cleanup: {b.get('message_id_integrity', 'n/a')} / {b.get('cleanup_succeeded', 'n/a')}",
+            f"- Normal generated / acknowledged rate and acknowledged burst rate: {b.get('normal_message_rate', 'n/a')} / {b.get('normal_acknowledged_rate', 'n/a')} / {b.get('capacity_burst_messages_per_second', 'n/a')} msg/s",
+            f"- Normal sample start delay p95 / delayed samples: {b.get('normal_sample_delay_ms', {}).get('p95', 'n/a')} ms / {b.get('missed_or_delayed_sample_count', 'n/a')}",
+            f"- Normal API ACK p50/p95/p99/max: {b.get('api_ack_ms', {}).get('p50', 'n/a')} / {b.get('api_ack_ms', {}).get('p95', 'n/a')} / {b.get('api_ack_ms', {}).get('p99', 'n/a')} / {b.get('api_ack_ms', {}).get('max', 'n/a')} ms",
+            f"- Burst API ACK p50/p95/p99/max: {b.get('burst_api_ack_ms', {}).get('p50', 'n/a')} / {b.get('burst_api_ack_ms', {}).get('p95', 'n/a')} / {b.get('burst_api_ack_ms', {}).get('p99', 'n/a')} / {b.get('burst_api_ack_ms', {}).get('max', 'n/a')} ms",
+            f"- Source-to-API ACK p50/p95/p99/max: {b.get('source_to_api_ack_ms', {}).get('p50', 'n/a')} / {b.get('source_to_api_ack_ms', {}).get('p95', 'n/a')} / {b.get('source_to_api_ack_ms', {}).get('p99', 'n/a')} / {b.get('source_to_api_ack_ms', {}).get('max', 'n/a')} ms",
+            f"- Burst SQL statements per batch p50/p95/p99/max: {b.get('burst_sql_statement_calls_per_batch', {}).get('p50', 'n/a')} / {b.get('burst_sql_statement_calls_per_batch', {}).get('p95', 'n/a')} / {b.get('burst_sql_statement_calls_per_batch', {}).get('p99', 'n/a')} / {b.get('burst_sql_statement_calls_per_batch', {}).get('max', 'n/a')}",
+            f"- Normal / burst HTTP response p95 ms: {b.get('batch_response_ms', {}).get('p95', 'n/a')} / {b.get('burst_batch_response_ms', {}).get('p95', 'n/a')}",
+            f"- Normal DB pool / auth / transaction / commit p95 ms: {b.get('database_pool_acquisition_ms', {}).get('p95', 'n/a')} / {b.get('authentication_ms', {}).get('p95', 'n/a')} / {b.get('transaction_execution_ms', {}).get('p95', 'n/a')} / {b.get('commit_ms', {}).get('p95', 'n/a')}",
+            f"- Burst DB pool / auth / transaction / commit p95 ms: {b.get('burst_database_pool_acquisition_ms', {}).get('p95', 'n/a')} / {b.get('burst_authentication_ms', {}).get('p95', 'n/a')} / {b.get('burst_transaction_execution_ms', {}).get('p95', 'n/a')} / {b.get('burst_commit_ms', {}).get('p95', 'n/a')}",
+            f"- Normal / burst advisory lock and snapshot lock p95 ms: {b.get('normal', {}).get('database_metrics', {}).get('advisory_lock_wait_ms', {}).get('p95', 'n/a')} / {b.get('burst', {}).get('database_metrics', {}).get('advisory_lock_wait_ms', {}).get('p95', 'n/a')} ; {b.get('normal', {}).get('database_metrics', {}).get('snapshot_lock_wait_ms', {}).get('p95', 'n/a')} / {b.get('burst', {}).get('database_metrics', {}).get('snapshot_lock_wait_ms', {}).get('p95', 'n/a')}",
+            f"- Retries / failed attempts / total retry scheduling delay / per-batch delay p95: {b.get('retry', 'n/a')} / {b.get('failed_attempt_count', 'n/a')} / {b.get('retry_scheduling_delay_ms', {}).get('total', 'n/a')} / {b.get('retry_scheduling_delay_ms', {}).get('per_batch', {}).get('p95', 'n/a')} ms",
+            f"- Attempted / acknowledged / persisted telemetry / persisted receipts: {b.get('attempted_ids_count', 'n/a')} / {b.get('acknowledged_ids_count', 'n/a')} / {b.get('persisted_telemetry_ids_count', 'n/a')} / {b.get('persisted_receipt_ids_count', 'n/a')}",
+            f"- Persisted but ACK missing / unsent / confirmed missing / unknown: {b.get('persisted_but_ack_missing_ids_count', 'n/a')} / {b.get('unsent_ids_count', 'n/a')} / {b.get('confirmed_missing_ids_count', 'n/a')} / {b.get('unknown_unverified_ids_count', 'n/a')}",
+            f"- Transport exceptions / unresolved HTTP errors / retries / rejects / duplicate DB records / duplicate ACKs: {b.get('transport_exception_attempts', 'n/a')} / {b.get('http_errors', 'n/a')} / {b.get('retry', 'n/a')} / {b.get('rejected', 'n/a')} / {b.get('duplicate_db_records', 'n/a')} / {b.get('idempotent_duplicate_acks', 'n/a')}",
+            f"- Database reconciliation / message-ID integrity / scoped cleanup: {b.get('database_reconciliation_available', 'n/a')} / {b.get('message_id_integrity', 'n/a')} / {b.get('cleanup_succeeded', 'n/a')}",
         ]
     if e2e_tested:
         rows += ["", "## OPC UA simulator → Gateway → temporary SQLite → FastAPI → Supabase",

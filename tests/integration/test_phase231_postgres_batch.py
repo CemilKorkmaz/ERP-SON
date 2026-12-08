@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import pytest
-from sqlalchemy import create_engine, event, select, func
+from sqlalchemy import create_engine, event, select, func, text
 from sqlalchemy.orm import sessionmaker
 
 ROOT=Path(__file__).resolve().parents[2]
@@ -312,6 +312,113 @@ def test_postgresql_3500_history_messages_drain_while_live_batch_is_acked(pg_sch
         "error_queue":0,"elapsed_seconds":round(elapsed,3),"history_ack_per_second":round(history_acked/elapsed,2),
         "live_queue_to_ack_ms":round(live_elapsed_ms or 0,2),"unique_id_set_equal":True,
         "duplicate_ids":len(expected)-len(telemetry_ids),"retry_ids":0,"rejected_ids":0})
+
+
+def test_postgresql_600_message_burst_collects_every_batch(pg_schema):
+    """Always-on short CI burst retains all 12 results under the 600/50/6 acceptance profile."""
+    from concurrent.futures import ThreadPoolExecutor
+    from fastapi.testclient import TestClient
+    main=pg_schema["main"];Session=pg_schema["session"]
+    base=datetime.now(timezone.utc)+timedelta(hours=6)
+    rows=[payload(str(uuid.uuid4()),("furnace-melt-01","furnace-hold-01","furnace-homo-01")[i%3],
+        base+timedelta(milliseconds=i),False,720+i%20) for i in range(600)]
+    chunks=[rows[i:i+50] for i in range(0,600,50)]
+    started=time.perf_counter()
+    with TestClient(main.app) as api:
+        def send(index_and_batch):
+            index,batch=index_and_batch
+            response=api.post("/api/telemetry/ingest/batch",json={"messages":batch},
+                headers={"X-Gateway-Token":"demo-gateway-token"})
+            return index,response
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures=[pool.submit(send,item) for item in enumerate(chunks)]
+            # Resolve every future independently; no one exception can skip siblings.
+            results=[future.result() for future in futures]
+    elapsed=time.perf_counter()-started
+    assert len(results)==12
+    for index,response in results:
+        assert response.status_code==200
+        body=response.json()
+        assert body["accepted_count"]==50 and body["rejected_count"]==0
+        performance=body["performance"]
+        assert performance["sql_statements"]>=5
+        for name in ("authentication_ms","pool_acquisition_ms","transaction_execution_ms","commit_ms"):
+            assert isinstance(performance[name],(int,float)) and performance[name]>=0
+    expected={row["message_id"] for row in rows}
+    with Session() as db:
+        telemetry=set(db.scalars(select(main.Telemetry.message_id).where(main.Telemetry.message_id.in_(expected))).all())
+        receipts=set(db.scalars(select(main.TelemetryIngestionReceipt.message_id).where(
+            main.TelemetryIngestionReceipt.message_id.in_(expected))).all())
+        telemetry_count=db.scalar(select(func.count()).select_from(main.Telemetry).where(
+            main.Telemetry.message_id.in_(expected)))
+        receipt_count=db.scalar(select(func.count()).select_from(main.TelemetryIngestionReceipt).where(
+            main.TelemetryIngestionReceipt.message_id.in_(expected)))
+    assert telemetry==receipts==expected
+    assert telemetry_count==receipt_count==600
+    emit_profile("PG_600_CONCURRENT_BURST",{"generated":600,"attempted_batches":12,"batch_size":50,
+        "workers":6,"elapsed_seconds":round(elapsed,3),"acknowledged":600,
+        "persisted_telemetry":len(telemetry),"persisted_receipts":len(receipts),"duplicate_db_records":0})
+
+
+def test_postgresql_pool_acquisition_and_snapshot_lock_wait_are_measured(pg_schema):
+    from concurrent.futures import ThreadPoolExecutor
+    main=pg_schema["main"]
+    url=os.environ["ERPSON_PG_TEST_URL"]
+    engine=create_engine(url,connect_args={"options":f"-csearch_path={pg_schema['schema']}"},
+                         pool_size=1,max_overflow=0,pool_timeout=3)
+    PoolSession=sessionmaker(bind=engine,expire_on_commit=False)
+    old_session=main.SessionLocal
+    main.SessionLocal=PoolSession
+    event.listen(engine,"before_cursor_execute",main._measure_ingest_sql_start)
+    event.listen(engine,"after_cursor_execute",main._measure_ingest_sql_end)
+    try:
+        base=datetime.now(timezone.utc)+timedelta(hours=7)
+        def persist_with_stats(row):
+            stats={"sql_statements":0,"executemany_calls":0,"db_execute_ms":0.0,"db_transaction_ms":0.0}
+            token=main._ingest_sql_stats.set(stats)
+            try:
+                result=main.persist_batch_sync([main.TelemetryIn.model_validate(row)])[0]
+                return result,stats
+            finally:
+                main._ingest_sql_stats.reset(token)
+
+        held=engine.connect()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future=pool.submit(persist_with_stats,payload(str(uuid.uuid4()),"furnace-melt-01",base))
+            time.sleep(.15)
+            held.close()
+            outcome,pool_stats=future.result(timeout=5)
+        assert outcome["accepted"] and pool_stats["pool_acquisition_ms"]>=100
+
+        lock_conn=pg_schema["engine"].connect()
+        lock_tx=lock_conn.begin()
+        key="demo-tenant:furnace-hold-01"
+        lock_conn.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),{"key":key})
+        lock_entered=__import__("threading").Event()
+        def mark_lock_statement(_conn,_cursor,statement,_parameters,_context,_executemany):
+            if "pg_advisory_xact_lock" in statement.lower():lock_entered.set()
+        event.listen(engine,"before_cursor_execute",mark_lock_statement)
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future=pool.submit(persist_with_stats,payload(str(uuid.uuid4()),"furnace-hold-01",base+timedelta(seconds=1)))
+                saw_lock_query=lock_entered.wait(timeout=5)
+                time.sleep(.15)
+                lock_tx.commit();lock_conn.close()
+                outcome,lock_stats=future.result(timeout=5)
+        finally:
+            if lock_conn.closed is False:
+                lock_tx.rollback();lock_conn.close()
+            event.remove(engine,"before_cursor_execute",mark_lock_statement)
+        assert saw_lock_query and outcome["accepted"] and lock_stats["advisory_lock_wait_ms"]>=100
+        emit_profile("PG_POOL_AND_LOCK_WAIT",{"pool_acquisition_ms":round(pool_stats["pool_acquisition_ms"],2),
+            "advisory_lock_wait_ms":round(lock_stats["advisory_lock_wait_ms"],2),
+            "transaction_execution_ms":round(lock_stats["transaction_execution_ms"],2),
+            "commit_ms":round(lock_stats["commit_ms"],2)})
+    finally:
+        main.SessionLocal=old_session
+        event.remove(engine,"before_cursor_execute",main._measure_ingest_sql_start)
+        event.remove(engine,"after_cursor_execute",main._measure_ingest_sql_end)
+        engine.dispose()
 
 
 def test_postgresql_10min_normal_load_and_10msg_per_second_capacity(pg_schema):
