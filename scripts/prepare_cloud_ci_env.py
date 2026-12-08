@@ -116,6 +116,7 @@ def main() -> int:
         "ERPSON_DB_ADDITIONAL_RUNTIME_POOL_BUDGET": "1" if run_opcua_e2e else "0",
         "ERPSON_DB_OPCUA_POOL_SIZE": "1",
         "ERPSON_DB_OPCUA_MAX_OVERFLOW": "0",
+        "ERPSON_CLOUD_STARTUP_PREFLIGHT": "1",
     }
     if connection_budget_report:
         lines["ERPSON_CLOUD_CONNECTION_BUDGET_REPORT"] = connection_budget_report

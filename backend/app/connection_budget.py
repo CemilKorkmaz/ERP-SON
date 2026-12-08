@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 
+from .runtime_connection_registry import application_name_matches
+
 
 class ConnectionBudgetError(ValueError):
     pass
@@ -47,7 +49,7 @@ def attribute_runtime_sessions(rows: list[tuple[int, str | None, str | None]], *
     for backend_pid, application_name, state in rows:
         pid = _bounded_int("backend_pid", backend_pid, minimum=1, maximum=2_147_483_647)
         total += 1
-        if api_application_name and application_name == api_application_name:
+        if application_name_matches(application_name, api_application_name):
             api_labeled += 1
             if pid in api_backend_pids:
                 label = "cloud_api"
@@ -56,7 +58,7 @@ def attribute_runtime_sessions(rows: list[tuple[int, str | None, str | None]], *
                 # Matching app_name alone is not enough: stale/retained connections
                 # are external unless the live pool registry confirms this exact PID.
                 label = "cloud_api_unverified"
-        elif additional_application_name and application_name == additional_application_name:
+        elif application_name_matches(application_name, additional_application_name):
             additional_labeled += 1
             if pid in additional_backend_pids:
                 label = "opcua_e2e"

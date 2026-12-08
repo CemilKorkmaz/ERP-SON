@@ -84,11 +84,14 @@ def test_diagnostic_workflow_input_is_opt_in_and_never_shares_fixture_write_prof
     assert "--connection-budget" in workflow
     assert "ERPSON_DB_POOL_SIZE=\"$ERPSON_DB_POOL_SIZE\"" in workflow
     assert "ERPSON_DB_MAX_OVERFLOW=\"$ERPSON_DB_MAX_OVERFLOW\"" in workflow
-    assert "Do not open a second runtime-role preflight client" in workflow
-    assert workflow.index("Verify project, TLS, runtime role and application schema") < workflow.index("Start local API bound to loopback")
+    assert "same bounded connection pool" in workflow
+    assert workflow.index("Verify project, TLS, runtime role and application schema") < workflow.index("Verify read-only and start API")
     assert "ERPSON_DB_API_APPLICATION_NAME=\"$ERPSON_DB_API_APPLICATION_NAME\"" in workflow
     assert workflow.index("Stop API and flush bounded database diagnostics") < workflow.index("Create credential-free JSON and Markdown run reports")
-    assert "uvicorn backend.app.main:app --host 127.0.0.1 --port 8000 >/dev/null 2>&1" in workflow
+    assert "python backend/scripts/cloud_api_preflight.py >/dev/null 2>&1" in workflow
+    assert "ERPSON_CLOUD_STARTUP_PREFLIGHT=1" in workflow
+    benchmark_source = (ROOT / "scripts/phase231_mac_benchmark.py").read_text(encoding="utf-8")
+    assert "if os.getenv(\"ERPSON_CLOUD_STARTUP_PREFLIGHT\") != \"1\":" in benchmark_source
 
 
 def test_diagnostic_profile_is_fixed_to_600_messages_12_batches_and_six_workers():

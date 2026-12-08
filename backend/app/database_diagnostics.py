@@ -233,6 +233,8 @@ def emit_event(event: str, fields: dict[str, Any] | None = None) -> None:
         "configured_connect_timeout_seconds", "pool_capacity", "peak_checked_out_connections",
         "peak_overflow", "new_connection_count", "connection_attempt_count", "invalidated_connection_count",
         "failed_connection_count", "checkout_count", "checkin_count", "physical_close_count",
+        "connection_identity_checks", "protocol_pid_matches_server_count",
+        "application_name_matches_expected_count", "supavisor_prefixed_application_name_count",
         "checkout_wait_ms", "connection_establishment_ms", "failure_count",
         "event_dropped_count", "stage_timings", "connection_failures", "stage_failure_counts",
         "stage_timing_counts", "process_label", "retryable",
@@ -434,6 +436,17 @@ def process_label() -> str:
     return value if value in SAFE_PROCESS_LABELS else "other"
 
 
+def record_connection_identity(*, protocol_pid_matches_server: bool,
+                               application_name_matches: bool,
+                               supavisor_application_name: bool) -> None:
+    """Count verified identity facts only; never retain raw PIDs or app names."""
+    with _lock:
+        _counters["connection_identity_checks"] += 1
+        _counters["protocol_pid_matches_server"] += int(protocol_pid_matches_server)
+        _counters["application_name_matches_expected"] += int(application_name_matches)
+        _counters["supavisor_prefixed_application_name"] += int(supavisor_application_name)
+
+
 def pool_snapshot(pool, pool_size: int, max_overflow: int, pool_timeout: float,
                   connect_timeout: int) -> dict[str, Any]:
     try:
@@ -470,6 +483,10 @@ def pool_snapshot(pool, pool_size: int, max_overflow: int, pool_timeout: float,
             "checkout_count": int(_counters["checkout_count"]),
             "checkin_count": int(_counters["checkin_count"]),
             "physical_close_count": int(_counters["physical_close_count"]),
+            "connection_identity_checks": int(_counters["connection_identity_checks"]),
+            "protocol_pid_matches_server_count": int(_counters["protocol_pid_matches_server"]),
+            "application_name_matches_expected_count": int(_counters["application_name_matches_expected"]),
+            "supavisor_prefixed_application_name_count": int(_counters["supavisor_prefixed_application_name"]),
             "connection_invalidated": bool(_counters["invalidated_connection_count"]),
             "checkout_wait_ms": metrics["checkout_wait_ms"],
             "connection_establishment_ms": metrics["connection_establishment_ms"],

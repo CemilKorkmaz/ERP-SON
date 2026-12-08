@@ -20,6 +20,7 @@ def _assert_provisioned_role_cap_and_api_burst(runtime_url, admin_conninfo, runt
     import sys
     from concurrent.futures import ThreadPoolExecutor
     from datetime import timedelta
+    from backend.app.runtime_connection_registry import active_backend_pids
 
     from fastapi.testclient import TestClient
     from psycopg import connect
@@ -37,9 +38,11 @@ def _assert_provisioned_role_cap_and_api_burst(runtime_url, admin_conninfo, runt
     additional_application_name = f"erp-son-ci-opcua-{uuid.uuid4().hex[:12]}"
     old_registry_path = os.environ.get("ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE")
     old_process_label = os.environ.get("ERPSON_DB_PROCESS_LABEL")
+    old_api_application_name = os.environ.get("ERPSON_DB_API_APPLICATION_NAME")
     registry_path = tmp_path / "live-runtime-pool.jsonl"
     os.environ["ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE"] = str(registry_path)
     os.environ["ERPSON_DB_PROCESS_LABEL"] = "cloud_api"
+    os.environ["ERPSON_DB_API_APPLICATION_NAME"] = api_application_name
     external_engine = create_engine(runtime_url, connect_args={"connect_timeout": 3,
         "application_name": "erp-son-ci-independent"}, pool_size=1, max_overflow=0)
     external_connection = external_engine.connect()
@@ -86,6 +89,108 @@ def _assert_provisioned_role_cap_and_api_burst(runtime_url, admin_conninfo, runt
     bounded_report = json.loads((tmp_path / "budget-two.json").read_text())
     assert bounded_report["planned_connection_budget"] == 4
     assert bounded_report["within_role_limit"] is True
+    assert bounded_report["budget_observation_samples"] == 3
+    assert bounded_report["external_session_counts_over_window"] == [1, 1, 1], f"bounded report: {bounded_report}"
+    assert bounded_report["initial_external_session_count"] == 1, f"bounded report: {bounded_report}"
+    assert bounded_report["preflight_client_engine_disposed"] is True
+    assert bounded_report["preflight_connection_excluded_from_observed_count"] is True
+    assert bounded_report["preflight_physical_connections_created"] == 1
+    assert bounded_report["preflight_connection_checkouts"] == 1
+    assert set(bounded_report["other_idle_session_age_buckets"]) == {
+        "under_5_seconds", "5_to_30_seconds", "30_to_120_seconds",
+        "120_seconds_or_more", "unknown"}
+    assert all(isinstance(value, int) and value >= 0
+        for value in bounded_report["other_idle_session_age_buckets"].values())
+
+    # Integration regression: the same cloud_api process performs the complete read-only
+    # preflight, keeps its one verified DBAPI connection checked into the bounded pool,
+    # then serves readiness without opening another runtime-role backend connection.
+    import urllib.request
+    api_report = tmp_path / "api-startup-budget.json"
+    api_diagnostics = tmp_path / "api-startup-diagnostics.jsonl"
+    api_registry = tmp_path / "api-startup-registry.jsonl"
+    api_env = dict(cli_env)
+    api_env.update({
+        "DATABASE_URL": runtime_url.render_as_string(hide_password=False),
+        "ERPSON_EXPECTED_RUNTIME_ROLE": runtime_role,
+        "ERPSON_DB_POOL_SIZE": "2", "ERPSON_DB_MAX_OVERFLOW": "0",
+        "ERPSON_DB_POOL_TIMEOUT_SECONDS": "30", "ERPSON_DB_CONNECT_TIMEOUT_SECONDS": "10",
+        "ERPSON_DB_API_PROCESS_COUNT": "1", "ERPSON_DB_RESERVED_CONNECTIONS": "1",
+        "ERPSON_DB_ADDITIONAL_RUNTIME_POOL_BUDGET": "0",
+        "ERPSON_DB_APPLICATION_NAME": api_application_name,
+        "ERPSON_DB_API_APPLICATION_NAME": api_application_name,
+        "ERPSON_DB_ADDITIONAL_RUNTIME_APPLICATION_NAME": additional_application_name,
+        "ERPSON_DB_PROCESS_LABEL": "cloud_api",
+        "ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE": str(api_registry),
+        "ERPSON_CLOUD_CONNECTION_BUDGET_REPORT": str(api_report),
+        "ERPSON_CLOUD_DIAGNOSTICS_FILE": str(api_diagnostics),
+        "ERPSON_CLOUD_STARTUP_PREFLIGHT": "1",
+        "APP_ENV": "cloud_test",
+    })
+    api_process = subprocess.Popen([sys.executable, str(Path(__file__).resolve().parents[1] /
+        "backend/scripts/cloud_api_preflight.py")], cwd=Path(__file__).resolve().parents[1],
+        env=api_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if api_process.poll() is not None:
+                raise AssertionError(f"integrated API startup exited early: {api_process.returncode}")
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:8000/ready", timeout=1) as response:
+                    assert response.status == 200
+                    break
+            except Exception:
+                time.sleep(.1)
+        else:
+            raise AssertionError("integrated API read-only preflight/readiness timed out")
+        startup_budget = json.loads(api_report.read_text())
+        assert startup_budget["preflight_connection_reused"] is True
+        assert startup_budget["preflight_client_engine_disposed"] is False
+        assert startup_budget["preflight_physical_connections_created"] == 1
+        assert startup_budget["preflight_connection_checkouts"] == 1
+        assert startup_budget["within_role_limit"] is True
+    finally:
+        api_process.terminate()
+        try:
+            api_process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            api_process.kill()
+            api_process.wait(timeout=5)
+    diagnostic_events = [json.loads(line) for line in api_diagnostics.read_text().splitlines()]
+    summary = [event for event in diagnostic_events if event.get("event") == "database_pool_summary"][-1]
+    assert summary["new_connection_count"] == 1
+    assert summary["physical_close_count"] == 1
+    assert summary["connection_identity_checks"] == 1
+    assert summary["protocol_pid_matches_server_count"] == 1
+    assert summary["application_name_matches_expected_count"] == 1
+    assert active_backend_pids(str(api_registry), "cloud_api") == set()
+
+    # Two genuine external sessions make pool=2 + external=2 + reserve=1 exceed
+    # CONNECTION LIMIT 4. The integrated launcher must exit before Uvicorn/readiness.
+    second_external_engine = create_engine(runtime_url, connect_args={"application_name": "erp-son-ci-independent-two"},
+        pool_size=1, max_overflow=0)
+    second_external_connection = second_external_engine.connect()
+    try:
+        blocked_env = dict(api_env)
+        blocked_env["ERPSON_CLOUD_CONNECTION_BUDGET_REPORT"] = str(tmp_path / "api-startup-blocked.json")
+        blocked_env["ERPSON_CLOUD_DIAGNOSTICS_FILE"] = str(tmp_path / "api-startup-blocked-diagnostics.jsonl")
+        blocked = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] /
+            "backend/scripts/cloud_api_preflight.py")], cwd=Path(__file__).resolve().parents[1],
+            env=blocked_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=False)
+        assert blocked.returncode != 0, f"integrated preflight unexpectedly passed: {blocked.returncode}"
+        blocked_budget = json.loads((tmp_path / "api-startup-blocked.json").read_text())
+        assert blocked_budget["within_role_limit"] is False, f"integrated blocked budget: {blocked_budget}"
+        assert blocked_budget["block_reason"] == "connection_budget_exceeded", f"integrated blocked budget: {blocked_budget}"
+        assert blocked_budget["initial_external_session_count"] == 2, f"integrated blocked budget: {blocked_budget}"
+        assert blocked_budget["external_session_counts_over_window"] == [2, 2, 2], f"integrated blocked budget: {blocked_budget}"
+        assert blocked_budget["budget_wait_resolved"] is False, f"integrated blocked budget: {blocked_budget}"
+        with connect(admin_conninfo) as admin:
+            assert admin.execute("SELECT count(*) FROM pg_stat_activity WHERE usename=%s",
+                (runtime_role,)).fetchone()[0] == 2
+    finally:
+        second_external_connection.close()
+        second_external_engine.dispose()
+
     # Simulate a retained idle server-side session with the API app label but no live
     # QueuePool registry entry. It must remain external rather than being exempted.
     retained_engine = create_engine(runtime_url, connect_args={"application_name": api_application_name},
@@ -99,6 +204,10 @@ def _assert_provisioned_role_cap_and_api_burst(runtime_url, admin_conninfo, runt
         assert retained_report["api_owned_runtime_connections"] == 0
         assert retained_report["unverified_api_label_connections"] == 1
         assert retained_report["other_concurrent_runtime_connections"] == 2
+        assert set(retained_report["other_idle_session_age_buckets"]) == {
+            "under_5_seconds", "5_to_30_seconds", "30_to_120_seconds",
+            "120_seconds_or_more", "unknown"}
+        assert retained_report["external_session_counts_over_window"] == [2, 2, 2], f"retained report: {retained_report}"
         assert retained_report["planned_connection_budget"] == 5
     finally:
         retained_connection.close()
@@ -274,7 +383,6 @@ def _assert_provisioned_role_cap_and_api_burst(runtime_url, admin_conninfo, runt
                 poll_stop.set()
                 poller.join(timeout=2)
                 engine.dispose()
-                from backend.app.runtime_connection_registry import active_backend_pids
                 assert active_backend_pids(str(registry_path), "cloud_api") == set()
                 with connect(admin_conninfo) as admin:
                     assert admin.execute("SELECT count(*) FROM pg_stat_activity WHERE usename=%s",
@@ -298,6 +406,10 @@ def _assert_provisioned_role_cap_and_api_burst(runtime_url, admin_conninfo, runt
             os.environ.pop("ERPSON_DB_PROCESS_LABEL", None)
         else:
             os.environ["ERPSON_DB_PROCESS_LABEL"] = old_process_label
+        if old_api_application_name is None:
+            os.environ.pop("ERPSON_DB_API_APPLICATION_NAME", None)
+        else:
+            os.environ["ERPSON_DB_API_APPLICATION_NAME"] = old_api_application_name
 
 
 @pytest.mark.skipif(

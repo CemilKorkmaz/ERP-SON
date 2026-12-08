@@ -242,7 +242,7 @@ async def exercise_path(report: dict, cleanup, token: str, tmp: Path) -> None:
             pool_timeout=float(os.environ.get("ERPSON_DB_POOL_TIMEOUT_SECONDS", "30")),
             pool_pre_ping=True, pool_recycle=1800, pool_reset_on_return="rollback")
         from backend.app.runtime_connection_registry import attach_runtime_engine_registry
-        attach_runtime_engine_registry(engine, "opcua_e2e")
+        attach_runtime_engine_registry(engine, "opcua_e2e", opcua_application_name)
         deadline = time.monotonic() + 45
         telemetry_rows = []
         receipt_ids: set[str] = set()
