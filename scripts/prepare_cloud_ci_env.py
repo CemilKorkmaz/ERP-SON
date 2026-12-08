@@ -27,6 +27,7 @@ def stop(message: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--require-benchmark", action="store_true")
+    parser.add_argument("--require-burst-diagnostic", action="store_true")
     parser.add_argument("--require-opcua-e2e", action="store_true")
     required_args = parser.parse_args()
     root = Path(os.environ.get("RUNNER_TEMP", "/tmp")).resolve()
@@ -41,7 +42,7 @@ def main() -> int:
         stop("configured Supabase project ref does not match the authorized project")
     if not expected_host or not ca_b64 or not runtime_raw:
         stop("runtime DSN, expected host, or CA bundle is missing")
-    if (required_args.require_benchmark or required_args.require_opcua_e2e) and (not cleanup_raw or not gateway_token):
+    if (required_args.require_benchmark or required_args.require_burst_diagnostic or required_args.require_opcua_e2e) and (not cleanup_raw or not gateway_token):
         stop("cloud write test requires the dedicated scoped cleanup DSN and CI Gateway token")
     if required_args.require_opcua_e2e and os.environ.get("ERPSON_CLOUD_OPCUA_E2E_ENABLED") != "true":
         stop("OPC UA cloud E2E additionally requires ERPSON_CLOUD_OPCUA_E2E_ENABLED=true")

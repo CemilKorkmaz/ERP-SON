@@ -4,6 +4,7 @@ import uuid
 from datetime import datetime, timezone, timedelta
 from fastapi.testclient import TestClient
 
+from backend.app import main
 from backend.app.main import app, SessionLocal, Telemetry, MachineLatestValue, Hub
 from gateway.core import StoreAndForward, HttpDelivery
 from sqlalchemy import select
@@ -72,6 +73,28 @@ def test_e_permanent_rejection_is_retained_and_reprocessable(tmp_path):
 
 def test_f_gateway_batch_requires_authentication():
     assert client.post("/api/telemetry/ingest/batch", json={"messages": [item()]}).status_code == 401
+
+def test_http_500_failure_is_categorized_without_echoing_database_error(caplog, monkeypatch):
+    import logging
+    class DriverError(Exception):
+        sqlstate = "40P01"
+    class DatabaseError(Exception):
+        orig = DriverError("DSN=DO_NOT_LEAK secret=DO_NOT_LEAK")
+    def fail_persist(_payloads):
+        raise DatabaseError("request payload DO_NOT_LEAK")
+    monkeypatch.setattr(main,"persist_batch_sync",fail_persist)
+    caplog.set_level(logging.ERROR,logger="erp.telemetry.ingestion")
+    response=client.post("/api/telemetry/ingest/batch",json={"messages":[item()]},headers=HEADERS)
+    assert response.status_code==500
+    detail=response.json()["detail"]
+    assert detail["message"]=="Telemetry ingestion failed"
+    assert detail["error_category"]=="deadlock"
+    assert detail["failure_stage"]=="batch_persistence" and detail["sqlstate"]=="40P01"
+    assert isinstance(detail["duration_ms"],(int,float))
+    rendered="\n".join(record.message for record in caplog.records)
+    assert "deadlock" in rendered and "40P01" in rendered
+    assert "DO_NOT_LEAK" not in rendered+response.text
+
 
 def test_g_batch_size_is_capped_at_500():
     response = client.post("/api/telemetry/ingest/batch", json={"messages": [item()] * 501}, headers=HEADERS)

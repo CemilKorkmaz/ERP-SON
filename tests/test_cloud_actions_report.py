@@ -74,7 +74,8 @@ def test_benchmark_report_reconciliation_gate_and_nested_metrics_are_allowlisted
         "acknowledged_but_not_persisted_ids_count": 0, "unsent_ids_count": 0,
         "confirmed_missing_ids_count": 0, "unknown_unverified_ids_count": 0,
         "database_reconciliation_available": True, "message_id_integrity": True,
-        "cleanup_succeeded": True, "duplicate_telemetry_records": 0,
+        "server_transactions_settled": True, "normal_drain_deadline_exceeded": False,
+        "normal_ending_queue_batches": 0, "cleanup_succeeded": True, "duplicate_telemetry_records": 0,
         "duplicate_receipt_records": 0,
         "burst_sql_statement_calls_per_batch": {"count": 12, "p50": 5, "p95": 5, "p99": 5, "max": 5},
         "api_ack_ms": {"count": 900, "p50": 10, "p95": 20, "p99": 30, "max": 40},
@@ -83,6 +84,8 @@ def test_benchmark_report_reconciliation_gate_and_nested_metrics_are_allowlisted
         "normal": {"generated": 900, "attempted": 900, "acknowledged": 900,
                    "api_ack_ms": {"count": 900, "p95": 20, "password": "DO_NOT_LEAK"},
                    "database_metrics": {"commit_ms": {"count": 900, "p95": 2},
+                                        "authentication_sql_statements": {"count": 900, "p50": 1, "p95": 1},
+                                        "ingestion_sql_statements": {"count": 900, "p50": 6, "p95": 7},
                                         "dsn": "DO_NOT_LEAK"}},
         "burst": {"generated": 600, "attempted": 600, "acknowledged": 600},
         "message_ids": ["DO_NOT_LEAK"], "database_url": "postgresql://DO_NOT_LEAK",
@@ -106,6 +109,8 @@ def test_benchmark_report_reconciliation_gate_and_nested_metrics_are_allowlisted
     assert clean["transport_error_categories"] == {"ReadError": 1, "other": 2}
     assert clean["http_status_error_attempts"] == {"503": 1, "other": 1}
     assert clean["normal"]["database_metrics"]["commit_ms"]["p95"] == 2
+    assert clean["normal"]["database_metrics"]["authentication_sql_statements"]["p95"] == 1
+    assert clean["normal"]["database_metrics"]["ingestion_sql_statements"]["p95"] == 7
     assert clean["burst_api_ack_ms"]["p95"] == 30
     assert report["metrics"]["unknown_unverified_id_count"] == 0
     assert report["metrics"]["estimated_lost_message_count"] == 0

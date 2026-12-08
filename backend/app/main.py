@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import asyncio
 import hashlib
 import hmac
 import contextvars
+import logging
+import threading
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -21,7 +24,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, W
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select, text, tuple_, event
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, TimeoutError as SQLAlchemyTimeoutError
 
 from .database import Base, SessionLocal, engine
 from .auth import UserContext, current_user, user_from_token, websocket_user
@@ -32,12 +35,108 @@ from .models import (AlarmAcknowledgement, AlarmEvent, AuditLog, Factory, Factor
                      GatewayHealth, ProductionLine, PlcDevice, Tag, TagMapping, MaintenanceOrder, ProductionOrder)
 
 _ingest_sql_stats: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("ingest_sql_stats", default=None)
+_ingest_logger = logging.getLogger("erp.telemetry.ingestion")
+_BENCHMARK_RUN_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+_benchmark_run_lock = threading.Lock()
+_benchmark_run_counts: dict[str, dict[str, int]] = {}
+_INGESTION_STAGES = {"gateway_authorization", "pool_checkout", "scope_validation", "machine_lookup",
+    "receipt_lookup", "advisory_lock", "snapshot_lock", "telemetry_insert", "receipt_insert",
+    "snapshot_upsert", "transaction_commit", "post_commit_fanout", "batch_persistence"}
+_SAFE_EXCEPTION_CLASSES = {"IntegrityError", "OperationalError", "ProgrammingError", "DatabaseError",
+    "TimeoutError", "PoolTimeout", "ConnectionError", "ConnectionResetError", "InterfaceError",
+    "DataError", "SerializationFailure", "DeadlockDetected", "LockNotAvailable"}
+
+
+def _sqlstate_from_exception(exc: BaseException) -> str | None:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    for _ in range(6):
+        if current is None or id(current) in seen:
+            break
+        seen.add(id(current))
+        original = getattr(current, "orig", None)
+        for candidate in (current, original, getattr(original, "diag", None)):
+            if candidate is None:
+                continue
+            value = getattr(candidate, "sqlstate", None) or getattr(candidate, "pgcode", None)
+            if isinstance(value, str):
+                value = value.upper()
+                if len(value) == 5 and value.isalnum():
+                    return value
+        current = original if isinstance(original, BaseException) else current.__cause__ or current.__context__
+    return None
+
+
+def classify_ingestion_error(exc: BaseException) -> tuple[str, str | None]:
+    sqlstate = _sqlstate_from_exception(exc)
+    if sqlstate == "40P01": return "deadlock", sqlstate
+    if sqlstate == "40001": return "serialization_failure", sqlstate
+    if sqlstate == "55P03": return "lock_timeout", sqlstate
+    if sqlstate == "57014": return "statement_timeout", sqlstate
+    if sqlstate and sqlstate.startswith("08"): return "connection_failure", sqlstate
+    if sqlstate and sqlstate.startswith("23"): return "integrity_violation", sqlstate
+    names = {type(exc).__name__}
+    original = getattr(exc, "orig", None)
+    if original is not None: names.add(type(original).__name__)
+    if isinstance(exc, SQLAlchemyTimeoutError) or names & {"PoolTimeout", "TimeoutError"}:
+        return "pool_timeout", sqlstate
+    if names & {"OperationalError", "InterfaceError", "ConnectionError", "ConnectionResetError"}:
+        return "connection_failure", sqlstate
+    if isinstance(exc, IntegrityError): return "integrity_violation", sqlstate
+    if names & {"SerializationFailure"}: return "serialization_failure", sqlstate
+    if names & {"DeadlockDetected"}: return "deadlock", sqlstate
+    if names & {"LockNotAvailable"}: return "lock_timeout", sqlstate
+    return "unexpected_application_error", sqlstate
+
+
+def record_ingestion_failure(exc: BaseException, stage: str, started_at: float,
+                             run_id: str | None = None) -> dict[str, Any]:
+    category, sqlstate = classify_ingestion_error(exc)
+    safe_stage = stage if stage in _INGESTION_STAGES else "batch_persistence"
+    class_name = type(exc).__name__
+    diagnostic = {"event": "telemetry_ingestion_failure", "stage": safe_stage,
+        "category": category, "sqlstate": sqlstate,
+        "exception_class": class_name if class_name in _SAFE_EXCEPTION_CLASSES else "Other",
+        "duration_ms": round(max(0.0, (time.perf_counter() - started_at) * 1000), 3)}
+    if isinstance(run_id, str) and _BENCHMARK_RUN_ID_RE.fullmatch(run_id):
+        diagnostic["benchmark_run_id"] = run_id
+    _ingest_logger.error(json.dumps(diagnostic, sort_keys=True, separators=(",", ":")))
+    return {"error_category": category, "failure_stage": safe_stage, "sqlstate": sqlstate}
+
+
+def _benchmark_run_enter(run_id: str | None) -> str | None:
+    if APP_ENV != "cloud_test" or not isinstance(run_id, str) or not _BENCHMARK_RUN_ID_RE.fullmatch(run_id):
+        return None
+    with _benchmark_run_lock:
+        counts = _benchmark_run_counts.setdefault(run_id, {"started": 0, "completed": 0, "active": 0})
+        counts["started"] += 1
+        counts["active"] += 1
+    return run_id
+
+
+def _benchmark_run_leave(run_id: str | None) -> None:
+    if run_id is None:
+        return
+    with _benchmark_run_lock:
+        counts = _benchmark_run_counts.get(run_id)
+        if counts is not None:
+            counts["completed"] += 1
+            counts["active"] = max(0, counts["active"] - 1)
+
+
+def benchmark_run_status(run_id: str) -> dict[str, int]:
+    with _benchmark_run_lock:
+        counts = _benchmark_run_counts.get(run_id, {"started": 0, "completed": 0, "active": 0})
+        return dict(counts)
+
 
 @event.listens_for(engine, "before_cursor_execute")
 def _measure_ingest_sql_start(_conn, _cursor, _statement, _parameters, context, executemany):
     stats = _ingest_sql_stats.get()
     if stats is not None:
         stats["sql_statements"] += 1
+        phase = stats.get("sql_phase", "ingestion")
+        stats[f"{phase}_sql_statements"] = stats.get(f"{phase}_sql_statements", 0) + 1
         if executemany: stats["executemany_calls"] += 1
     context._erp_ingest_sql_start = time.perf_counter()
     artificial_ms = float(os.getenv("ERPSON_TEST_DB_RTT_MS", "0"))
@@ -157,7 +256,12 @@ class MqttAckListener:
                 payload = _serialize(row)
             if self.loop and not self.loop.is_closed():
                 asyncio.run_coroutine_threadsafe(hub.publish({"type":"telemetry","data":payload}), self.loop)
-        except Exception as exc: print(f"Rejected MQTT ingestion ACK: {exc}")
+        except Exception as exc:
+            exception_class = type(exc).__name__
+            safe_class = exception_class if exception_class in _SAFE_EXCEPTION_CLASSES else "Other"
+            logging.getLogger("erp.telemetry.mqtt").warning(json.dumps({
+                "event": "mqtt_ingestion_ack_rejected", "exception_class": safe_class},
+                sort_keys=True, separators=(",", ":")))
     def stop(self) -> None:
         if self.client: self.client.loop_stop(); self.client.disconnect()
 
@@ -246,11 +350,16 @@ async def authorize_gateway_identity(tenant_id: str, factory_id: str, gateway_id
     token_hash = hashlib.sha256(token.encode()).hexdigest()
     def lookup() -> bool:
         with SessionLocal() as db:
-            row = db.scalar(select(Gateway).where(Gateway.id == gateway_id, Gateway.tenant_id == tenant_id,
-                Gateway.factory_id == factory_id, Gateway.revoked_at.is_(None)))
-            tenant = db.get(Tenant, tenant_id); factory = db.get(Factory, factory_id)
-            return bool(row and row.credential_hash and hmac.compare_digest(row.credential_hash, token_hash)
-                        and tenant and tenant.is_active and factory and factory.tenant_id == tenant_id and factory.is_active)
+            scope = db.execute(select(Gateway, Tenant, Factory)
+                .join(Tenant, Tenant.id == Gateway.tenant_id)
+                .join(Factory, (Factory.id == Gateway.factory_id) & (Factory.tenant_id == Tenant.id))
+                .where(Gateway.id == gateway_id, Gateway.tenant_id == tenant_id,
+                    Gateway.factory_id == factory_id, Gateway.revoked_at.is_(None))).first()
+            if not scope:
+                return False
+            gateway, tenant, factory = scope
+            return bool(gateway.credential_hash and hmac.compare_digest(gateway.credential_hash, token_hash)
+                        and tenant.is_active and factory.tenant_id == tenant_id and factory.is_active)
     return await asyncio.to_thread(lookup)
 
 async def authorize_gateway(payload: TelemetryIn, token: str | None) -> bool:
@@ -345,6 +454,7 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
     tx_start = time.perf_counter()
     transaction_work_start = tx_start
     sql_stats = _ingest_sql_stats.get()
+    stage = "pool_checkout"
     try:
         with SessionLocal() as db:
             pool_started = time.perf_counter()
@@ -355,6 +465,7 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
             transaction_work_start = time.perf_counter()
             # Batch API scope is one principal. One joined lookup replaces per-message Tenant/Factory/Gateway gets.
             first = payloads[candidate_indexes[0]]
+            stage = "scope_validation"
             scope = db.execute(select(Tenant, Factory, Gateway)
                 .join(Factory, Factory.tenant_id == Tenant.id)
                 .join(Gateway, (Gateway.tenant_id == Tenant.id) & (Gateway.factory_id == Factory.id))
@@ -363,11 +474,13 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
                             and all((p.tenant_id, p.factory_id, p.gateway_id) == (first.tenant_id, first.factory_id, first.gateway_id)
                                     for p in payloads))
             machine_ids = {payloads[i].machine_id for i in candidate_indexes}
+            stage = "machine_lookup"
             machine_rows = db.scalars(select(Machine).where(Machine.id.in_(machine_ids),
                 Machine.tenant_id == first.tenant_id, Machine.factory_id == first.factory_id,
                 Machine.gateway_id == first.gateway_id, Machine.is_active.is_(True))).all() if scope_ok else []
             machines = {row.id: row for row in machine_rows}
             message_ids = {str(payloads[i].message_id) for i in candidate_indexes}
+            stage = "receipt_lookup"
             receipt_rows = db.scalars(select(TelemetryIngestionReceipt).where(
                 TelemetryIngestionReceipt.message_id.in_(message_ids))).all()
             receipts = {row.message_id: row for row in receipt_rows}
@@ -397,11 +510,35 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
                 machine_keys = sorted({(payloads[i].tenant_id, payloads[i].machine_id) for i in new_indexes})
                 if db.bind.dialect.name == "postgresql":
                     lock_keys = [f"{tenant_id}:{machine_id}" for tenant_id, machine_id in machine_keys]
+                    stage = "advisory_lock"
                     lock_started = time.perf_counter()
-                    db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(k, 0)) "
-                                    "FROM unnest(CAST(:keys AS text[])) AS lock_keys(k) ORDER BY k"), {"keys": lock_keys})
+                    lock_metrics = db.execute(text("""
+                        WITH RECURSIVE ordered_keys AS MATERIALIZED (
+                            SELECT row_number() OVER (ORDER BY k)::bigint AS position, k
+                            FROM unnest(CAST(:keys AS text[])) AS lock_keys(k)
+                        ), started AS MATERIALIZED (
+                            SELECT clock_timestamp() AS started_at
+                        ), acquired(position, started_at) AS (
+                            SELECT 0::bigint, started.started_at FROM started
+                            UNION ALL
+                            SELECT ordered_keys.position, acquired.started_at
+                            FROM acquired
+                            JOIN ordered_keys ON ordered_keys.position = acquired.position + 1
+                            CROSS JOIN LATERAL (
+                                SELECT pg_advisory_xact_lock(hashtextextended(ordered_keys.k, 0))
+                            ) AS lock_call
+                        )
+                        SELECT extract(epoch FROM (clock_timestamp() - min(started_at))) * 1000 AS db_elapsed_ms,
+                               count(*) - 1 AS lock_count
+                        FROM acquired
+                    """), {"keys": lock_keys}).one()
+                    lock_query_ms = (time.perf_counter() - lock_started) * 1000
+                    db_lock_elapsed_ms = float(lock_metrics.db_elapsed_ms or 0.0)
                     if sql_stats is not None:
-                        sql_stats["advisory_lock_wait_ms"] = (time.perf_counter() - lock_started) * 1000
+                        sql_stats["advisory_lock_wait_ms"] = db_lock_elapsed_ms
+                        sql_stats["advisory_lock_query_ms"] = lock_query_ms
+                        sql_stats["advisory_lock_round_trip_ms"] = max(0.0, lock_query_ms-db_lock_elapsed_ms)
+                stage = "snapshot_lock"
                 snapshot_lock_started = time.perf_counter()
                 snapshots = db.scalars(select(MachineLatestValue).where(
                     tuple_(MachineLatestValue.tenant_id, MachineLatestValue.machine_id).in_(machine_keys)
@@ -425,7 +562,9 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
                     receipt_bulk.append({"message_id": mid, "tenant_id": p.tenant_id, "factory_id": p.factory_id,
                         "gateway_id": p.gateway_id, "payload_hash": hashes[i], "accepted_at": datetime.now(timezone.utc),
                         "disposition": "inserted"})
+                stage = "telemetry_insert"
                 db.execute(Telemetry.__table__.insert(), telemetry_rows)
+                stage = "receipt_insert"
                 db.execute(TelemetryIngestionReceipt.__table__.insert(), receipt_bulk)
 
                 # Only the newest candidate for each machine can become the snapshot. The database
@@ -449,6 +588,7 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
                         "values_json": values[i]})
                 applied_keys: set[tuple[str, str]] = set()
                 if snapshot_bulk:
+                    stage = "snapshot_upsert"
                     if db.bind.dialect.name == "postgresql":
                         from sqlalchemy.dialects.postgresql import insert as dialect_insert
                     elif db.bind.dialect.name == "sqlite":
@@ -491,6 +631,7 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
                                   "duplicate": False, "status": "inserted"}
                 if sql_stats is not None:
                     sql_stats["transaction_execution_ms"] = (time.perf_counter() - transaction_work_start) * 1000
+                stage = "transaction_commit"
                 commit_started = time.perf_counter()
                 try:
                     db.commit()
@@ -511,7 +652,9 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
             if sql_stats is not None: sql_stats["db_transaction_ms"] = (time.perf_counter() - tx_start) * 1000
             return [r or {"message_id": str(p.message_id), "accepted": False, "duplicate": False,
                     "status": "retry", "error": "Batch outcome missing"} for p, r in zip(payloads, results)]
-    except IntegrityError:
+    except IntegrityError as exc:
+        diagnostic = record_ingestion_failure(exc, stage, tx_start,
+            sql_stats.get("benchmark_run_id") if sql_stats else None)
         if sql_stats is not None:
             sql_stats["db_transaction_ms"] = (time.perf_counter() - tx_start) * 1000
             sql_stats["transaction_execution_ms"] = max(0.0, (time.perf_counter() - transaction_work_start) * 1000
@@ -521,30 +664,34 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
         for i in candidate_indexes:
             if results[i] is None or results[i].get("status") == "inserted":
                 results[i] = {"message_id": str(payloads[i].message_id), "accepted": False,
-                              "duplicate": False, "status": "retry", "error": "Concurrent receipt conflict; retry"}
+                    "duplicate": False, "status": "retry", "error": "Batch transaction failed; bounded retry allowed",
+                    **diagnostic}
         for alias, owner in aliases.items():
             if results[owner] and results[owner].get("accepted"):
                 results[alias] = {"message_id": str(payloads[alias].message_id), "accepted": False,
-                                  "duplicate": False, "status": "retry", "error": "Owner transaction rolled back"}
+                    "duplicate": False, "status": "retry", "error": "Owner transaction rolled back", **diagnostic}
         return [r or {"message_id": str(p.message_id), "accepted": False, "duplicate": False,
-                "status": "retry", "error": "Batch integrity conflict; retry"} for p, r in zip(payloads, results)]
+                "status": "retry", "error": "Batch transaction failed; bounded retry allowed", **diagnostic}
+                for p, r in zip(payloads, results)]
     except Exception as exc:
+        diagnostic = record_ingestion_failure(exc, stage, tx_start,
+            sql_stats.get("benchmark_run_id") if sql_stats else None)
         if sql_stats is not None:
             sql_stats["db_transaction_ms"] = (time.perf_counter() - tx_start) * 1000
             sql_stats["transaction_execution_ms"] = max(0.0, (time.perf_counter() - transaction_work_start) * 1000
                 - float(sql_stats.get("commit_ms", 0.0)))
-        category = type(exc).__name__
-        if APP_ENV == "test": category += ":" + str(getattr(exc, "orig", exc))[:120]
         for i in candidate_indexes:
             if results[i] is None or results[i].get("status") == "inserted":
                 results[i] = {"message_id": str(payloads[i].message_id), "accepted": False,
-                              "duplicate": False, "status": "retry", "error": f"Batch persistence error ({category})"}
+                    "duplicate": False, "status": "retry", "error": "Batch transaction failed; bounded retry allowed",
+                    **diagnostic}
         for alias, owner in aliases.items():
             if results[owner] and results[owner].get("accepted"):
                 results[alias] = {"message_id": str(payloads[alias].message_id), "accepted": False,
-                                  "duplicate": False, "status": "retry", "error": "Owner transaction rolled back"}
+                    "duplicate": False, "status": "retry", "error": "Owner transaction rolled back", **diagnostic}
         return [r or {"message_id": str(p.message_id), "accepted": False, "duplicate": False,
-                "status": "retry", "error": f"Batch persistence error ({category})"} for p, r in zip(payloads, results)]
+                "status": "retry", "error": "Batch transaction failed; bounded retry allowed", **diagnostic}
+                for p, r in zip(payloads, results)]
 
 async def ingest(payload: TelemetryIn) -> dict[str, Any]:
     created = await persist(payload)
@@ -623,44 +770,105 @@ def gateway_health(user: UserContext = Depends(current_user)) -> list[dict[str, 
         return output
 
 @app.post("/api/telemetry/ingest/batch")
-async def ingest_batch(payload: TelemetryBatch, x_gateway_token: str | None = Header(default=None)) -> dict[str, Any]:
+async def ingest_batch(payload: TelemetryBatch, x_gateway_token: str | None = Header(default=None),
+                       x_benchmark_run_id: str | None = Header(default=None)) -> dict[str, Any]:
     # A batch is scoped to one gateway principal; mixed identities are never authorized by one token.
     first = payload.messages[0]
-    if any((m.tenant_id, m.factory_id, m.gateway_id) != (first.tenant_id, first.factory_id, first.gateway_id) for m in payload.messages):
+    run_id = _benchmark_run_enter(x_benchmark_run_id)
+    if any((m.tenant_id, m.factory_id, m.gateway_id) != (first.tenant_id, first.factory_id, first.gateway_id)
+           for m in payload.messages):
+        _benchmark_run_leave(run_id)
         raise HTTPException(422, "Batch must contain one tenant, factory and gateway identity")
-    auth_started = time.perf_counter()
-    authorized = await authorize_gateway(first, x_gateway_token)
-    authentication_ms = (time.perf_counter() - auth_started) * 1000
+    sql_stats: dict[str, Any] = {"sql_statements": 0, "authentication_sql_statements": 0,
+        "ingestion_sql_statements": 0, "executemany_calls": 0, "db_execute_ms": 0.0,
+        "db_transaction_ms": 0.0, "authentication_ms": 0.0, "pool_acquisition_ms": 0.0,
+        "transaction_execution_ms": 0.0, "commit_ms": 0.0, "advisory_lock_wait_ms": 0.0,
+        "advisory_lock_query_ms": 0.0, "advisory_lock_round_trip_ms": 0.0,
+        "snapshot_lock_wait_ms": 0.0, "sql_phase": "authentication"}
+    if run_id is not None:
+        sql_stats["benchmark_run_id"] = run_id
+    context_token = _ingest_sql_stats.set(sql_stats)
+    stage = "gateway_authorization"
+    request_started = time.perf_counter()
+    persistence_ms = 0.0
+    try:
+        auth_started = time.perf_counter()
+        authorized = await authorize_gateway(first, x_gateway_token)
+        sql_stats["authentication_ms"] = round((time.perf_counter() - auth_started) * 1000, 3)
+        if not authorized:
+            raise HTTPException(401, "Gateway kimlik doğrulaması başarısız")
+        sql_stats["sql_phase"] = "ingestion"
+        stage = "batch_persistence"
+        persistence_started = time.perf_counter()
+        outcomes = await asyncio.to_thread(persist_batch_sync, payload.messages)
+        persistence_ms = (time.perf_counter() - persistence_started) * 1000
+        for outcome in outcomes:
+            if not outcome.get("accepted"):
+                if outcome.get("status") == "retry":
+                    outcome.setdefault("error_category", "database_retry")
+                elif not outcome.get("error_category"):
+                    error = str(outcome.get("error", ""))
+                    if "Message ID" in error: outcome["error_category"] = "idempotency_conflict"
+                    elif "Gateway," in error: outcome["error_category"] = "identity_mismatch"
+                    elif "Simulation" in error: outcome["error_category"] = "source_not_allowed"
+                    elif "values" in error.lower(): outcome["error_category"] = "invalid_payload"
+                    else: outcome["error_category"] = "validation_rejected"
+        retry_outcome = next((outcome for outcome in outcomes if outcome.get("status") == "retry"), None)
+        if retry_outcome is not None:
+            category = retry_outcome.get("error_category")
+            if category not in {"deadlock", "serialization_failure", "lock_timeout", "integrity_violation",
+                    "connection_failure", "statement_timeout", "pool_timeout", "unexpected_application_error",
+                    "database_retry"}:
+                category = "database_retry"
+            failure_stage = retry_outcome.get("failure_stage")
+            if failure_stage not in _INGESTION_STAGES:
+                failure_stage = "batch_persistence"
+            sqlstate = retry_outcome.get("sqlstate")
+            if not isinstance(sqlstate, str) or not re.fullmatch(r"[0-9A-Z]{5}", sqlstate):
+                sqlstate = None
+            raise HTTPException(status_code=500, detail={"message": "Telemetry ingestion failed",
+                "error_category": category, "failure_stage": failure_stage, "sqlstate": sqlstate,
+                "duration_ms": round(max(0.0, (time.perf_counter() - request_started) * 1000), 3)})
+        inserted_ids = {r["message_id"] for r in outcomes if r["accepted"] and r["status"] == "inserted"}
+        inserted_messages = [m.model_dump(mode="json") for m in payload.messages if str(m.message_id) in inserted_ids]
+        if inserted_messages:
+            stage = "post_commit_fanout"
+            await hub.publish({"type": "telemetry_batch", "data": inserted_messages})
+        public_stats = {key: value for key, value in sql_stats.items() if key not in {"sql_phase", "benchmark_run_id"}}
+        return {"results": outcomes, "accepted_count": sum(bool(r["accepted"]) for r in outcomes),
+            "rejected_count": sum(not bool(r["accepted"]) for r in outcomes),
+            "performance": {**public_stats, "persistence_ms": round(persistence_ms, 3),
+                "request_total_ms": round((time.perf_counter() - request_started) * 1000, 3),
+                "artificial_db_statement_delay_ms": _test_db_rtt_ms if APP_ENV == "benchmark" else 0}}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        diagnostic = record_ingestion_failure(exc, stage, request_started, run_id)
+        raise HTTPException(status_code=500, detail={"message": "Telemetry ingestion failed",
+            "error_category": diagnostic["error_category"], "failure_stage": diagnostic["failure_stage"],
+            "sqlstate": diagnostic["sqlstate"],
+            "duration_ms": round(max(0.0, (time.perf_counter() - request_started) * 1000), 3)}) from None
+    finally:
+        _ingest_sql_stats.reset(context_token)
+        _benchmark_run_leave(run_id)
+
+
+@app.get("/api/telemetry/ingest/benchmark-settlement")
+async def benchmark_ingestion_settlement(run_id: str = Query(min_length=12, max_length=12),
+        expected_requests: int = Query(ge=0, le=2000), tenant_id: str = Header(min_length=1, max_length=100),
+        factory_id: str = Header(min_length=1, max_length=100), gateway_id: str = Header(min_length=1, max_length=100),
+        x_gateway_token: str | None = Header(default=None)) -> dict[str, Any]:
+    """Test-environment-only barrier for benchmark HTTP work, including client-timeout stragglers."""
+    if APP_ENV != "cloud_test":
+        raise HTTPException(404, "Not found")
+    if not _BENCHMARK_RUN_ID_RE.fullmatch(run_id):
+        raise HTTPException(400, "Invalid benchmark run identifier")
+    authorized = await authorize_gateway_identity(tenant_id, factory_id, gateway_id, x_gateway_token)
     if not authorized:
         raise HTTPException(401, "Gateway kimlik doğrulaması başarısız")
-    sql_stats: dict[str, Any] = {"sql_statements": 0, "executemany_calls": 0, "db_execute_ms": 0.0,
-        "db_transaction_ms": 0.0, "authentication_ms": round(authentication_ms, 3),
-        "pool_acquisition_ms": 0.0, "transaction_execution_ms": 0.0, "commit_ms": 0.0,
-        "advisory_lock_wait_ms": 0.0, "snapshot_lock_wait_ms": 0.0}
-    context_token = _ingest_sql_stats.set(sql_stats)
-    persistence_started = time.perf_counter()
-    try:
-        outcomes = await asyncio.to_thread(persist_batch_sync, payload.messages)
-    finally:
-        persistence_ms = (time.perf_counter() - persistence_started) * 1000
-        _ingest_sql_stats.reset(context_token)
-    for outcome in outcomes:
-        if not outcome.get("accepted"):
-            error=str(outcome.get("error", ""))
-            if outcome.get("status")=="retry": outcome["error_category"]="database_retry"
-            elif "Message ID" in error: outcome["error_category"]="idempotency_conflict"
-            elif "Gateway," in error: outcome["error_category"]="identity_mismatch"
-            elif "Simulation" in error: outcome["error_category"]="source_not_allowed"
-            elif "values" in error.lower(): outcome["error_category"]="invalid_payload"
-            else: outcome["error_category"]="validation_rejected"
-    inserted_ids = {r["message_id"] for r in outcomes if r["accepted"] and r["status"] == "inserted"}
-    # One bounded post-commit fanout event per request; browser delivery never delays gateway ACK.
-    inserted_messages = [m.model_dump(mode="json") for m in payload.messages if str(m.message_id) in inserted_ids]
-    if inserted_messages: await hub.publish({"type": "telemetry_batch", "data": inserted_messages})
-    return {"results": outcomes, "accepted_count": sum(bool(r["accepted"]) for r in outcomes),
-            "rejected_count": sum(not bool(r["accepted"]) for r in outcomes),
-            "performance": {**sql_stats, "persistence_ms": round(persistence_ms, 3),
-                "artificial_db_statement_delay_ms": _test_db_rtt_ms if APP_ENV == "benchmark" else 0}}
+    counts = benchmark_run_status(run_id)
+    settled = counts["started"] >= expected_requests and counts["completed"] >= expected_requests and counts["active"] == 0
+    return {"run_id": run_id, **counts, "expected_requests": expected_requests, "settled": settled}
 
 class TenantCreate(BaseModel):
     name: str = Field(min_length=2, max_length=200)

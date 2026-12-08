@@ -27,8 +27,12 @@ metric_summary=_runner.metric_summary
 performance_summaries=_runner.performance_summaries
 reconcile_generated_ids=_runner.reconcile_generated_ids
 run_concurrent_batches=_runner.run_concurrent_batches
+run_bounded_normal_producer=_runner.run_bounded_normal_producer
 send_batch_with_retry=_runner.send_batch_with_retry
 EXPECTED_REF="dycumykhciwzplyiqftz"
+HTTP_BURST_DIAGNOSTIC_MESSAGES=600
+HTTP_BURST_DIAGNOSTIC_BATCH_SIZE=50
+HTTP_BURST_DIAGNOSTIC_WORKERS=6
 SAFE_TENANT="phase22-int-tenant-a"
 SAFE_FACTORY="phase22-int-factory-a"
 SAFE_GATEWAY="phase22-sim-gateway-a"
@@ -40,6 +44,42 @@ FIXTURE_PROFILES={
         "phase231-ci-furnace-hold-01","phase231-ci-furnace-homo-01"}},
 }
 SNAPSHOT_FIELDS=("factory_id","gateway_id","timestamp","message_id","quality","source","values_json")
+
+
+def wait_for_server_settlement(client, target, headers, config, run_id, expected_requests,
+                               timeout_seconds=60.0, poll_interval_seconds=0.25):
+    """Wait for API-side requests, including work surviving a client-side timeout."""
+    endpoint=target.rstrip("/")+"/api/telemetry/ingest/benchmark-settlement"
+    settlement_headers={**headers,"Tenant-Id":str(config["tenant_id"]),
+        "Factory-Id":str(config["factory_id"]),"Gateway-Id":str(config["gateway_id"])}
+    deadline=time.monotonic()+timeout_seconds
+    started_at=time.monotonic()
+    latest={"started":0,"completed":0,"active":0}
+    while True:
+        try:
+            response=client.get(endpoint,params={"run_id":run_id,"expected_requests":expected_requests},
+                                headers=settlement_headers)
+        except httpx.RequestError as exc:
+            return {"available":False,"settled":False,"error_category":type(exc).__name__,
+                "waited_ms":round((time.monotonic()-started_at)*1000,2),**latest}
+        if response.status_code == 404:
+            return {"available":False,"settled":False,"error_category":"settlement_endpoint_unavailable",
+                "waited_ms":round((time.monotonic()-started_at)*1000,2),**latest}
+        if response.status_code != 200:
+            return {"available":True,"settled":False,"error_category":f"settlement_http_{response.status_code}",
+                "waited_ms":round((time.monotonic()-started_at)*1000,2),**latest}
+        try: body=response.json()
+        except ValueError: body={}
+        for key in ("started","completed","active"):
+            value=body.get(key)
+            if isinstance(value,int) and not isinstance(value,bool):latest[key]=value
+        if body.get("settled") is True:
+            return {"available":True,"settled":True,"error_category":None,
+                "waited_ms":round((time.monotonic()-started_at)*1000,2),**latest}
+        if time.monotonic() >= deadline:
+            return {"available":True,"settled":False,"error_category":"server_settlement_timeout",
+                "waited_ms":round((time.monotonic()-started_at)*1000,2),**latest}
+        time.sleep(poll_interval_seconds)
 
 
 def percentile(values:list[float],p:float)->float:
@@ -272,6 +312,12 @@ def main():
     parser.add_argument("--url",default=None,help="Local API URL; defaults to backend_url in the synthetic gateway config")
     parser.add_argument("--duration-seconds",type=int,default=600)
     parser.add_argument("--sample-interval-seconds",type=float,default=2)
+    parser.add_argument("--diagnostic-burst-only",action="store_true",
+        help="Run only the fixed 600-message/12x50/six-worker HTTP burst on the dedicated CI fixture; never full acceptance")
+    parser.add_argument("--normal-drain-timeout-seconds",type=float,default=180,
+        help="Bounded post-generation delivery drain; queued but unsent IDs are reported explicitly")
+    parser.add_argument("--server-settlement-timeout-seconds",type=float,default=60,
+        help="Bounded wait for server-side requests after client workers finish")
     parser.add_argument("--confirm-cloud-project-ref",required=True)
     parser.add_argument("--write",action="store_true",help="Explicitly authorize bounded synthetic writes; cleanup is automatic")
     parser.add_argument("--report",default=None,help="JSON report path; default .demo-logs/phase231-report-<run>.json")
@@ -280,9 +326,12 @@ def main():
     if not args.write:parser.error("No requests sent. Invoke the wrapper which explicitly opts in with --write.")
     if args.confirm_cloud_project_ref!=EXPECTED_REF or os.getenv("ERPSON_SUPABASE_PROJECT_REF")!=EXPECTED_REF:
         parser.error("Cloud write blocked: project confirmation/environment do not match the existing ERP-SON project.")
-    if not 1<=args.duration_seconds<=600 or args.duration_seconds<600:
+    if args.diagnostic_burst_only and args.fixture_profile!="phase231_ci":
+        parser.error("Burst diagnostic requires the dedicated phase231_ci fixture profile.")
+    if not args.diagnostic_burst_only and (not 1<=args.duration_seconds<=600 or args.duration_seconds<600):
         parser.error("Acceptance mode is fixed to a full 600-second normal-load window; shorter runs are not accepted.")
-    if not 2<=args.sample_interval_seconds<=2:parser.error("Normal polling interval is fixed at two seconds for this acceptance run.")
+    if not args.diagnostic_burst_only and not 2<=args.sample_interval_seconds<=2:
+        parser.error("Normal polling interval is fixed at two seconds for this acceptance run.")
     config_path=Path(args.config)
     if not config_path.is_absolute():config_path=ROOT/config_path
     if not config_path.is_file():parser.error("Existing synthetic gateway config is missing; no config/wizard will be generated.")
@@ -308,62 +357,95 @@ def main():
     report_path=Path(args.report) if args.report else ROOT/".demo-logs"/f"phase231-report-{run_id}.json"
     started=None;normal_elapsed=0.0;burst_elapsed=0.0;cleanup_ok=False
     cleanup_error=None;run_error=None;reconciliation=None;combined=None
+    normal_producer=None;server_settlement={"available":False,"settled":False,"error_category":"not_checked"}
+    normal_ack_by_id={};burst_ack_by_id={};burst_generated_by_id={}
     client=httpx.Client(timeout=30,limits=httpx.Limits(max_connections=8,max_keepalive_connections=8))
-    headers={"X-Gateway-Token":token}
+    headers={"X-Gateway-Token":token,"X-Benchmark-Run-ID":run_id}
     try:
         health=client.get(target+"/ready")
         if health.status_code!=200:raise RuntimeError("Local API is not ready; no synthetic message sent.")
-        started=time.monotonic();normal_started=started
-        base=datetime.now(timezone.utc);deadline=normal_started+args.duration_seconds
-        normal_ticks=0;sequence=0;previous_sample_start=None
+        started=time.monotonic()
+        base=datetime.now(timezone.utc)
         machine_ids=tuple(guard.machine_ids)
-        while normal_started+normal_ticks*args.sample_interval_seconds < deadline:
-            scheduled_at=normal_started+normal_ticks*args.sample_interval_seconds
-            sample_started=time.monotonic()
-            normal_sample_delays_ms.append(max(0.0,(sample_started-scheduled_at)*1000))
-            if previous_sample_start is not None:
-                normal_sample_intervals_ms.append(max(0.0,(sample_started-previous_sample_start)*1000))
-            previous_sample_start=sample_started
-            stamp=datetime.now(timezone.utc)
-            batch=generate_profile_rows(config,machine_ids,run_id,stamp,sequence)
-            batch_ids={str(row["message_id"]) for row in batch}
-            guard.record(batch);all_ids.extend(batch_ids);normal_ids.update(batch_ids)
-            normal_chunks.append(batch)
-            normal_batch_results.append(send_batch_with_retry(
-                client,target+"/api/telemetry/ingest/batch",batch,headers,batch_index=normal_ticks))
-            normal_ticks+=1;sequence+=len(batch)
-            wait_until=normal_started+normal_ticks*args.sample_interval_seconds
-            wait=wait_until-time.monotonic()
-            if wait>0:time.sleep(wait)
-        normal_elapsed=max(time.monotonic()-normal_started,0.001)
+        normal_sequence=0
+        if not args.diagnostic_burst_only:
+            normal_started=started
+            def normal_batch_factory(tick, scheduled_at, generated_at):
+                nonlocal normal_sequence
+                source_stamp=base+timedelta(seconds=tick*args.sample_interval_seconds)
+                batch=generate_profile_rows(config,machine_ids,run_id,source_stamp,normal_sequence)
+                normal_sequence+=len(batch)
+                return batch
+            def record_normal_batch(_tick,batch,_scheduled_at,_generated_at):
+                batch_ids={str(row["message_id"]) for row in batch}
+                guard.record(batch);all_ids.extend(batch_ids);normal_ids.update(batch_ids)
+            def send_normal_batch(batch_index,batch):
+                return send_batch_with_retry(client,target+"/api/telemetry/ingest/batch",batch,headers,
+                    batch_index=batch_index)
+            normal_producer=run_bounded_normal_producer(normal_batch_factory,send_normal_batch,
+                duration_seconds=args.duration_seconds,interval_seconds=args.sample_interval_seconds,
+                max_workers=6,queue_capacity=int(args.duration_seconds/args.sample_interval_seconds),
+                drain_timeout_seconds=args.normal_drain_timeout_seconds,on_generated=record_normal_batch)
+            normal_chunks=normal_producer["generated_batches"]
+            normal_batch_results=normal_producer["results"]
+            normal_elapsed=normal_producer["generation_window_seconds"]
+            normal_sample_delays_ms=normal_producer["generation_schedule_delays"]
+            normal_sample_intervals_ms=[max(0.0,args.sample_interval_seconds*1000+current-prior)
+                for prior,current in zip(normal_sample_delays_ms,normal_sample_delays_ms[1:])]
 
         # Preserve the acceptance burst exactly: 600 IDs, twelve 50-row batches, six workers.
         burst_stamp=datetime.now(timezone.utc)
-        burst=generate_profile_rows(config,machine_ids,run_id,burst_stamp,sequence,count=600,interval_ms=1)
-        burst_chunks=[burst[i:i+50] for i in range(0,len(burst),50)]
+        burst=generate_profile_rows(config,machine_ids,run_id,burst_stamp,normal_sequence,
+            count=HTTP_BURST_DIAGNOSTIC_MESSAGES,interval_ms=1)
+        burst_chunks=[burst[i:i+HTTP_BURST_DIAGNOSTIC_BATCH_SIZE]
+            for i in range(0,len(burst),HTTP_BURST_DIAGNOSTIC_BATCH_SIZE)]
         burst_ids={str(row["message_id"]) for row in burst}
+        burst_generated_monotonic=time.monotonic()
+        burst_generated_by_id={mid:burst_generated_monotonic for mid in burst_ids}
         guard.record(burst);all_ids.extend(burst_ids)
         burst_started=time.perf_counter()
         burst_batch_results=run_concurrent_batches(
-            client,target+"/api/telemetry/ingest/batch",burst_chunks,headers,max_workers=6)
+            client,target+"/api/telemetry/ingest/batch",burst_chunks,headers,
+            max_workers=HTTP_BURST_DIAGNOSTIC_WORKERS)
         burst_elapsed=max(time.perf_counter()-burst_started,0.001)
     except Exception as exc:
         # Preserve a safe category; never put exception text, DSNs, headers or IDs in the report.
         run_error=type(exc).__name__
     finally:
-        # run_concurrent_batches joins every worker before returning, so close/reconcile/cleanup
-        # cannot race an in-flight HTTP request.
-        try:client.close()
-        except Exception as exc:
-            run_error=run_error or type(exc).__name__
+        # All client workers have returned. The cloud-test API barrier also covers server threads
+        # that may outlive an HTTP timeout; never reconcile or clean before this settles.
         normal_aggregate=aggregate_batch_results(normal_batch_results)
         burst_aggregate=aggregate_batch_results(burst_batch_results)
         combined=aggregate_batch_results(normal_batch_results+burst_batch_results)
         generated_set=set(all_ids)
-        reconciliation=reconcile_generated_ids(guard,generated_set,combined["attempted_ids"],
-            combined["acknowledged_ids"],combined["worker_unknown_ids"])
-        try:cleanup_ok=guard.cleanup()
-        except Exception as exc:cleanup_error=type(exc).__name__
+        # Count every possibly-sent request attempt, not only responses: a transport failure may
+        # have reached the API and must not be reconciled until that handler is observed complete.
+        expected_requests=combined["attempt_count"]
+        server_settlement=wait_for_server_settlement(client,target,headers,config,run_id,expected_requests,
+            timeout_seconds=args.server_settlement_timeout_seconds)
+        transport_errors=sum(combined["transport_errors"].values())
+        if (not server_settlement["available"] and not transport_errors
+                and not combined["worker_unknown_ids"]
+                and len(combined["response_ms"])==expected_requests):
+            # Non-cloud-test API modes lack the barrier; complete HTTP responses prove handlers returned.
+            server_settlement["settled"]=True
+            server_settlement["error_category"]="client_responses_complete"
+        try:client.close()
+        except Exception as exc:
+            run_error=run_error or type(exc).__name__
+        if server_settlement["settled"]:
+            reconciliation=reconcile_generated_ids(guard,generated_set,combined["attempted_ids"],
+                combined["acknowledged_ids"],combined["worker_unknown_ids"])
+            try:cleanup_ok=guard.cleanup()
+            except Exception as exc:cleanup_error=type(exc).__name__
+        else:
+            # No DB reads or cleanup while an API transaction may still commit; unknown is not loss.
+            reconciliation={"available":False,"telemetry_ids":set(),"receipt_ids":set(),
+                "confirmed_missing_ids":set(),"persisted_but_ack_missing_ids":set(),
+                "acknowledged_but_not_persisted_ids":set(),"partial_persistence_ids":set(),
+                "unverified_ids":set(generated_set),"duplicate_telemetry_record_count":None,
+                "duplicate_receipt_record_count":None,"error_category":"server_transactions_unsettled"}
+            cleanup_error="server_transactions_unsettled"
 
     normal_acked=set(normal_aggregate["acknowledged_ids"])
     burst_acked=set(burst_aggregate["acknowledged_ids"])
@@ -373,8 +455,13 @@ def main():
     burst_ack_ms=[float(result["completion_ms"]) for result,chunk in zip(burst_batch_results,burst_chunks)
         if result.get("completion_ms") is not None
         and result.get("acknowledged_ids")=={str(row["message_id"]) for row in chunk}]
-    normal_source_ack=[value for value,chunk in zip(normal_ack_ms,normal_chunks)
-        for _row in chunk]
+    normal_ack_by_id=normal_aggregate["acknowledged_at_by_id"]
+    burst_ack_by_id=burst_aggregate["acknowledged_at_by_id"]
+    normal_generated_at=normal_producer["generated_monotonic_by_id"] if normal_producer else {}
+    normal_source_ack=[(ack_at-normal_generated_at[mid])*1000
+        for mid,ack_at in normal_ack_by_id.items() if mid in normal_generated_at]
+    burst_source_ack=[(ack_at-burst_generated_by_id[mid])*1000
+        for mid,ack_at in burst_ack_by_id.items() if mid in burst_generated_by_id]
     persisted_both=reconciliation["telemetry_ids"] & reconciliation["receipt_ids"]
     unsent_ids=generated_set-combined["attempted_ids"]-combined["worker_unknown_ids"]
     duplicate_db_records=(reconciliation["duplicate_telemetry_record_count"] or 0)+(
@@ -389,12 +476,28 @@ def main():
     successful_batch_count=sum(bool(result.get("acknowledged_ids")) and not result.get("unresolved_ids")
         and not result.get("rejected_ids") for result in normal_batch_results+burst_batch_results)
     total_batches=len(normal_batch_results)+len(burst_batch_results)
+    diagnostic_passed=bool(args.diagnostic_burst_only and cleanup_ok and integrity_ok
+        and reconciliation["available"] and server_settlement["settled"]
+        and len(burst_ids)==HTTP_BURST_DIAGNOSTIC_MESSAGES
+        and len(combined["attempted_ids"])==HTTP_BURST_DIAGNOSTIC_MESSAGES
+        and len(combined["acknowledged_ids"])==HTTP_BURST_DIAGNOSTIC_MESSAGES
+        and len(reconciliation["telemetry_ids"])==HTTP_BURST_DIAGNOSTIC_MESSAGES
+        and len(reconciliation["receipt_ids"])==HTTP_BURST_DIAGNOSTIC_MESSAGES
+        and len(burst_chunks)==HTTP_BURST_DIAGNOSTIC_MESSAGES//HTTP_BURST_DIAGNOSTIC_BATCH_SIZE
+        and all(len(chunk)==HTTP_BURST_DIAGNOSTIC_BATCH_SIZE for chunk in burst_chunks)
+        and len(burst_batch_results)==HTTP_BURST_DIAGNOSTIC_MESSAGES//HTTP_BURST_DIAGNOSTIC_BATCH_SIZE
+        and not normal_ids and not normal_batch_results and not combined["http_error_ids"]
+        and not combined["retry_count"] and not combined["rejected_ids"]
+        and not combined["unresolved_ids"] and not combined["worker_unknown_ids"]
+        and not duplicate_db_records and not combined["duplicate_ack_ids"] and not run_error)
 
     def lane_report(aggregate, ack_ms, group_ids, elapsed):
         return {"generated":len(group_ids),"attempted":len(aggregate["attempted_ids"]),
             "acknowledged":len(aggregate["acknowledged_ids"]),"inserted_acknowledgements":len(aggregate["inserted_ids"]),
             "idempotent_duplicate_acks":len(aggregate["duplicate_ack_ids"]),"rejected":len(aggregate["rejected_ids"]),
             "unresolved_http_errors":len(aggregate["http_error_ids"]),
+            "server_failure_categories":aggregate["server_failure_categories"],
+            "server_failure_diagnostics":aggregate["server_failure_diagnostics"],
             "retry_count":aggregate["retry_count"],"failed_attempt_count":aggregate["failed_attempt_count"],
             "throughput_generated_per_second":round(len(group_ids)/(elapsed or 1),3),
             "throughput_acknowledged_per_second":round(len(aggregate["acknowledged_ids"])/(elapsed or 1),3),
@@ -404,12 +507,36 @@ def main():
             "retry_scheduling_delay_ms":{"total":round(aggregate["retry_delay_ms"],2),
                 "per_batch":metric_summary([float(result["retry_delay_ms"]) for result in
                     (normal_batch_results if aggregate is normal_aggregate else burst_batch_results)])},
-            "database_metrics":performance_summaries(aggregate)}
+            "database_metrics":performance_summaries(aggregate),
+            "database_query_counts":{name:int(sum(aggregate.get("server_metrics",{}).get(key,[])))
+                for name,key in (("all_sql_statements","sql_statements"),
+                    ("authentication_sql_statements","authentication_sql_statements"),
+                    ("ingestion_sql_statements","ingestion_sql_statements"))}}
 
     normal_report=lane_report(normal_aggregate,normal_ack_ms,normal_ids,normal_elapsed)
+    if normal_producer:
+        normal_report.update({"generation_window_seconds":normal_producer["generation_window_seconds"],
+            "delivery_window_seconds":normal_producer["delivery_window_seconds"],
+            "queue_wait_ms":normal_producer["queue_wait_ms"],
+            "generation_schedule_delay_ms":normal_producer["generation_schedule_delay_ms"],
+            "queue_capacity_batches":normal_producer["queue_capacity_batches"],
+            "queue_peak_batches":normal_producer["queue_peak_batches"],
+            "queue_depth_at_window_end":normal_producer["queue_depth_at_window_end"],
+            "queue_ending_batches":normal_producer["queue_ending_batches"],
+            "in_flight_at_window_end":normal_producer["in_flight_at_window_end"],
+            "producer_backpressure_ticks":normal_producer["producer_backpressure_ticks"],
+            "queue_full_events":normal_producer["queue_full_events"],
+            "unattempted_batch_count":sum(bool(result.get("unsent_ids")) for result in normal_batch_results),
+            "final_drain_seconds":normal_producer["drain_duration_seconds"],
+            "drain_deadline_exceeded":normal_producer["drain_deadline_exceeded"],
+            "source_to_api_ack_ms":metric_summary(normal_source_ack)})
     burst_report=lane_report(burst_aggregate,burst_ack_ms,burst_ids,burst_elapsed)
+    burst_report["source_to_api_ack_ms"]=metric_summary(burst_source_ack)
     total_duration=round(max(0,time.monotonic()-(started or time.monotonic())),2)
     report={"run_id":run_id,"project_ref":EXPECTED_REF,"fixture_profile":args.fixture_profile,
+        "diagnostic_only":args.diagnostic_burst_only,
+        "diagnostic_profile":"http_burst_600_12x50_workers6" if args.diagnostic_burst_only else None,
+        "diagnostic_passed":diagnostic_passed if args.diagnostic_burst_only else None,
         "scope":"fixed synthetic test fixture only","duration_seconds":total_duration,
         "normal_window_duration_seconds":round(normal_elapsed,2),
         "normal_sampling_seconds":args.sample_interval_seconds,"virtual_machines":3,
@@ -429,6 +556,7 @@ def main():
         "missing_ack_occurrences":combined["missing_ack_occurrences"],
         "missing_ack_ids_count":len(combined["missing_ack_ids"]),
         "failure_categories":combined["failure_categories"],
+        "server_failure_diagnostics":combined["server_failure_diagnostics"],
         "normal_message_rate":round(len(normal_ids)/(normal_elapsed or 1),3),
         "normal_acknowledged_rate":round(len(normal_acked)/(normal_elapsed or 1),3),
         "capacity_burst_messages_per_second":round(burst_capacity_rate,2),
@@ -437,6 +565,7 @@ def main():
         "api_ack_ms":normal_report["api_ack_ms"],
         "burst_api_ack_ms":burst_report["api_ack_ms"],
         "source_to_api_ack_ms":metric_summary(normal_source_ack),
+        "burst_source_to_api_ack_ms":metric_summary(burst_source_ack),
         "server_persistence_ms":normal_report["database_metrics"]["server_persistence_ms"],
         "burst_server_persistence_ms":burst_report["database_metrics"]["server_persistence_ms"],
         "sql_statement_calls_per_batch":normal_report["database_metrics"]["sql_statements_per_batch"],
@@ -459,6 +588,24 @@ def main():
         "normal_sample_delays_over_1000ms":sum(delay>1000 for delay in normal_sample_delays_ms),
         "missed_or_delayed_sample_count":sum(delay>args.sample_interval_seconds*1000
             for delay in normal_sample_delays_ms),
+        "normal_delivery_window_seconds":normal_producer["delivery_window_seconds"] if normal_producer else 0.0,
+        "normal_queue_capacity_batches":normal_producer["queue_capacity_batches"] if normal_producer else 0,
+        "normal_queue_peak_batches":normal_producer["queue_peak_batches"] if normal_producer else 0,
+        "normal_queue_depth_at_window_end":normal_producer["queue_depth_at_window_end"] if normal_producer else 0,
+        "normal_ending_queue_batches":normal_producer["queue_ending_batches"] if normal_producer else 0,
+        "normal_in_flight_at_window_end":normal_producer["in_flight_at_window_end"] if normal_producer else 0,
+        "normal_producer_backpressure_ticks":normal_producer["producer_backpressure_ticks"] if normal_producer else 0,
+        "normal_queue_full_events":normal_producer["queue_full_events"] if normal_producer else 0,
+        "normal_unattempted_batch_count":sum(bool(result.get("unsent_ids")) for result in normal_batch_results),
+        "normal_final_drain_seconds":normal_producer["drain_duration_seconds"] if normal_producer else 0.0,
+        "normal_drain_deadline_exceeded":normal_producer["drain_deadline_exceeded"] if normal_producer else False,
+        "server_transactions_settled":server_settlement["settled"],
+        "server_settlement_available":server_settlement["available"],
+        "server_settlement_error_category":server_settlement["error_category"],
+        "server_settlement_wait_ms":server_settlement["waited_ms"],
+        "server_requests_started":server_settlement["started"],
+        "server_requests_completed":server_settlement["completed"],
+        "server_requests_active":server_settlement["active"],
         "generated_ids_count":len(generated_set),"attempted_ids_count":len(combined["attempted_ids"]),
         "acknowledged_ids_count":len(combined["acknowledged_ids"]),
         "persisted_telemetry_ids_count":len(reconciliation["telemetry_ids"]),
@@ -473,7 +620,8 @@ def main():
         "message_id_integrity":bool(integrity_ok),"cleanup_succeeded":cleanup_ok,
         "cleanup_error_category":cleanup_error,"run_error":run_error,
         "batches_submitted":total_batches,"batches_successfully_acknowledged":successful_batch_count,
-        "burst_batches_submitted":len(burst_chunks),"burst_batch_size":50,"burst_workers":6,
+        "burst_batches_submitted":len(burst_chunks),"burst_batch_size":HTTP_BURST_DIAGNOSTIC_BATCH_SIZE,
+        "burst_workers":HTTP_BURST_DIAGNOSTIC_WORKERS,
         "gateway_sqlite_queue":{"before":None,"after":None,"touched":False},
         "history_backlog_test":"not performed by this direct HTTP runner; use CI PostgreSQL lane test",
         "browser_render_latency":"not measured; API ACK is not ERP screen latency",
@@ -482,6 +630,8 @@ def main():
     report_path.write_text(json.dumps(report,indent=2,sort_keys=True),encoding="utf-8")
     print(json.dumps(report,indent=2,sort_keys=True))
     print(f"Report saved: {report_path}")
+    if args.diagnostic_burst_only:
+        return 0 if diagnostic_passed else 2
     if (not cleanup_ok or not integrity_ok or combined["http_error_ids"] or combined["retry_count"]
         or combined["rejected_ids"]
         or combined["unresolved_ids"] or duplicate_db_records or not reconciliation["available"]
