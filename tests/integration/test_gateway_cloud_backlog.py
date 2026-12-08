@@ -340,6 +340,32 @@ def test_full_3500_gateway_backlog_with_live_sampling_and_restricted_postgres_ro
     from backend.app.runtime_connection_registry import active_backend_pids
     assert 1 <= len(active_backend_pids(str(ctx["registry"]), "cloud_api")) <= 3
 
+    # Emit aggregate-only disposable-PostgreSQL evidence; never print fixture IDs or payloads.
+    evidence = {"profile": "phase232_gateway_backlog_disposable_postgres",
+        "database": "disposable_postgresql_17", "opcua": "local_synthetic_simulator",
+        "real_supavisor": False, "historical_manifest_ids": len(history_ids),
+        "live_source_ids": report["live_source_count"], "total_source_ids": report["total_source_ids"],
+        "historical_acknowledged": report["historical_acknowledged"],
+        "live_acknowledged": report["live_acknowledged"],
+        "live_generation_window_seconds": result["live_generation_window_seconds"],
+        "active_duration_seconds": result["active_elapsed_seconds"],
+        "historical_ack_throughput_per_second": report["historical_ack_throughput_per_second"],
+        "live_source_to_ack_p95_ms": report["live_source_to_ack_p95_ms"],
+        "sampling_interval_p95_seconds": report["sampling_interval_p95_seconds"],
+        "persisted_telemetry_ids": report["persisted_telemetry_ids"],
+        "persisted_receipt_ids": report["persisted_receipt_ids"],
+        "missing_ids": report["missing_ids"], "unknown_ids": report["unknown_ids"],
+        "ending_queue_count": report["ending_queue_count"],
+        "late_history_snapshot_guard_verified": report["late_history_snapshot_guard_verified"],
+        "runtime_role_limit": 4, "runtime_peak_connections": peak_runtime[0],
+        "api_pool_size": 3, "max_overflow": 0, "http_errors": report["http_errors"],
+        "retry_count": report["retry_count"], "server_settlement": report["server_settlement"]}
+    encoded_evidence = json.dumps(evidence, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    print(f"PHASE232_DISPOSABLE_GATEWAY_E2E {encoded_evidence}")
+    if os.getenv("GITHUB_ACTIONS") == "true":
+        safe_evidence = encoded_evidence.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A").replace(":", "%3A")
+        print(f"::notice title=Phase 2.3.2 disposable Gateway E2E::{safe_evidence}")
+
     # Exact-ID local compensation, plus an unrelated same-fixture row that must survive.
     ids = recorder.ids | generated_ids | history_ids
     with ctx["AdminSession"].begin() as db:
