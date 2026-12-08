@@ -47,6 +47,14 @@ class ShutdownProgress:
             "drain_timed_out": None,
             "opcua_disconnect_fallback": False,
             "shutdown_failure_stage": None,
+            "sender_http_requests": 0,
+            "sender_http_errors": 0,
+            "sender_retry_count": 0,
+            "sender_timeouts": 0,
+            "sender_rejected": 0,
+            "sender_acknowledged": 0,
+            "sender_inserted": 0,
+            "sender_idempotent_duplicates": 0,
         }
         self._write()
 
