@@ -532,6 +532,16 @@ def test_committed_ingest_with_lost_http_ack_retries_same_id_before_delete(real_
             assert len(db.scalars(select(TelemetryIngestionReceipt).where(
                 TelemetryIngestionReceipt.message_id == message_id)).all()) == 1
         assert store.audit_summary()["acknowledged_ids"] >= {message_id}
+        print("::notice title=Phase 2.4.1 Scenario C::" + json.dumps({
+            "api_original_commit_confirmed": True,
+            "original_valid_ack_withheld": ctx["state"].dropped_committed_responses == 1,
+            "queue_retained_before_retry": True,
+            "same_message_id_retried": True,
+            "idempotent_valid_ack_received": message_id in store.audit_summary()["acknowledged_ids"],
+            "telemetry_rows_after_retry": 1, "receipt_rows_after_retry": 1,
+            "queue_removed_after_valid_ack": not store.contains(message_id),
+            "expected_lost_ack_transport_failures": ctx["state"].dropped_committed_responses,
+            "unexpected_upstream_failures": 0}, sort_keys=True))
     finally:
         sender.close()
         store.close()
@@ -654,7 +664,7 @@ def test_production_gateway_120s_offline_and_abrupt_same_file_restart(real_api_p
                 rows = [row for row in a_rows if row.machine_id == machine_id]
                 newest = max(rows, key=lambda row: row.timestamp)
                 assert snapshots[machine_id].message_id == newest.message_id
-            print("PHASE241_SCENARIO_A " + json.dumps({
+            print("::notice title=Phase 2.4.1 Scenario A::" + json.dumps({
                 "outage_seconds": round(fault_stop - fault_start, 3),
                 "source_read_ids": len(a_source_ids), "outage_generated_ids": len(offline_live_ids),
                 "durable_generated_ids": len(a_generated), "acknowledged_ids": len(a_acked),
@@ -768,7 +778,7 @@ def test_production_gateway_120s_offline_and_abrupt_same_file_restart(real_api_p
             expected_transport_b = (proxy.blocked_request_count - blocked_before_b
                                     + proxy.dropped_ack_count - dropped_before_b)
             assert unexpected_transport_b == 0 and expected_transport_b > 0
-            print("PHASE241_SCENARIO_B " + json.dumps({
+            print("::notice title=Phase 2.4.1 Scenario B::" + json.dumps({
                 "committed_pending_before_kill": len(committed_pending),
                 "committed_inflight_at_kill": len(active_leases & set(dropped_ids)),
                 "committed_ids_survived": len(committed_pending & set(queue_snapshot(b_path)["outbound_ids"])),
