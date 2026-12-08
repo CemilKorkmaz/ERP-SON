@@ -519,8 +519,11 @@ def test_postgresql_lock_timeout_returns_safe_http_diagnostic_and_rolls_back(pg_
     finally:
         tx.rollback();held.close();main.SessionLocal=old_session;engine.dispose()
     assert response.status_code==500
-    assert response.json()["detail"]=={"message":"Telemetry ingestion failed",
-        "error_category":"lock_timeout","failure_stage":"advisory_lock","sqlstate":"55P03"}
+    detail=response.json()["detail"]
+    assert detail["message"]=="Telemetry ingestion failed"
+    assert detail["error_category"]=="lock_timeout"
+    assert detail["failure_stage"]=="advisory_lock" and detail["sqlstate"]=="55P03"
+    assert isinstance(detail["duration_ms"],(int,float))
     rendered="\n".join(record.message for record in caplog.records)
     assert "lock_timeout" in rendered and "55P03" in rendered
     assert row["message_id"] not in rendered and "temperature_actual" not in rendered
