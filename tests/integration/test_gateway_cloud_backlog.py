@@ -349,11 +349,19 @@ def test_full_3500_gateway_backlog_with_live_sampling_and_restricted_postgres_ro
     assert result["sqlite"]["live_source_manifest_count"] == report["live_source_count"]
     assert stage_evidence["manifest_source_witness_mismatch_count"] == 0
     if slow_success_profile:
-        assert {3.0, 4.0, 6.0} <= set(ctx["state"].observed_delays)
-        assert stage_evidence["demoted_message_count"] == 0
-        assert stage_evidence["delays"]["over_10s"] == 0
-        assert stage_evidence["stages"]["source_sample_to_ack_ms"]["p95"] <= 10_000
-        assert stage_evidence["delivery_claimed_by_lane"]["live"] + stage_evidence["delivery_claimed_by_lane"]["history"] > 0
+        slow_evidence = {"response_delay_seconds_observed": sorted(set(ctx["state"].observed_delays)),
+            "demoted_message_count": stage_evidence["demoted_message_count"],
+            "live_ack_delay_over_10s_count": stage_evidence["delays"]["over_10s"],
+            "live_source_to_ack_p95_ms": stage_evidence["stages"]["source_sample_to_ack_ms"]["p95"],
+            "live_delivery_claim_count": stage_evidence["delivery_claimed_by_lane"]["live"],
+            "retry_count": report["retry_count"], "http_errors": report["http_errors"]}
+        if os.getenv("GITHUB_ACTIONS") == "true":
+            print("::notice title=slow-success aggregate evidence::" + json.dumps(slow_evidence, sort_keys=True))
+        assert {3.0, 4.0, 6.0} <= set(ctx["state"].observed_delays), slow_evidence
+        assert stage_evidence["demoted_message_count"] == 0, slow_evidence
+        assert stage_evidence["delays"]["over_10s"] == 0, slow_evidence
+        assert stage_evidence["stages"]["source_sample_to_ack_ms"]["p95"] <= 10_000, slow_evidence
+        assert stage_evidence["delivery_claimed_by_lane"]["live"] + stage_evidence["delivery_claimed_by_lane"]["history"] > 0, slow_evidence
 
     with ctx["admin"].connect() as connection:
         limit = connection.execute(text("SELECT rolconnlimit FROM pg_roles WHERE rolname=:role"),
