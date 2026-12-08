@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -26,11 +27,15 @@ from backend.scripts.cloud_ci_roles import (GATEWAY, MACHINES, PROJECT_REF, TENA
 
 REPORT_KEYS = (
     "test", "project_ref", "duration_seconds", "simulator_started", "gateway_started",
-    "fastapi_ready", "gateway_process_exit_zero", "telemetry_count", "receipt_count",
-    "machine_count", "source_opcua_only", "message_id_integrity", "gateway_sqlite_queue_start",
+    "fastapi_ready", "gateway_process_exit_zero", "gateway_exit_code", "shutdown_reason",
+    "shutdown_duration_seconds", "queue_drain_duration_seconds", "total_generated_messages",
+    "unique_telemetry_ids", "unique_receipt_ids", "acknowledged_messages", "pending_messages",
+    "in_flight_messages", "in_flight_messages_at_shutdown", "retry_count", "duplicate_count", "duplicate_enqueue_count",
+    "lost_unaccounted_messages", "telemetry_count", "receipt_count", "machine_count",
+    "source_opcua_only", "message_id_integrity", "gateway_sqlite_queue_start",
     "gateway_sqlite_queue_end", "gateway_sqlite_error_queue_end", "gateway_sqlite_blocked_end",
     "opcua_to_db_persist_ms_p50", "opcua_to_db_persist_ms_p95", "cleanup_attempted",
-    "cleanup_succeeded", "passed", "failure",
+    "cleanup_succeeded", "e2e_passed", "failed_conditions", "passed", "failure",
 )
 
 
@@ -80,10 +85,23 @@ def gateway_config(endpoint: str, sqlite_path: Path, config_path: Path) -> None:
         "reconnect_delay_seconds": 0.5,
         "reconnect_max_seconds": 3,
         "sqlite_path": str(sqlite_path),
+        "e2e_audit_enabled": True,
+        "shutdown_drain_timeout_seconds": 20,
+        "shutdown_status_path": str(sqlite_path.with_suffix(".shutdown.json")),
         "machines": machines,
     }
     config_path.write_text(json.dumps(config), encoding="utf-8")
     config_path.chmod(0o600)
+
+
+def sqlite_in_flight_count(path: Path) -> int:
+    if not path.is_file():
+        return 0
+    try:
+        with sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2) as db:
+            return int(db.execute("SELECT count(*) FROM outbound WHERE lease_until>?", (time.time(),)).fetchone()[0])
+    except sqlite3.OperationalError:
+        return 0
 
 
 def collect_run_rows(engine, started_at: datetime):
@@ -115,11 +133,14 @@ def collect_run_rows(engine, started_at: datetime):
 
 async def exercise_path(report: dict, cleanup, token: str, tmp: Path) -> None:
     import httpx
+    from sqlalchemy import create_engine
     from simulator.server import FactorySimulator
+    from gateway.core import StoreAndForward
 
     endpoint = f"opc.tcp://127.0.0.1:{free_port()}/freeopcua/server/"
     sqlite_path = tmp / "ci-gateway.sqlite3"
     config_path = tmp / "ci-gateway.json"
+    status_path = sqlite_path.with_suffix(".shutdown.json")
     gateway_config(endpoint, sqlite_path, config_path)
     async with httpx.AsyncClient(timeout=3) as client:
         response = await client.get("http://127.0.0.1:8000/ready")
@@ -148,52 +169,89 @@ async def exercise_path(report: dict, cleanup, token: str, tmp: Path) -> None:
         "APP_ENV": "cloud_test",
         "PYTHONUNBUFFERED": "1",
         "GATEWAY_TOKEN": token,
-        "GATEWAY_LOG_LEVEL": "CRITICAL",
+        "GATEWAY_LOG_LEVEL": "INFO",
     }
     proc = None
+    gateway_log_path = tmp / "gateway.log"
+    gateway_log_path.touch(mode=0o600)
+    gateway_log = gateway_log_path.open("wb")
     engine = None
     started_at = datetime.now(timezone.utc)
     start_mono = time.monotonic()
     report["gateway_sqlite_queue_start"] = 0
+    shutdown_requested_at = None
+    production_stopped = False
     try:
         proc = subprocess.Popen(
             [sys.executable, str(ROOT / "gateway/core.py"), "--config", str(config_path)],
             cwd=ROOT, env=gateway_env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdout=gateway_log, stderr=subprocess.STDOUT,
         )
         report["gateway_started"] = True
-        from sqlalchemy import create_engine
         engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
         deadline = time.monotonic() + 45
         telemetry_rows = []
         receipt_ids: set[str] = set()
         health_ids: set[str] = set()
+        target_messages = 15
         while time.monotonic() < deadline:
             if proc.poll() is not None:
-                raise RuntimeError("gateway_process_exited")
+                raise RuntimeError("gateway_process_exited_before_shutdown")
             telemetry_rows, receipt_ids, health_ids = await asyncio.to_thread(collect_run_rows, engine, started_at)
             cleanup.record([{"message_id": row.message_id} for row in telemetry_rows])
             cleanup.record_health_ids(health_ids)
             by_machine = {row.machine_id for row in telemetry_rows if row.source == "opcua"}
-            if by_machine == set(MACHINES) and len(telemetry_rows) >= len(MACHINES):
-                # Allow the queue sender to ACK outstanding messages and one health heartbeat.
-                await asyncio.sleep(2)
+            if by_machine == set(MACHINES) and len({row.message_id for row in telemetry_rows}) >= target_messages:
+                # Quiesce the simulator's producer first. Gateway SIGTERM then stops polling and
+                # drains the durable queue; the former order kept adding data during termination.
+                tick_stop.set()
+                await ticker
+                production_stopped = True
+                report["_production_stopped"] = True
                 break
-            await asyncio.sleep(0.5)
-        if proc.poll() is not None:
-            raise RuntimeError("gateway_process_exited")
-        await asyncio.to_thread(collect_run_rows, engine, started_at)
+            await asyncio.sleep(0.25)
+        if not production_stopped:
+            report["failure"] = "message_target_timeout"
     finally:
+        if not tick_stop.is_set():
+            tick_stop.set()
+        await asyncio.gather(ticker, return_exceptions=True)
+        production_stopped = production_stopped or ticker.done()
+        report["_production_stopped"] = production_stopped
+        report["in_flight_messages_at_shutdown"] = sqlite_in_flight_count(sqlite_path)
         if proc is not None and proc.poll() is None:
-            proc.terminate()
+            import signal
+            shutdown_requested_at = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
             try:
-                proc.wait(timeout=12)
+                proc.wait(timeout=38)  # 20s queue-drain budget + bounded HTTP request timeout margin
             except subprocess.TimeoutExpired:
+                report["_forced_termination"] = True
                 proc.kill()
                 proc.wait(timeout=5)
+        report["gateway_exit_code"] = proc.returncode if proc is not None else None
+        report["gateway_process_exit_zero"] = proc is not None and proc.returncode == 0
+        if shutdown_requested_at is not None:
+            report["_observed_shutdown_duration_seconds"] = round(time.monotonic() - shutdown_requested_at, 3)
+        gateway_log.close()
+
+        if status_path.is_file():
+            try:
+                status = json.loads(status_path.read_text(encoding="utf-8"))
+                report["shutdown_reason"] = status.get("shutdown_reason")
+                report["shutdown_duration_seconds"] = status.get("shutdown_duration_seconds")
+                report["queue_drain_duration_seconds"] = status.get("queue_drain_duration_seconds")
+                report["gateway_sqlite_queue_start"] = status.get("queue_start")
+            except (OSError, ValueError):
+                report["shutdown_reason"] = "status_unavailable"
+        elif report.get("_forced_termination"):
+            report["shutdown_reason"] = "forced_termination"
+        else:
+            report["shutdown_reason"] = "status_unavailable"
+            report["shutdown_duration_seconds"] = report.get("_observed_shutdown_duration_seconds")
+
         if engine is not None:
-            # Always discover/record run-generated rows after stopping the producer, including
-            # failure paths, before the outer finally invokes scoped compensation.
+            # Inventory after the gateway exits but before the scoped compensating cleanup.
             try:
                 final_rows, _final_receipts, final_health = await asyncio.to_thread(collect_run_rows, engine, started_at)
                 cleanup.record([{"message_id": row.message_id} for row in final_rows])
@@ -203,35 +261,52 @@ async def exercise_path(report: dict, cleanup, token: str, tmp: Path) -> None:
                 if report.get("failure") is None:
                     report["failure"] = "post_run_inventory_failed"
         tick_stop.set()
-        ticker.cancel()
-        await asyncio.gather(ticker, return_exceptions=True)
         await simulator.stop()
 
-    exit_zero = proc is not None and proc.returncode == 0
-    report["gateway_process_exit_zero"] = bool(exit_zero)
-    # The isolated queue file is runner-temporary; its contents are not the Mac queue.
-    from gateway.core import StoreAndForward
-    store = StoreAndForward(str(sqlite_path))
+    # Inspect the actual durable queue and transactionally recorded gateway audit. It is not
+    # inferred from the number of rows that happened to reach PostgreSQL.
+    store = StoreAndForward(str(sqlite_path), audit_enabled=True)
     queue_stats = store.metrics()
+    queue_ids = store.queue_ids()
+    audit = store.audit_summary()
     store.close()
     report["gateway_sqlite_queue_end"] = int(queue_stats["pending"])
     report["gateway_sqlite_error_queue_end"] = int(queue_stats["error_queue"])
     report["gateway_sqlite_blocked_end"] = int(queue_stats["blocked_pending"])
+    report["pending_messages"] = int(queue_stats["pending"])
+    report["in_flight_messages"] = int(queue_stats["in_flight"])
+    report["total_generated_messages"] = len(audit["generated_ids"])
+    report["acknowledged_messages"] = len(audit["acknowledged_ids"])
+    report["retry_count"] = audit["retry_count"]
+    report["duplicate_count"] = audit["duplicate_count"]
+    report["duplicate_enqueue_count"] = audit["duplicate_enqueue_count"]
 
+    if engine is None:
+        report["failed_conditions"] = ["database_inventory_unavailable"]
+        report["e2e_passed"] = False
+        report["passed"] = False
+        return
     telemetry_rows, receipt_ids, health_ids = await asyncio.to_thread(collect_run_rows, engine, started_at)
-    telemetry_ids = {row.message_id for row in telemetry_rows}
+    telemetry_ids = {str(row.message_id) for row in telemetry_rows}
+    generated_ids = audit["generated_ids"]
+    acknowledged_ids = audit["acknowledged_ids"]
     cleanup.record([{"message_id": item} for item in telemetry_ids])
     cleanup.record_health_ids(health_ids)
     machines_seen = {row.machine_id for row in telemetry_rows}
     report["telemetry_count"] = len(telemetry_rows)
     report["receipt_count"] = len(receipt_ids)
+    report["unique_telemetry_ids"] = len(telemetry_ids)
+    report["unique_receipt_ids"] = len(receipt_ids)
     report["machine_count"] = len(machines_seen)
     report["source_opcua_only"] = bool(telemetry_rows) and all(
         row.source == "opcua" and isinstance(row.values_json, dict)
         and isinstance(row.values_json.get("temperature_actual"), (int, float))
         for row in telemetry_rows
     )
-    report["message_id_integrity"] = bool(telemetry_ids) and telemetry_ids == receipt_ids
+    report["message_id_integrity"] = bool(generated_ids) and (
+        generated_ids == telemetry_ids == receipt_ids == acknowledged_ids
+    )
+    report["lost_unaccounted_messages"] = len(generated_ids - telemetry_ids - queue_ids)
     persistence_ms = []
     for row in telemetry_rows:
         if row.gateway_received_at and row.received_at:
@@ -239,14 +314,25 @@ async def exercise_path(report: dict, cleanup, token: str, tmp: Path) -> None:
     report["opcua_to_db_persist_ms_p50"] = percentile(persistence_ms, 0.50)
     report["opcua_to_db_persist_ms_p95"] = percentile(persistence_ms, 0.95)
     report["duration_seconds"] = round(time.monotonic() - start_mono, 3)
-    report["passed"] = bool(
-        exit_zero and machines_seen == set(MACHINES) and report["source_opcua_only"]
-        and report["message_id_integrity"] and report["gateway_sqlite_queue_end"] == 0
-        and report["gateway_sqlite_error_queue_end"] == 0 and report["gateway_sqlite_blocked_end"] == 0
-    )
+    failed_conditions = []
+    if not production_stopped: failed_conditions.append("producer_not_quiesced")
+    if report.get("_forced_termination"): failed_conditions.append("gateway_shutdown_timeout_forced")
+    if not report["gateway_process_exit_zero"]: failed_conditions.append("gateway_process_exit_nonzero")
+    if not machines_seen == set(MACHINES): failed_conditions.append("machine_coverage_mismatch")
+    if not report["source_opcua_only"]: failed_conditions.append("source_or_payload_mismatch")
+    if not report["message_id_integrity"]: failed_conditions.append("generated_persisted_receipt_ack_id_mismatch")
+    if report["gateway_sqlite_queue_end"] != 0: failed_conditions.append("pending_queue_not_drained")
+    if report["gateway_sqlite_error_queue_end"] != 0: failed_conditions.append("error_queue_not_empty")
+    if report["gateway_sqlite_blocked_end"] != 0: failed_conditions.append("blocked_queue_not_empty")
+    if report["in_flight_messages"] != 0: failed_conditions.append("in_flight_messages_remain")
+    if report["lost_unaccounted_messages"] != 0: failed_conditions.append("generated_ids_unaccounted")
+    if report.get("failure") == "message_target_timeout": failed_conditions.append("message_target_timeout")
+    report["failed_conditions"] = failed_conditions
+    report["e2e_passed"] = not failed_conditions
+    report["passed"] = report["e2e_passed"]
     engine.dispose()
-    if not report["passed"]:
-        raise RuntimeError("e2e_assertion_failed")
+    if not report["e2e_passed"]:
+        report["failure"] = "e2e_assertion_failed"
 
 
 def main() -> int:
@@ -259,6 +345,21 @@ def main() -> int:
         "gateway_started": False,
         "fastapi_ready": False,
         "gateway_process_exit_zero": False,
+        "gateway_exit_code": None,
+        "shutdown_reason": None,
+        "shutdown_duration_seconds": None,
+        "queue_drain_duration_seconds": None,
+        "total_generated_messages": 0,
+        "unique_telemetry_ids": 0,
+        "unique_receipt_ids": 0,
+        "acknowledged_messages": 0,
+        "pending_messages": None,
+        "in_flight_messages": None,
+        "in_flight_messages_at_shutdown": None,
+        "retry_count": 0,
+        "duplicate_count": 0,
+        "duplicate_enqueue_count": 0,
+        "lost_unaccounted_messages": None,
         "telemetry_count": 0,
         "receipt_count": 0,
         "machine_count": 0,
@@ -272,6 +373,8 @@ def main() -> int:
         "opcua_to_db_persist_ms_p95": None,
         "cleanup_attempted": False,
         "cleanup_succeeded": None,
+        "e2e_passed": False,
+        "failed_conditions": [],
         "passed": False,
         "failure": None,
     }
@@ -293,7 +396,13 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix="phase231-opcua-e2e-") as temp_dir:
             asyncio.run(exercise_path(report, cleanup, token, Path(temp_dir)))
     except Exception as exc:
-        report["failure"] = str(exc) if str(exc) in {"e2e_assertion_failed", "preflight_scope_blocked", "cloud_credentials_missing", "gateway_process_exited"} else type(exc).__name__
+        safe_failures = {"preflight_scope_blocked", "cloud_credentials_missing",
+                         "gateway_process_exited_before_shutdown", "message_target_timeout",
+                         "post_run_inventory_failed"}
+        report["failure"] = str(exc) if str(exc) in safe_failures else type(exc).__name__
+        report["failed_conditions"] = [report["failure"]]
+        report["e2e_passed"] = False
+        report["passed"] = False
     finally:
         if cleanup is not None:
             try:

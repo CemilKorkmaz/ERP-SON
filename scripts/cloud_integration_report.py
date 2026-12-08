@@ -15,10 +15,15 @@ BENCH_KEYS = (
 AUTH_KEYS = ("test", "project_ref", "duration_seconds", "login", "tenant_isolation", "http_statuses", "passed", "failure")
 BROWSER_KEYS = ("test", "project_ref", "duration_seconds", "stage", "error_category", "browser_started", "auth_form_rendered", "login_succeeded", "dashboard_rendered", "passed", "secrets_written")
 E2E_KEYS = ("test", "project_ref", "duration_seconds", "simulator_started", "gateway_started",
-    "fastapi_ready", "gateway_process_exit_zero", "telemetry_count", "receipt_count", "machine_count",
+    "fastapi_ready", "gateway_process_exit_zero", "gateway_exit_code", "shutdown_reason",
+    "shutdown_duration_seconds", "queue_drain_duration_seconds", "total_generated_messages",
+    "unique_telemetry_ids", "unique_receipt_ids", "acknowledged_messages", "pending_messages",
+    "in_flight_messages", "in_flight_messages_at_shutdown", "retry_count", "duplicate_count", "duplicate_enqueue_count",
+    "lost_unaccounted_messages", "telemetry_count", "receipt_count", "machine_count",
     "source_opcua_only", "message_id_integrity", "gateway_sqlite_queue_start", "gateway_sqlite_queue_end",
     "gateway_sqlite_error_queue_end", "gateway_sqlite_blocked_end", "opcua_to_db_persist_ms_p50",
-    "opcua_to_db_persist_ms_p95", "cleanup_attempted", "cleanup_succeeded", "passed", "failure")
+    "opcua_to_db_persist_ms_p95", "cleanup_attempted", "cleanup_succeeded", "e2e_passed",
+    "failed_conditions", "passed", "failure")
 
 
 def load(path):
@@ -60,18 +65,28 @@ def main():
         not benchmark.get("http_errors") and not benchmark.get("retry") and not benchmark.get("rejected"))) and (
         not args.auth_requested or (auth_tested and auth.get("passed") is True)) and (
         not args.browser_requested or (browser_tested and browser.get("passed") is True)) and (
-        not args.opcua_e2e_requested or (e2e_tested and opcua_e2e.get("passed") is True
+        not args.opcua_e2e_requested or (e2e_tested and opcua_e2e.get("e2e_passed", opcua_e2e.get("passed")) is True
             and opcua_e2e.get("message_id_integrity") is True and opcua_e2e.get("cleanup_succeeded") is True))
-    generated = int(benchmark.get("total_generated_including_burst", 0)) if run_tested else None
-    recorded = int(benchmark.get("inserted", 0)) if run_tested else None
+    generated = (int(benchmark.get("total_generated_including_burst", 0)) if run_tested else
+                 (int(opcua_e2e.get("total_generated_messages", 0)) if e2e_tested else None))
+    recorded = (int(benchmark.get("inserted", 0)) if run_tested else
+                (int(opcua_e2e.get("unique_telemetry_ids", 0)) if e2e_tested else None))
+    preflight_passed = bool(args.preflight_passed_file and Path(args.preflight_passed_file).is_file())
     failed_tests = []
-    if args.workflow_status != "success": failed_tests.append("workflow_or_preflight")
+    if args.workflow_status != "success" and not preflight_passed:
+        failed_tests.append("workflow_or_preflight")
     if args.benchmark_requested and not run_tested: failed_tests.append("benchmark_report_missing")
     if args.auth_requested and not auth_tested: failed_tests.append("auth_report_missing")
     if args.browser_requested and not browser_tested: failed_tests.append("browser_report_missing")
     if args.opcua_e2e_requested and not e2e_tested: failed_tests.append("opcua_gateway_e2e_report_missing")
-    if e2e_tested and not (opcua_e2e.get("passed") and opcua_e2e.get("message_id_integrity") and opcua_e2e.get("cleanup_succeeded")):
-        failed_tests.append("opcua_gateway_e2e_or_cleanup")
+    if e2e_tested and not (opcua_e2e.get("e2e_passed", opcua_e2e.get("passed"))
+                           and opcua_e2e.get("message_id_integrity")):
+        failed_tests.append("opcua_gateway_e2e")
+        for condition in opcua_e2e.get("failed_conditions", []):
+            if isinstance(condition, str) and condition.replace("_", "").isalnum():
+                failed_tests.append(f"opcua_e2e:{condition[:80]}")
+    if e2e_tested and opcua_e2e.get("cleanup_succeeded") is not True:
+        failed_tests.append("opcua_scoped_cleanup")
     if run_tested and not (benchmark.get("message_id_integrity") and benchmark.get("cleanup_succeeded")):
         failed_tests.append("message_integrity_or_cleanup")
     if run_tested and (benchmark.get("http_errors") or benchmark.get("retry") or benchmark.get("rejected")):
@@ -88,8 +103,17 @@ def main():
     summary_metrics = {
         "workflow_test_duration_seconds": workflow_elapsed,
         "selected_test_duration_seconds": round(sum(durations), 3),
-        "generated_message_count": generated if run_tested else (e2e_ack.get("telemetry_count") if e2e_tested else None),
-        "recorded_message_count": recorded if run_tested else (e2e_ack.get("telemetry_count") if e2e_tested else None),
+        "generated_message_count": generated,
+        "recorded_message_count": recorded,
+        "unique_receipt_count": e2e_ack.get("unique_receipt_ids") if e2e_tested else None,
+        "acknowledged_message_count": e2e_ack.get("acknowledged_messages") if e2e_tested else None,
+        "pending_message_count": e2e_ack.get("pending_messages") if e2e_tested else None,
+        "in_flight_message_count": e2e_ack.get("in_flight_messages") if e2e_tested else None,
+        "in_flight_at_shutdown_count": e2e_ack.get("in_flight_messages_at_shutdown") if e2e_tested else None,
+        "gateway_exit_code": e2e_ack.get("gateway_exit_code") if e2e_tested else None,
+        "shutdown_reason": e2e_ack.get("shutdown_reason") if e2e_tested else None,
+        "shutdown_duration_seconds": e2e_ack.get("shutdown_duration_seconds") if e2e_tested else None,
+        "queue_drain_duration_seconds": e2e_ack.get("queue_drain_duration_seconds") if e2e_tested else None,
         "starting_queue_count": e2e_ack.get("gateway_sqlite_queue_start") if e2e_tested else None,
         "ending_queue_count": e2e_ack.get("gateway_sqlite_queue_end") if e2e_tested else None,
         "throughput_messages_per_second": benchmark.get("normal_message_rate") if run_tested else None,
@@ -98,11 +122,14 @@ def main():
         "opcua_to_db_persist_latency_ms_p50": e2e_ack.get("opcua_to_db_persist_ms_p50") if e2e_tested else None,
         "opcua_to_db_persist_latency_ms_p95": e2e_ack.get("opcua_to_db_persist_ms_p95") if e2e_tested else None,
         "estimated_lost_message_count": (max(0, generated - int(benchmark.get("accepted", 0))) if run_tested
-            else (0 if e2e_tested and e2e_ack.get("message_id_integrity") else None)),
-        "duplicate_count": benchmark.get("duplicates") if run_tested else None,
-        "retry_count": benchmark.get("retry") if run_tested else None,
+            else (e2e_ack.get("lost_unaccounted_messages") if e2e_tested else None)),
+        "lost_unaccounted_message_count": e2e_ack.get("lost_unaccounted_messages") if e2e_tested else None,
+        "duplicate_count": benchmark.get("duplicates") if run_tested else (e2e_ack.get("duplicate_count") if e2e_tested else None),
+        "retry_count": benchmark.get("retry") if run_tested else (e2e_ack.get("retry_count") if e2e_tested else None),
+        "error_queue_count": e2e_ack.get("gateway_sqlite_error_queue_end") if e2e_tested else None,
+        "blocked_queue_count": e2e_ack.get("gateway_sqlite_blocked_end") if e2e_tested else None,
         "error_count": ((int(benchmark.get("http_errors", 0)) + int(benchmark.get("rejected", 0))) if run_tested
-            else ((int(e2e_ack.get("gateway_sqlite_error_queue_end") or 0) + int(e2e_ack.get("gateway_sqlite_blocked_end") or 0)) if e2e_tested else None)),
+            else (e2e_ack.get("gateway_sqlite_error_queue_end") if e2e_tested else None)),
         "failed_tests": failed_tests,
         "cleanup_result": (benchmark.get("cleanup_succeeded") if run_tested else
             (e2e_ack.get("cleanup_succeeded") if e2e_tested else
@@ -119,7 +146,6 @@ def main():
     ]
     if e2e_tested:
         not_measured[0] = "Production PLC-to-Gateway behavior; E2E uses only the synthetic OPC UA simulator"
-    preflight_passed = bool(args.preflight_passed_file and Path(args.preflight_passed_file).is_file())
     summary = {
         "report_version": 1,
         "workflow_status": args.workflow_status,
@@ -165,9 +191,13 @@ def main():
         rows += ["", "## OPC UA simulator → Gateway → temporary SQLite → FastAPI → Supabase",
                  f"- Simulator / Gateway / FastAPI: {sanitized_e2e.get('simulator_started')} / {sanitized_e2e.get('gateway_started')} / {sanitized_e2e.get('fastapi_ready')}",
                  f"- OPC UA telemetry / receipts / machines: {sanitized_e2e.get('telemetry_count')} / {sanitized_e2e.get('receipt_count')} / {sanitized_e2e.get('machine_count')}",
-                 f"- ID integrity / SQLite ending pending / error queue: {sanitized_e2e.get('message_id_integrity')} / {sanitized_e2e.get('gateway_sqlite_queue_end')} / {sanitized_e2e.get('gateway_sqlite_error_queue_end')}",
+                 f"- Generated / unique DB telemetry / unique receipts / acknowledged: {sanitized_e2e.get('total_generated_messages')} / {sanitized_e2e.get('unique_telemetry_ids')} / {sanitized_e2e.get('unique_receipt_ids')} / {sanitized_e2e.get('acknowledged_messages')}",
+                 f"- Pending / in-flight-at-shutdown / ending in-flight / retries / duplicate ACKs / unaccounted: {sanitized_e2e.get('pending_messages')} / {sanitized_e2e.get('in_flight_messages_at_shutdown')} / {sanitized_e2e.get('in_flight_messages')} / {sanitized_e2e.get('retry_count')} / {sanitized_e2e.get('duplicate_count')} / {sanitized_e2e.get('lost_unaccounted_messages')}",
+                 f"- ID integrity / SQLite ending pending / error queue / blocked: {sanitized_e2e.get('message_id_integrity')} / {sanitized_e2e.get('gateway_sqlite_queue_end')} / {sanitized_e2e.get('gateway_sqlite_error_queue_end')} / {sanitized_e2e.get('gateway_sqlite_blocked_end')}",
+                 f"- Gateway exit / shutdown / drain seconds: {sanitized_e2e.get('gateway_exit_code')} / {sanitized_e2e.get('shutdown_reason')} / {sanitized_e2e.get('shutdown_duration_seconds')} / {sanitized_e2e.get('queue_drain_duration_seconds')}",
+                 f"- E2E / scoped cleanup: {sanitized_e2e.get('e2e_passed')} / {sanitized_e2e.get('cleanup_succeeded')} (separate results)",
+                 f"- Failed conditions: {', '.join(sanitized_e2e.get('failed_conditions') or []) or 'none'}",
                  f"- OPC UA gateway timestamp to Supabase persistence p50/p95 (not HTTP ACK round-trip): {sanitized_e2e.get('opcua_to_db_persist_ms_p50')} / {sanitized_e2e.get('opcua_to_db_persist_ms_p95')} ms",
-                 f"- Scoped generated-row cleanup: {sanitized_e2e.get('cleanup_succeeded')} (test fixture only)",
                  "- This is a short synthetic smoke, not a 10-minute capacity test or connection-loss/restart recovery test."]
     if auth_tested:
         rows += ["", "## Supabase Auth / tenant scope",
