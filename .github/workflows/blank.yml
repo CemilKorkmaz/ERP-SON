@@ -68,7 +68,9 @@ jobs:
             python - "$RUNNER_TEMP/pytest.log" <<'PY'
           from pathlib import Path
           import json, sys
-          log=Path(sys.argv[1]).read_text(errors="replace").splitlines()
+          log_path=Path(sys.argv[1])
+          log=log_path.read_text(errors="replace").splitlines()
+          annotations=[]
           scenarios={}
           for name in ("A", "B", "C"):
               marker=f"::notice title=Phase 2.4.1 Scenario {name}::"
@@ -112,9 +114,11 @@ jobs:
               raise SystemExit(1)
           for name, data in scenarios.items():
               payload=json.dumps(data,sort_keys=True,separators=(",",":"))
-              print(f"::notice file=.github/workflows/blank.yml,line=65,title=Phase 2.4.1 PostgreSQL Scenario {name}::{payload}")
+              annotations.append(f"::notice file=.github/workflows/blank.yml,line=65,title=Phase 2.4.1 PostgreSQL Scenario {name}::{payload}")
+          log_path.with_name("phase241-evidence.commands").write_text("\n".join(annotations)+"\n")
           PY
             summary_result=$?
+            if [ "$summary_result" -eq 0 ]; then cat "$RUNNER_TEMP/phase241-evidence.commands"; fi
             if [ "$summary_result" -ne 0 ]; then result="$summary_result"; fi
           fi
           exit "$result"
