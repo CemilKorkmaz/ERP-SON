@@ -26,12 +26,13 @@ from backend.scripts.cloud_ci_roles import GATEWAY, MACHINES, PROJECT_REF, TENAN
 from gateway_backlog_harness import (
     ACTIVE_DEADLINE_SECONDS, BATCH_SIZE, DRAIN_TIMEOUT_SECONDS, HISTORICAL_COUNT,
     LIVE_MINIMUM_COUNT, LIVE_WINDOW_SECONDS, POLL_INTERVAL_SECONDS, SENDER_CONCURRENCY,
-    queue_snapshot, run_gateway_backlog, seed_historical_queue,
+    queue_snapshot, run_gateway_backlog, seed_historical_queue, timing_aggregates,
 )
 
 REPORT_FIELDS = (
-    "test", "project_ref", "profile", "status", "passed", "failed_conditions", "failure_category",
-    "historical_source_count", "live_source_count", "total_source_ids", "historical_timestamps_precede_live",
+    "test", "project_ref", "profile", "status", "passed", "duration_seconds", "failed_conditions", "failure_category",
+    "historical_source_count", "live_source_count", "total_source_ids", "independent_live_manifest_count",
+    "source_manifest_witness_mismatch_count", "historical_timestamps_precede_live",
     "historical_acknowledged",
     "live_acknowledged", "attempted_unique_ids", "acked_unique_ids", "persisted_telemetry_ids",
     "persisted_receipt_ids", "duplicate_database_rows", "idempotent_duplicate_acknowledgements",
@@ -45,6 +46,15 @@ REPORT_FIELDS = (
     "live_generation_minimum_count", "sampling_interval_target_seconds", "sampling_interval_p50_seconds",
     "sampling_interval_p95_seconds", "sampling_delay_p50_ms", "sampling_delay_p95_ms",
     "live_source_to_ack_p50_ms", "live_source_to_ack_p95_ms", "live_source_to_database_p50_ms",
+    "source_sampling_gap_count", "ack_delivery_gap_count", "db_arrival_gap_count",
+    "demoted_message_count", "live_delivery_delays", "live_ack_over_10s_count",
+    "lane_transition_message_count_by_reason", "initial_lane_assignment_count",
+    "delivery_claimed_by_lane", "server_receive_timestamp_count",
+    "gateway_stage_durations_ms", "api_reported_stage_durations_ms",
+    "live_origin_peak_pending_count", "live_origin_oldest_pending_age_seconds_max",
+    "latest_snapshot_update_gap_count", "latest_snapshot_age_ms", "per_machine_latest_state_gaps",
+    "clock_or_stamp_anomaly_count", "clock_uncertainty_ms", "timing_coverage_notes",
+    "real_supabase_execution", "supavisor_behavior_verified",
     "live_source_to_database_p95_ms", "live_gateway_to_database_p50_ms", "live_gateway_to_database_p95_ms",
     "historical_source_to_database_p50_ms", "historical_source_to_database_p95_ms",
     "live_delivery_gap_count", "historical_ack_throughput_per_second", "live_ack_throughput_per_second",
@@ -107,7 +117,13 @@ def _write_reports(report: dict) -> None:
         ("runtime_connection_budget", "Runtime connection budget"),
     ):
         lines.append(f"- {label}: `{safe.get(key)}`")
-    lines.extend(["", "## Proposed backlog latency thresholds", "",
+    lines.extend(["", "## Freshness, gaps, and evidence scope", "",
+        f"- Source sampling / ACK delivery / database arrival gap counts: `{safe.get('source_sampling_gap_count')}` / `{safe.get('ack_delivery_gap_count')}` / `{safe.get('db_arrival_gap_count')}`",
+        f"- Latest snapshot source age (ms) / per-machine aggregate: `{safe.get('latest_snapshot_age_ms')}` / `{safe.get('per_machine_latest_state_gaps')}`",
+        f"- Clock/stamp anomalies / uncertainty (ms): `{safe.get('clock_or_stamp_anomaly_count')}` / `{safe.get('clock_uncertainty_ms')}`",
+        f"- Real Supabase execution / Supavisor behavior independently verified: `{safe.get('real_supabase_execution')}` / `{safe.get('supavisor_behavior_verified')}`",
+        f"- Measurement coverage: {safe.get('timing_coverage_notes')}",
+        "", "## Proposed backlog latency thresholds", "",
                   "The repository has no previously approved Gateway-backlog latency gate. The values below are explicit proposals, not owner-approved thresholds; CI reports measurements and gates only the fixed bounded deadline and integrity requirements.", "",
                   f"```json\n{json.dumps(safe.get('proposed_latency_thresholds'), indent=2, sort_keys=True)}\n```", "",
                   "This test uses a local OPC UA simulator, the production Gateway queue/sender, and the real FastAPI endpoint. Disposable PostgreSQL CI is not live Supavisor evidence.", ""])
@@ -142,7 +158,12 @@ def _runtime_budget_report() -> dict:
 def _blocked_report() -> dict:
     return {"test": "gateway_historical_backlog_with_live_opcua", "project_ref": PROJECT_REF,
             "profile": "phase232_gateway_backlog", "status": "blocked", "passed": False,
-            "failed_conditions": ["workload_not_started"], "failure_category": "preflight_blocked",
+            "failed_conditions": ["workload_not_started"], "failure_category": None, "duration_seconds": None,
+            "real_supabase_execution": False, "supavisor_behavior_verified": False,
+            "source_sampling_gap_count": None, "ack_delivery_gap_count": None, "db_arrival_gap_count": None,
+            "latest_snapshot_update_gap_count": None, "latest_snapshot_age_ms": None,
+            "per_machine_latest_state_gaps": None, "clock_or_stamp_anomaly_count": None,
+            "clock_uncertainty_ms": None, "timing_coverage_notes": "not measured",
             "historical_source_count": 0, "live_source_count": 0, "total_source_ids": 0,
             "historical_timestamps_precede_live": False,
             "historical_acknowledged": 0, "live_acknowledged": 0, "attempted_unique_ids": 0,
@@ -251,21 +272,31 @@ def _database_reconcile(cleanup, generated_ids: set[str], started_at: datetime):
 def _measure(report: dict, run: dict, history_ids: set[str], started_epoch: float,
              telemetry_rows, receipt_ids: set[str], persisted_ids: set[str], run_window_ids: set[str],
              duplicate_rows: int, snapshots: dict, settlement: dict) -> None:
-    from collections import Counter
-
     queue = run["sqlite"]
+    clock_anomalies = [0]
+
+    def clock_delta_ms(start_epoch: float | None, end_epoch: float | None) -> float | None:
+        if start_epoch is None or end_epoch is None:
+            return None
+        value = (end_epoch - start_epoch) * 1000
+        if value < 0:
+            clock_anomalies[0] += 1
+            return None
+        return value
+
+    def count_time_gaps(values: list[float], threshold_seconds: float) -> int:
+        ordered = sorted(values)
+        return sum(1 for left, right in zip(ordered, ordered[1:])
+                   if right - left > threshold_seconds)
     generated = queue.get("generated_ids", set())
     attempted = queue.get("attempted_ids", set())
     acked = queue.get("acknowledged_ids", set())
     remaining = queue.get("outbound_ids", set()) | queue.get("error_ids", set())
     rows_by_id = {row.message_id: row for row in telemetry_rows}
     ack_times = {}
-    generated_times = {}
     duplicate_acks = 0
     retry_count = 0
     for event, message_id, recorded_at in queue.get("audit", []):
-        if event == "generated":
-            generated_times[message_id] = float(recorded_at)
         if event in {"acknowledged", "duplicate_ack"}:
             ack_times[message_id] = float(recorded_at)
             duplicate_acks += int(event == "duplicate_ack")
@@ -287,7 +318,8 @@ def _measure(report: dict, run: dict, history_ids: set[str], started_epoch: floa
             stamp = _utc(row.timestamp)
             persisted = _utc(row.received_at)
             if stamp and persisted:
-                historical_source_db.append(max(0.0, (persisted - stamp).total_seconds() * 1000))
+                delta = clock_delta_ms(stamp.timestamp(), persisted.timestamp())
+                if delta is not None: historical_source_db.append(delta)
     for message_id in live_ids:
         row = rows_by_id.get(message_id)
         ack_time = ack_times.get(message_id)
@@ -296,24 +328,47 @@ def _measure(report: dict, run: dict, history_ids: set[str], started_epoch: floa
             persisted = _utc(row.received_at)
             gateway_received = _utc(row.gateway_received_at)
             if stamp and persisted:
-                live_source_db.append(max(0.0, (persisted - stamp).total_seconds() * 1000))
+                delta = clock_delta_ms(stamp.timestamp(), persisted.timestamp())
+                if delta is not None: live_source_db.append(delta)
                 per_machine.setdefault(row.machine_id, []).append(stamp.timestamp())
             if stamp and ack_time:
-                live_source_ack.append(max(0.0, (ack_time - stamp.timestamp()) * 1000))
+                delta = clock_delta_ms(stamp.timestamp(), ack_time)
+                if delta is not None: live_source_ack.append(delta)
             if gateway_received and persisted:
-                live_gateway_db.append(max(0.0, (persisted - gateway_received).total_seconds() * 1000))
+                delta = clock_delta_ms(gateway_received.timestamp(), persisted.timestamp())
+                if delta is not None: live_gateway_db.append(delta)
     intervals = []
     delays = []
-    gap_count = 0
-    for stamps in per_machine.values():
+    source_sampling_gap_count = 0
+    source_sampling_gaps_by_machine = {}
+    for machine_id, stamps in per_machine.items():
         stamps.sort()
+        machine_gaps = 0
         for left, right in zip(stamps, stamps[1:]):
             interval = right - left
             intervals.append(interval)
-            delays.append(max(0.0, interval - POLL_INTERVAL_SECONDS) * 1000)
-            gap_count += int(interval > POLL_INTERVAL_SECONDS * 1.5)
-    history_source_to_ack = [max(0.0, (ack_times[item] - datetime.fromtimestamp(started_epoch, timezone.utc).timestamp()) * 1000)
-                             for item in history_ids if item in ack_times]
+            delays.append((interval - POLL_INTERVAL_SECONDS) * 1000)
+            machine_gaps += int(interval > POLL_INTERVAL_SECONDS * 1.5)
+        source_sampling_gaps_by_machine[machine_id] = machine_gaps
+        source_sampling_gap_count += machine_gaps
+    ack_times_by_machine = {}
+    db_arrivals_by_machine = {}
+    for message_id in live_ids:
+        row = rows_by_id.get(message_id)
+        if row is None: continue
+        if message_id in ack_times:
+            ack_times_by_machine.setdefault(row.machine_id, []).append(ack_times[message_id])
+        received = _utc(row.received_at)
+        if received:
+            db_arrivals_by_machine.setdefault(row.machine_id, []).append(received.timestamp())
+    ack_delivery_gap_count = sum(count_time_gaps(values, POLL_INTERVAL_SECONDS * 1.5)
+                                 for values in ack_times_by_machine.values())
+    db_arrival_gap_count = sum(count_time_gaps(values, POLL_INTERVAL_SECONDS * 1.5)
+                                for values in db_arrivals_by_machine.values())
+    history_source_to_ack = []
+    for item in history_ids:
+        delta = clock_delta_ms(started_epoch, ack_times.get(item))
+        if delta is not None: history_source_to_ack.append(delta)
     first_history = hist_acked_times[0] - started_epoch if hist_acked_times else None
     final_history = hist_acked_times[-1] - started_epoch if hist_acked_times else None
     monitor = run.get("monitor", [])
@@ -337,12 +392,37 @@ def _measure(report: dict, run: dict, history_ids: set[str], started_epoch: floa
     snapshots_match = len(expected_machine_latest) == 3 and all(
         machine in snapshots and snapshots[machine].message_id == expected.message_id
         for machine, expected in expected_machine_latest.items())
-    late_history_machines = set()
-    late_history_count = 0
     live_rows_by_machine = {}
     for row in telemetry_rows:
         if row.message_id in live_ids:
             live_rows_by_machine.setdefault(row.machine_id, []).append(row)
+    snapshot_update_gaps_by_machine = {}
+    for machine_id, machine_rows in live_rows_by_machine.items():
+        machine_rows.sort(key=lambda row: _utc(row.received_at) or datetime.min.replace(tzinfo=timezone.utc))
+        latest_source_stamp = None
+        update_arrivals = []
+        for row in machine_rows:
+            source_stamp = _utc(row.timestamp)
+            received_stamp = _utc(row.received_at)
+            if source_stamp and (latest_source_stamp is None or source_stamp > latest_source_stamp):
+                latest_source_stamp = source_stamp
+                if received_stamp: update_arrivals.append(received_stamp.timestamp())
+        snapshot_update_gaps_by_machine[machine_id] = count_time_gaps(
+            update_arrivals, POLL_INTERVAL_SECONDS * 1.5)
+    latest_snapshot_update_gap_count = sum(snapshot_update_gaps_by_machine.values())
+    now_epoch = datetime.now(timezone.utc).timestamp()
+    latest_ages = {}
+    for index, machine_id in enumerate(MACHINES, start=1):
+        snapshot = snapshots.get(machine_id)
+        snapshot_stamp = _utc(snapshot.timestamp) if snapshot is not None else None
+        age = clock_delta_ms(snapshot_stamp.timestamp(), now_epoch) if snapshot_stamp else None
+        latest_ages[f"machine_{index}"] = {
+            "latest_snapshot_age_ms": round(age, 3) if age is not None else None,
+            "source_sampling_gap_count": source_sampling_gaps_by_machine.get(machine_id),
+            "snapshot_update_gap_count": snapshot_update_gaps_by_machine.get(machine_id),
+        }
+    late_history_machines = set()
+    late_history_count = 0
     for history_id in history_ids:
         history_row = rows_by_id.get(history_id)
         ack_epoch = ack_times.get(history_id)
@@ -351,9 +431,12 @@ def _measure(report: dict, run: dict, history_ids: set[str], started_epoch: floa
         history_stamp = _utc(history_row.timestamp)
         for live_row in live_rows_by_machine.get(history_row.machine_id, []):
             live_stamp = _utc(live_row.timestamp)
-            live_generated_at = generated_times.get(live_row.message_id)
-            if (history_stamp and live_stamp and live_generated_at is not None and live_stamp > history_stamp
-                    and live_generated_at <= ack_epoch):
+            live_ack_epoch = ack_times.get(live_row.message_id)
+            history_received_at = _utc(history_row.received_at)
+            live_received_at = _utc(live_row.received_at)
+            if (history_stamp and live_stamp and live_stamp > history_stamp
+                    and live_ack_epoch is not None and live_ack_epoch <= ack_epoch
+                    and history_received_at and live_received_at and live_received_at <= history_received_at):
                 late_history_count += 1
                 late_history_machines.add(history_row.machine_id)
                 break
@@ -395,7 +478,17 @@ def _measure(report: dict, run: dict, history_ids: set[str], started_epoch: floa
         "live_gateway_to_database_p95_ms": _percentile(live_gateway_db, .95),
         "historical_source_to_database_p50_ms": _percentile(historical_source_db, .50),
         "historical_source_to_database_p95_ms": _percentile(historical_source_db, .95),
-        "live_delivery_gap_count": gap_count,
+        "source_sampling_gap_count": source_sampling_gap_count,
+        "ack_delivery_gap_count": ack_delivery_gap_count,
+        "db_arrival_gap_count": db_arrival_gap_count,
+        "latest_snapshot_update_gap_count": latest_snapshot_update_gap_count,
+        "latest_snapshot_age_ms": max((item["latest_snapshot_age_ms"] for item in latest_ages.values()
+                                        if item["latest_snapshot_age_ms"] is not None), default=None),
+        "per_machine_latest_state_gaps": latest_ages,
+        "live_delivery_gap_count": ack_delivery_gap_count,
+        "clock_or_stamp_anomaly_count": clock_anomalies[0],
+        "clock_uncertainty_ms": None,
+        "timing_coverage_notes": "Gateway stages use monotonic clocks; FastAPI reports per-batch auth/pool/transaction/commit durations and server-receive UTC. Latest-snapshot update gaps/ages are inferred from persisted source timestamps and DB arrival times; cross-host clock uncertainty remains unmeasured. API durations are batch-level mapped to each message.",
         "historical_ack_throughput_per_second": round(len(acked & history_ids) / hist_elapsed, 3) if hist_elapsed > 0 else None,
         "live_ack_throughput_per_second": round(len(acked & live_ids) / live_elapsed, 3) if live_elapsed > 0 else None,
         "time_to_first_historical_ack_seconds": round(first_history, 3) if first_history is not None else None,
@@ -431,6 +524,10 @@ def _failed_conditions(report: dict, run: dict | None, sqlite_initial: dict | No
         failed.append("historical_ack_count_mismatch")
     if report.get("live_acknowledged") != report.get("live_source_count"):
         failed.append("live_ack_count_mismatch")
+    if report.get("independent_live_manifest_count") != report.get("live_source_count"):
+        failed.append("live_source_manifest_count_mismatch")
+    if report.get("source_manifest_witness_mismatch_count") != 0:
+        failed.append("live_source_manifest_witness_mismatch")
     if report.get("missing_ids") != 0: failed.append("missing_ids")
     if report.get("unknown_ids") != 0: failed.append("unknown_ids")
     if report.get("unsent_ids") != 0: failed.append("unsent_ids")
@@ -458,10 +555,20 @@ def _failed_conditions(report: dict, run: dict | None, sqlite_initial: dict | No
     return failed
 
 
+def _is_real_supabase_database(database_url: str) -> bool:
+    try:
+        from sqlalchemy.engine import make_url
+        host = (make_url(database_url).host or "").lower().rstrip(".")
+        return host.endswith(".supabase.co") or host.endswith(".supabase.com")
+    except Exception:
+        return False
+
+
 def main() -> int:
     report = _blocked_report()
     cleanup = None
     started_at = datetime.now(timezone.utc)
+    report_started_monotonic = time.monotonic()
     run = None
     initial = None
     settlement = {"settled": False, "started": 0, "completed": 0}
@@ -474,6 +581,8 @@ def main() -> int:
         token = os.getenv("GATEWAY_TOKEN", "")
         if len(token) < 32 or not os.getenv("ERPSON_FIXTURE_DATABASE_URL"):
             raise RuntimeError("cloud_credentials_missing")
+        report["real_supabase_execution"] = _is_real_supabase_database(os.environ["ERPSON_FIXTURE_DATABASE_URL"])
+        report["supavisor_behavior_verified"] = False
         runtime_budget = _runtime_budget_report()
         report["runtime_connection_budget"] = runtime_budget
         if (runtime_budget["api_pool_size"] != 3 or runtime_budget["max_overflow"] != 0
@@ -515,6 +624,22 @@ def main() -> int:
                 run_id=run_id, tenant_id=TENANT_A, factory_id=FACTORY, gateway_id=GATEWAY,
                 machine_ids=MACHINES))
             queue = run["sqlite"]
+            stage_aggregates = timing_aggregates(queue)
+            report["demoted_message_count"] = stage_aggregates["demoted_message_count"]
+            report["lane_transition_message_count_by_reason"] = stage_aggregates["lane_transition_message_count_by_reason"]
+            report["initial_lane_assignment_count"] = stage_aggregates["initial_lane_assignment_count"]
+            report["delivery_claimed_by_lane"] = stage_aggregates["delivery_claimed_by_lane"]
+            report["server_receive_timestamp_count"] = stage_aggregates["server_receive_timestamp_count"]
+            report["gateway_stage_durations_ms"] = stage_aggregates["stages"]
+            report["api_reported_stage_durations_ms"] = stage_aggregates["api_reported_stage_durations_ms"]
+            report["live_delivery_delays"] = stage_aggregates["delays"]
+            report["live_ack_over_10s_count"] = stage_aggregates["delays"]["over_10s"]
+            report["live_origin_peak_pending_count"] = run.get("live_origin_peak_pending_count")
+            report["live_origin_oldest_pending_age_seconds_max"] = run.get("live_origin_oldest_pending_age_seconds_max")
+            report["live_source_to_ack_p50_ms"] = stage_aggregates["stages"]["source_sample_to_ack_ms"]["p50"]
+            report["live_source_to_ack_p95_ms"] = stage_aggregates["stages"]["source_sample_to_ack_ms"]["p95"]
+            report["clock_or_stamp_anomaly_count"] = stage_aggregates["clock_or_stamp_anomaly_count"]
+            report["timing_coverage_notes"] = stage_aggregates["coverage_note"]
             report["gateway_started"] = run.get("gateway_started") is True
             report["gateway_process_exit_zero"] = run.get("process_exit_zero") is True
             report["gateway_shutdown_graceful"] = run.get("process_exit_zero") is True and not run.get("forced_termination")
@@ -524,6 +649,8 @@ def main() -> int:
             report["historical_source_count"] = len(history_ids)
             report["live_source_count"] = len(generated_ids - history_ids)
             report["total_source_ids"] = len(generated_ids)
+            report["independent_live_manifest_count"] = stage_aggregates["independent_source_manifest_count"]
+            report["source_manifest_witness_mismatch_count"] = stage_aggregates["manifest_source_witness_mismatch_count"]
             # The queue audit and independent pre-delivery manifest, not successful DB inserts,
             # define the source-ID set. Register it before any compensation can run.
             cleanup.record([{"message_id": item} for item in (generated_ids | history_ids)])
@@ -546,6 +673,10 @@ def main() -> int:
                                "live_generation_window_seconds": run.get("live_generation_window_seconds")})
                 report["failure_category"] = "server_settlement_unconfirmed"
                 # No reconciliation or cleanup races an unsettled server request.
+            report["clock_or_stamp_anomaly_count"] = (
+                int(report.get("clock_or_stamp_anomaly_count") or 0) + stage_aggregates["clock_or_stamp_anomaly_count"])
+            report["live_source_to_ack_p50_ms"] = stage_aggregates["stages"]["source_sample_to_ack_ms"]["p50"]
+            report["live_source_to_ack_p95_ms"] = stage_aggregates["stages"]["source_sample_to_ack_ms"]["p95"]
             report["runtime_connection_budget"] = runtime_budget
             report["proposed_latency_thresholds"] = {"historical_drain_seconds_max": 600,
                 "historical_throughput_messages_per_second_min": 5.833,
@@ -558,6 +689,7 @@ def main() -> int:
             report["cleanup_succeeded"] = None
             report["failed_conditions"] = _failed_conditions(report, run, initial)
             report["passed"] = False
+            report["duration_seconds"] = round(time.monotonic() - report_started_monotonic, 3)
             _write_reports(report)
             if settlement["settled"]:
                 try:
@@ -568,6 +700,8 @@ def main() -> int:
                 report["failed_conditions"] = _failed_conditions(report, run, initial)
                 report["passed"] = not report["failed_conditions"] and report["cleanup_succeeded"] is True
                 report["status"] = "passed" if report["passed"] else "failed"
+                report["failure_category"] = None if report["passed"] else (report.get("failure_category") or "acceptance_conditions_failed")
+            report["duration_seconds"] = round(time.monotonic() - report_started_monotonic, 3)
             _write_reports(report)
     except Exception as exc:
         safe_classes = {"RuntimeError", "TimeoutError", "OSError", "OperationalError", "InterfaceError", "HTTPStatusError"}
@@ -581,6 +715,7 @@ def main() -> int:
         report["passed"] = False
         report["cleanup_attempted"] = cleanup is not None
         # Safe evidence is emitted even when preflight blocks the workload before Gateway start.
+        report["duration_seconds"] = round(time.monotonic() - report_started_monotonic, 3)
         _write_reports(report)
         if cleanup is not None:
             # No DB reconciliation/cleanup occurs before the explicit bounded API settlement barrier.
@@ -589,7 +724,8 @@ def main() -> int:
                     report["cleanup_succeeded"] = bool(cleanup.cleanup())
                 except Exception:
                     report["cleanup_succeeded"] = False
-                _write_reports(report)
+        report["duration_seconds"] = round(time.monotonic() - report_started_monotonic, 3)
+        _write_reports(report)
     finally:
         if cleanup is not None:
             try:

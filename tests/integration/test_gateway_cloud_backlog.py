@@ -332,6 +332,11 @@ def test_full_3500_gateway_backlog_with_live_sampling_and_restricted_postgres_ro
     assert report["snapshots_match_latest_live"] is report["late_history_snapshot_guard_verified"] is True
     assert report["machine_snapshot_count"] == report["machines_with_late_history_after_live"] == 3
     assert report["sampling_interval_p95_seconds"] is not None
+    assert report["source_sampling_gap_count"] is not None
+    assert report["ack_delivery_gap_count"] is not None
+    assert report["db_arrival_gap_count"] is not None
+    assert report["latest_snapshot_update_gap_count"] is not None
+    assert set(report["per_machine_latest_state_gaps"]) == {"machine_1", "machine_2", "machine_3"}
     assert report["live_source_to_ack_p95_ms"] is not None
     assert report["historical_ack_throughput_per_second"] > 0
     assert report["server_settlement"] is True
@@ -339,11 +344,15 @@ def test_full_3500_gateway_backlog_with_live_sampling_and_restricted_postgres_ro
     assert stage_evidence["clock_or_stamp_anomaly_count"] == 0
     assert stage_evidence["source_read_without_durable_enqueue_count"] == 0
     assert stage_evidence["source_read_message_count"] == report["live_source_count"]
+    assert stage_evidence["server_receive_timestamp_count"] == report["total_source_ids"]
+    assert {"api_authentication_ms", "api_pool_acquisition_ms", "api_transaction_execution_ms", "api_commit_ms"} <= set(stage_evidence["api_reported_stage_durations_ms"])
+    assert result["sqlite"]["live_source_manifest_count"] == report["live_source_count"]
+    assert stage_evidence["manifest_source_witness_mismatch_count"] == 0
     if slow_success_profile:
         assert {3.0, 4.0, 6.0} <= set(ctx["state"].observed_delays)
-        assert stage_evidence["demoted_message_count"] > 0
-        assert stage_evidence["delays"]["over_10s"] > 0
-        assert stage_evidence["stages"]["source_to_ack_ms"]["p95"] > 10_000
+        assert stage_evidence["demoted_message_count"] == 0
+        assert stage_evidence["delays"]["over_10s"] == 0
+        assert stage_evidence["stages"]["source_sample_to_ack_ms"]["p95"] <= 10_000
         assert stage_evidence["delivery_claimed_by_lane"]["live"] + stage_evidence["delivery_claimed_by_lane"]["history"] > 0
 
     with ctx["admin"].connect() as connection:

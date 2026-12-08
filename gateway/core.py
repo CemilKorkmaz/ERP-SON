@@ -41,22 +41,47 @@ class StoreAndForward:
             audit_columns = {row[1] for row in self.db.execute("PRAGMA table_info(gateway_audit)")}
             if "monotonic_ns" not in audit_columns:
                 self.db.execute("ALTER TABLE gateway_audit ADD COLUMN monotonic_ns INTEGER")
+            if "duration_ms" not in audit_columns:
+                self.db.execute("ALTER TABLE gateway_audit ADD COLUMN duration_ms REAL")
+            if "remote_utc" not in audit_columns:
+                self.db.execute("ALTER TABLE gateway_audit ADD COLUMN remote_utc TEXT")
         self.db.commit()
 
-    def _audit_locked(self, event: str, message_id: str, monotonic_ns: int | None = None) -> None:
+    def _audit_locked(self, event: str, message_id: str, monotonic_ns: int | None = None,
+                      duration_ms: float | None = None, remote_utc: str | None = None) -> None:
         if self.audit_enabled:
-            self.db.execute("INSERT INTO gateway_audit(event,message_id,recorded_at,monotonic_ns) VALUES(?,?,?,?)",
-                            (event, message_id, time.time(), monotonic_ns if monotonic_ns is not None else time.monotonic_ns()))
+            self.db.execute("INSERT INTO gateway_audit(event,message_id,recorded_at,monotonic_ns,duration_ms,remote_utc) VALUES(?,?,?,?,?,?)",
+                            (event, message_id, time.time(), monotonic_ns if monotonic_ns is not None else time.monotonic_ns(),
+                             duration_ms, remote_utc))
 
-    def source_read(self, payload: dict[str, Any]) -> None:
-        """Persist a source-read witness before the outbound queue insert for audit-enabled tests."""
+    def source_read(self, payload: dict[str, Any], manifest_path: str | None = None) -> None:
+        """Record test-only evidence of a successful source read before its durable queue insert."""
         if not self.audit_enabled:
             return
         message_id = str(payload.get("message_id") or "")
         if not message_id:
             raise ValueError("source-read witness requires a message ID")
         with self.lock:
+            if manifest_path:
+                manifest = Path(manifest_path)
+                manifest.parent.mkdir(parents=True, exist_ok=True)
+                encoded = json.dumps({"message_id": message_id,
+                    "machine_id": str(payload.get("machine_id") or ""),
+                    "source_timestamp": str(payload.get("timestamp") or ""),
+                    "source_read_at": datetime.now(timezone.utc).isoformat()},
+                    sort_keys=True, separators=(",", ":"), allow_nan=False).encode() + b"\\n"
+                descriptor = os.open(manifest, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                try:
+                    os.write(descriptor, encoded)
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+                manifest.chmod(0o600)
+            source_stamp = self._parse_stamp(payload)
+            self._audit_locked("source_sample_utc", message_id,
+                               remote_utc=source_stamp.isoformat() if source_stamp else None)
             self._audit_locked("source_read", message_id)
+            self._audit_locked("gateway_received", message_id)
             self.db.commit()
 
     def audit_summary(self) -> dict[str, Any]:
@@ -105,20 +130,8 @@ class StoreAndForward:
                 self._audit_locked("duplicate_enqueue", message_id)
                 self.db.commit()
                 return message_id
-            machine_id = payload.get("machine_id")
-            if machine_id and lane == "live":
-                live_rows = self.db.execute("SELECT message_id,payload FROM outbound WHERE lane='live' AND error_blocked=0").fetchall()
-                for old_id, raw in live_rows:
-                    try: old_payload = json.loads(raw)
-                    except ValueError: continue
-                    if old_payload.get("machine_id") != machine_id: continue
-                    old_stamp = self._parse_stamp(old_payload)
-                    if old_stamp is None or stamp >= old_stamp:
-                        cursor = self.db.execute("UPDATE outbound SET lane='history' WHERE message_id=? AND lane='live'", (old_id,))
-                        if cursor.rowcount == 1:
-                            self._audit_locked("lane_transition_superseded_to_history", old_id)
-                    else:
-                        lane = "history"
+            # Recent samples remain live until acknowledged. A newer sample must never demote
+            # an older unacknowledged event: live delivery is FIFO and history has its own worker.
             self.db.execute("INSERT OR IGNORE INTO outbound(message_id,payload,created_at,lane) VALUES(?,?,?,?)",
                 (message_id,json.dumps(payload,allow_nan=False),now.isoformat(),lane))
             if self.db.execute("SELECT changes()").fetchone()[0] == 1:
@@ -128,20 +141,8 @@ class StoreAndForward:
         return message_id
 
     def refresh_lanes(self, live_window_seconds: float = 30) -> None:
-        cutoff = datetime.now(timezone.utc).timestamp() - live_window_seconds
-        with self.lock:
-            rows = self.db.execute("SELECT message_id,payload FROM outbound WHERE lane='live' AND error_blocked=0").fetchall()
-            stale=[]
-            for mid,raw in rows:
-                try: stamp=self._parse_stamp(json.loads(raw))
-                except (ValueError,TypeError): stamp=None
-                if stamp is None or stamp.timestamp() < cutoff: stale.append(mid)
-            if stale:
-                for mid in stale:
-                    cursor = self.db.execute("UPDATE outbound SET lane='history' WHERE message_id=? AND lane='live'", (mid,))
-                    if cursor.rowcount == 1:
-                        self._audit_locked("lane_transition_window_expired_to_history", mid)
-                self.db.commit()
+        """Keep persisted lane ownership stable; age never demotes an unacknowledged event."""
+        return
 
     def pending(self, limit: int = 100) -> list[tuple[str, dict[str, Any]]]:
         self.refresh_lanes()
@@ -152,7 +153,7 @@ class StoreAndForward:
     def pending_lanes(self, limit: int = 100) -> list[list[tuple[str, dict[str, Any]]]]:
         self.refresh_lanes()
         with self.lock:
-            live=self.db.execute("SELECT message_id,payload FROM outbound WHERE lane='live' AND error_blocked=0 AND retry_after<=? AND (lease_owner IS NULL OR lease_until<=?) ORDER BY created_at DESC LIMIT ?",(time.time(),time.time(),max(1,limit//2))).fetchall()
+            live=self.db.execute("SELECT message_id,payload FROM outbound WHERE lane='live' AND error_blocked=0 AND retry_after<=? AND (lease_owner IS NULL OR lease_until<=?) ORDER BY created_at LIMIT ?",(time.time(),time.time(),max(1,limit//2))).fetchall()
             history=self.db.execute("SELECT message_id,payload FROM outbound WHERE lane='history' AND error_blocked=0 AND retry_after<=? AND (lease_owner IS NULL OR lease_until<=?) ORDER BY created_at LIMIT ?",(time.time(),time.time(),max(1,limit//2))).fetchall()
         convert=lambda rows:[(r[0],json.loads(r[1])) for r in rows]
         return [convert(live),convert(history)]
@@ -440,6 +441,27 @@ class HttpDelivery:
                 return 0
             body=response.json(); outcomes={str(item.get("message_id")):item for item in body.get("results",[])}
             perf=body.get("performance",{})
+            if self.store.audit_enabled and isinstance(perf, dict):
+                remote_receive = perf.get("server_received_at_utc")
+                duration_fields = {
+                    "api_authentication_ms": "authentication_ms",
+                    "api_pool_acquisition_ms": "pool_acquisition_ms",
+                    "api_transaction_execution_ms": "transaction_execution_ms",
+                    "api_commit_ms": "commit_ms",
+                    "api_advisory_lock_wait_ms": "advisory_lock_wait_ms",
+                    "api_snapshot_lock_wait_ms": "snapshot_lock_wait_ms",
+                    "api_persistence_ms": "persistence_ms",
+                    "api_request_total_ms": "request_total_ms",
+                }
+                with self.store.lock:
+                    for message_id, _payload in batch:
+                        if isinstance(remote_receive, str):
+                            self.store._audit_locked("server_receive_utc", message_id, remote_utc=remote_receive)
+                        for event, field in duration_fields.items():
+                            value = perf.get(field)
+                            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                                self.store._audit_locked(event, message_id, duration_ms=float(value))
+                    self.store.db.commit()
             if perf:
                 self.metrics.observe("backend_ms",float(perf.get("persistence_ms",0)))
                 self.metrics.observe("db_ms",float(perf.get("db_execute_ms",0)))
@@ -547,7 +569,7 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
                             "gateway_received_at": datetime.now(timezone.utc).isoformat(),
                             "source": "simulation" if config.get("source") == "simulation" else "opcua",
                             "values": values, "quality": quality}
-                        store.source_read(sample)
+                        store.source_read(sample, config.get("e2e_live_manifest_path"))
                         store.enqueue(sample)
                         if metrics: metrics.increment("new"); metrics.mark_read()
                 if metrics: metrics.observe("poll_ms", (time.perf_counter()-poll_started)*1000)

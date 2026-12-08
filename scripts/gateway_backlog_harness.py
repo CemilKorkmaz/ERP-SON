@@ -104,7 +104,8 @@ def queue_snapshot(sqlite_path: Path, historical_ids: set[str] | None = None) ->
     if not sqlite_path.is_file():
         return {"exists": False, "total": 0, "history": 0, "live": 0, "blocked": 0,
                 "in_flight": 0, "in_flight_batches": 0, "failed": 0, "generated_ids": set(), "attempted_ids": set(),
-                "acknowledged_ids": set(), "live_source_ids": set(), "live_origin_pending_ids": set(),
+                "acknowledged_ids": set(), "live_source_ids": set(), "live_source_manifest_ids": set(),
+                "live_source_manifest_count": 0, "live_origin_pending_ids": set(),
                 "audit": [], "timing_audit": []}
     try:
         connection = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True, timeout=3)
@@ -120,10 +121,11 @@ def queue_snapshot(sqlite_path: Path, historical_ids: set[str] | None = None) ->
             in_flight_batches = int(connection.execute(
                 "SELECT count(DISTINCT lease_owner) FROM outbound WHERE lease_until>? AND lease_owner IS NOT NULL",
                 (time.time(),)).fetchone()[0])
-            audit_rows = connection.execute("SELECT event,message_id,recorded_at,monotonic_ns FROM gateway_audit ORDER BY event_id").fetchall()
+            audit_rows = connection.execute("SELECT event,message_id,recorded_at,monotonic_ns,duration_ms,remote_utc FROM gateway_audit ORDER BY event_id").fetchall()
             audit = [row[:3] for row in audit_rows]
             timing_audit = [{"event": row[0], "message_id": row[1], "recorded_at": row[2],
-                             "monotonic_ns": row[3]} for row in audit_rows]
+                             "monotonic_ns": row[3], "duration_ms": row[4], "remote_utc": row[5]}
+                            for row in audit_rows]
             outbound_ids = {row[0] for row in connection.execute("SELECT message_id FROM outbound")}
             error_ids = {row[0] for row in connection.execute("SELECT message_id FROM error_queue")}
         finally:
@@ -131,8 +133,20 @@ def queue_snapshot(sqlite_path: Path, historical_ids: set[str] | None = None) ->
     except sqlite3.OperationalError:
         return {"exists": True, "total": None, "history": None, "live": None, "blocked": None,
                 "in_flight": None, "in_flight_batches": None, "failed": None, "generated_ids": set(), "attempted_ids": set(),
-                "acknowledged_ids": set(), "live_source_ids": set(), "live_origin_pending_ids": set(),
+                "acknowledged_ids": set(), "live_source_ids": set(), "live_source_manifest_ids": set(),
+                "live_source_manifest_count": 0, "live_origin_pending_ids": set(),
                 "audit": [], "timing_audit": []}
+    manifest_ids = set()
+    manifest_path = sqlite_path.with_name("live-source-manifest.jsonl")
+    if manifest_path.is_file():
+        try:
+            with manifest_path.open("r", encoding="utf-8") as stream:
+                for line in stream:
+                    item = json.loads(line)
+                    if isinstance(item, dict) and isinstance(item.get("message_id"), str):
+                        manifest_ids.add(item["message_id"])
+        except (OSError, ValueError):
+            manifest_ids = set()
     generated = {message_id for event, message_id, _ in audit if event == "generated"}
     attempted = {message_id for event, message_id, _ in audit if event == "claimed"}
     acknowledged = {message_id for event, message_id, _ in audit
@@ -149,6 +163,7 @@ def queue_snapshot(sqlite_path: Path, historical_ids: set[str] | None = None) ->
             "blocked": int(rows[3]), "in_flight": int(rows[4]), "in_flight_batches": in_flight_batches, "failed": failed,
             "outbound_ids": outbound_ids, "error_ids": error_ids, "generated_ids": generated,
             "live_generated_ids": generated - history, "live_source_ids": source_read_ids,
+            "live_source_manifest_ids": manifest_ids, "live_source_manifest_count": len(manifest_ids),
             "live_origin_pending_ids": live_origin_pending_ids,
             "oldest_live_origin_pending_age_seconds": round(max(pending_ages), 3) if pending_ages else None,
             "invalid_live_source_clock_count": invalid_live_source_clock_count,
@@ -159,11 +174,11 @@ def queue_snapshot(sqlite_path: Path, historical_ids: set[str] | None = None) ->
 def _percentiles(values: list[float]) -> dict[str, float | None]:
     """Nearest-rank percentiles; values stay process-local and only aggregates are returned."""
     if not values:
-        return {"p50": None, "p95": None, "p99": None, "max": None}
+        return {"count": 0, "p50": None, "p95": None, "p99": None, "max": None}
     ordered = sorted(values)
     def nearest_rank(percentile: float) -> float:
         return ordered[max(0, math.ceil(percentile * len(ordered)) - 1)]
-    return {"p50": round(nearest_rank(.50), 3), "p95": round(nearest_rank(.95), 3),
+    return {"count": len(ordered), "p50": round(nearest_rank(.50), 3), "p95": round(nearest_rank(.95), 3),
             "p99": round(nearest_rank(.99), 3), "max": round(ordered[-1], 3)}
 
 
@@ -171,16 +186,36 @@ def timing_aggregates(snapshot: dict) -> dict:
     """Reduce private per-message monotonic audit events to sanitized stage summaries."""
     by_id: dict[str, dict[str, list[dict]]] = {}
     invalid_stamps = 0
+    api_stage_values: dict[str, list[float]] = {}
+    server_receive_timestamp_count = 0
     for row in snapshot.get("timing_audit", []):
         stamp = row.get("monotonic_ns")
         if not isinstance(stamp, int) or stamp < 0 or not math.isfinite(float(row.get("recorded_at", float("nan")))):
             invalid_stamps += 1
             continue
         by_id.setdefault(row["message_id"], {}).setdefault(row["event"], []).append(row)
+        if row["event"].startswith("api_") and row["event"].endswith("_ms"):
+            value = row.get("duration_ms")
+            if not isinstance(value, (int, float)) or not math.isfinite(float(value)) or value < 0:
+                invalid_stamps += 1
+            else:
+                api_stage_values.setdefault(row["event"], []).append(float(value))
+        if row["event"] == "server_receive_utc":
+            try:
+                remote_stamp = datetime.fromisoformat(str(row.get("remote_utc", "")).replace("Z", "+00:00"))
+                if remote_stamp.tzinfo is None:
+                    raise ValueError("server receive stamp has no timezone")
+                server_receive_timestamp_count += 1
+            except (TypeError, ValueError):
+                invalid_stamps += 1
     stage_values: dict[str, list[float]] = {name: [] for name in (
-        "source_to_enqueue_ms", "enqueue_to_first_claim_ms", "claim_to_request_ms",
-        "request_round_trip_ms", "response_to_ack_commit_ms", "source_to_ack_ms")}
+        "source_sample_to_gateway_receive_ms", "gateway_receive_to_enqueue_ms", "source_to_enqueue_ms",
+        "enqueue_to_first_claim_ms", "claim_to_request_ms", "request_round_trip_ms",
+        "response_to_valid_ack_ms", "response_to_ack_commit_ms", "gateway_source_read_to_ack_ms",
+        "source_sample_to_ack_ms")}
     demoted_ids: set[str] = set()
+    transition_reasons = {"superseded": set(), "window_expired": set()}
+    initial_lanes = {"live": set(), "history": set()}
     claimed_lanes = {"live": set(), "history": set()}
     delayed = {"over_5s": 0, "over_10s": 0, "over_30s": 0, "over_60s": 0}
     delayed_by_lane = {lane: dict.fromkeys(delayed, 0) for lane in ("live", "history", "unclaimed")}
@@ -201,25 +236,61 @@ def timing_aggregates(snapshot: dict) -> dict:
                 invalid_stamps += 1
                 return None
             return delta
+        def source_utc_delta(end_event: str) -> float | None:
+            source = first("source_sample_utc")
+            target = first(end_event)
+            if not source or not target:
+                return None
+            try:
+                source_stamp = datetime.fromisoformat(str(source.get("remote_utc", "")).replace("Z", "+00:00"))
+                if source_stamp.tzinfo is None:
+                    raise ValueError("source stamp has no timezone")
+                value = (float(target["recorded_at"]) - source_stamp.timestamp()) * 1000
+                if not math.isfinite(value) or value < 0:
+                    raise ValueError("negative or invalid cross-clock delta")
+                return value
+            except (TypeError, ValueError, OverflowError):
+                nonlocal invalid_stamps
+                invalid_stamps += 1
+                return None
+        source_receive = source_utc_delta("gateway_received")
+        if source_receive is not None:
+            stage_values["source_sample_to_gateway_receive_ms"].append(source_receive)
         for name, start, end in (
+            ("gateway_receive_to_enqueue_ms", "gateway_received", "generated"),
             ("source_to_enqueue_ms", "source_read", "generated"),
             ("enqueue_to_first_claim_ms", "generated", "claimed"),
             ("claim_to_request_ms", "claimed", "http_request_started"),
             ("request_round_trip_ms", "http_request_started", "http_response_received"),
+            ("response_to_valid_ack_ms", "http_response_received", "valid_ack_received"),
             ("response_to_ack_commit_ms", "http_response_received", "sqlite_ack_commit_complete"),
-            ("source_to_ack_ms", "source_read", "sqlite_ack_commit_complete")):
+            ("gateway_source_read_to_ack_ms", "source_read", "sqlite_ack_commit_complete")):
             value = elapsed(start, end)
             if value is not None:
                 stage_values[name].append(value)
-        if message_id in source_read_ids and any(event.startswith("lane_transition_") for event in events):
-            demoted_ids.add(message_id)
+        if message_id in source_read_ids:
+            if first("lane_assigned_live"):
+                initial_lanes["live"].add(message_id)
+            if first("lane_assigned_history"):
+                initial_lanes["history"].add(message_id)
+            if any(event.startswith("lane_transition_") for event in events):
+                demoted_ids.add(message_id)
+            for event in events:
+                if event.startswith("lane_transition_superseded"):
+                    transition_reasons["superseded"].add(message_id)
+                elif event.startswith("lane_transition_window_expired"):
+                    transition_reasons["window_expired"].add(message_id)
         if message_id in source_read_ids and first("lane_claimed_live"):
             claimed_lanes["live"].add(message_id)
         if message_id in source_read_ids and first("lane_claimed_history"):
             claimed_lanes["history"].add(message_id)
-        delivery = elapsed("source_read", "sqlite_ack_commit_complete")
-        if delivery is not None:
+        delivery_local = elapsed("source_read", "sqlite_ack_commit_complete")
+        if delivery_local is not None:
             acked += 1
+            stage_values["gateway_source_read_to_ack_ms"].append(delivery_local)
+        delivery = source_utc_delta("sqlite_ack_commit_complete")
+        if delivery is not None:
+            stage_values["source_sample_to_ack_ms"].append(delivery)
             seconds = delivery / 1000
             lane = "live" if first("lane_claimed_live") else "history" if first("lane_claimed_history") else "unclaimed"
             for threshold in (5, 10, 30, 60):
@@ -227,18 +298,25 @@ def timing_aggregates(snapshot: dict) -> dict:
                 if seconds > threshold:
                     delayed[key] += 1
                     delayed_by_lane[lane][key] += 1
+    manifest_ids = snapshot.get("live_source_manifest_ids", set())
     return {"message_count_with_stage_events": len(by_id),
             "source_read_message_count": len(source_read_ids),
+            "independent_source_manifest_count": len(manifest_ids),
+            "manifest_source_witness_mismatch_count": len(manifest_ids ^ source_read_ids),
             "source_read_without_durable_enqueue_count": len(source_read_ids - generated_ids),
             "durable_enqueue_without_source_read_count": len(generated_ids - source_read_ids),
             "acknowledged_with_source_witness": acked,
             "demoted_message_count": len(demoted_ids),
+            "lane_transition_message_count_by_reason": {name: len(ids) for name, ids in transition_reasons.items()},
+            "initial_lane_assignment_count": {name: len(ids) for name, ids in initial_lanes.items()},
             "delivery_claimed_by_lane": {name: len(ids) for name, ids in claimed_lanes.items()},
+            "server_receive_timestamp_count": server_receive_timestamp_count,
+            "api_reported_stage_durations_ms": {name: _percentiles(values) for name, values in api_stage_values.items()},
             "delays": delayed, "delays_by_first_claim_lane": delayed_by_lane,
             "clock_or_stamp_anomaly_count": invalid_stamps,
             "clock_uncertainty_ms": None,
             "stages": {name: _percentiles(values) for name, values in stage_values.items()},
-            "coverage_note": "API auth/pool/transaction sub-stages and cross-host clock uncertainty are not instrumented here"}
+            "coverage_note": "Gateway stages use monotonic clocks; FastAPI reports per-batch auth/pool/transaction/commit durations and server-receive UTC. Latest-snapshot update gaps/ages are inferred from persisted source timestamps and DB arrival times; cross-host clock uncertainty remains unmeasured. API durations are batch-level mapped to each message."}
 
 
 def gateway_config(endpoint: str, sqlite_path: Path, status_path: Path, run_id: str,
@@ -260,6 +338,7 @@ def gateway_config(endpoint: str, sqlite_path: Path, status_path: Path, run_id: 
             "heartbeat_interval_seconds": 5, "metrics_interval_seconds": 5,
             "reconnect_delay_seconds": 0.5, "reconnect_max_seconds": 3,
             "sqlite_path": str(sqlite_path), "e2e_audit_enabled": True,
+            "e2e_live_manifest_path": str(sqlite_path.with_name("live-source-manifest.jsonl")),
             "benchmark_run_id": run_id, "opcua_disconnect_timeout_seconds": 4,
             "shutdown_collector_timeout_seconds": 12,
             "shutdown_drain_timeout_seconds": DRAIN_TIMEOUT_SECONDS,

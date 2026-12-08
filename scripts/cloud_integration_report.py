@@ -69,6 +69,77 @@ SHUTDOWN_STAGE_KEYS = (
     "sqlite_closed", "main_coroutine_finished", "asyncio_run_shutdown_started",
     "default_executor_shutdown", "process_exited",
 )
+GATEWAY_BACKLOG_NUMERIC_KEYS = (
+    "duration_seconds", "historical_source_count", "live_source_count", "total_source_ids",
+    "independent_live_manifest_count", "source_manifest_witness_mismatch_count",
+    "historical_acknowledged", "live_acknowledged", "missing_ids", "unknown_ids", "unsent_ids",
+    "unresolved_ids", "ending_queue_count", "peak_history_queue_depth", "peak_live_queue_depth",
+    "live_origin_peak_pending_count", "live_origin_oldest_pending_age_seconds_max",
+    "gateway_active_duration_seconds", "live_generation_window_seconds",
+    "historical_ack_throughput_per_second", "live_ack_throughput_per_second",
+    "live_source_to_ack_p50_ms", "live_source_to_ack_p95_ms", "sampling_delay_p95_ms",
+    "source_sampling_gap_count", "ack_delivery_gap_count", "db_arrival_gap_count",
+    "latest_snapshot_update_gap_count", "latest_snapshot_age_ms", "clock_or_stamp_anomaly_count",
+    "clock_uncertainty_ms", "demoted_message_count", "live_ack_over_10s_count",
+    "server_receive_timestamp_count",
+)
+GATEWAY_BACKLOG_BOOL_KEYS = ("passed", "server_settlement", "real_supabase_execution", "supavisor_behavior_verified")
+GATEWAY_BACKLOG_STR_KEYS = ("test", "profile", "status", "failure_category", "timing_coverage_notes")
+
+
+def sanitize_gateway_backlog(raw):
+    if not isinstance(raw, dict):
+        return {}
+    clean = {key: _safe_number(raw.get(key)) for key in GATEWAY_BACKLOG_NUMERIC_KEYS}
+    clean.update({key: raw.get(key) is True if key in raw else None for key in GATEWAY_BACKLOG_BOOL_KEYS})
+    allowed = {"gateway_historical_backlog_with_live_opcua", "phase232_gateway_backlog",
+               "passed", "failed", "blocked", "running", "delivering", "reconciled",
+               "settlement_unconfirmed", "preflight_scope_blocked", "gateway_backlog_feature_gate_blocked",
+               "cloud_credentials_missing", "initial_queue_validation_failed", "server_settlement_unconfirmed",
+               "scoped_cleanup_failed", "acceptance_conditions_failed", "workload_failed", "RuntimeError",
+               "TimeoutError", "OSError", "OperationalError", "InterfaceError", "HTTPStatusError",
+               "Latest snapshot source-data ages are measured; snapshot-update gaps, API auth/pool/transaction stage timing, and cross-host clock uncertainty are unmeasured.",
+               "Gateway stages use monotonic clocks; FastAPI reports per-batch auth/pool/transaction/commit durations and server-receive UTC. Latest-snapshot update gaps/ages are inferred from persisted source timestamps and DB arrival times; cross-host clock uncertainty remains unmeasured. API durations are batch-level mapped to each message.",
+               "not measured"}
+    for key in GATEWAY_BACKLOG_STR_KEYS:
+        value = raw.get(key)
+        clean[key] = value if isinstance(value, str) and value in allowed else None
+    raw_ages = raw.get("per_machine_latest_state_gaps")
+    clean["per_machine_latest_state_gaps"] = {
+        f"machine_{i}": {
+            "latest_snapshot_age_ms": _safe_number(raw_ages[f"machine_{i}"].get("latest_snapshot_age_ms")),
+            "source_sampling_gap_count": _safe_number(raw_ages[f"machine_{i}"].get("source_sampling_gap_count")),
+            "snapshot_update_gap_count": _safe_number(raw_ages[f"machine_{i}"].get("snapshot_update_gap_count")),
+        }
+        for i in range(1, 4) if isinstance(raw_ages, dict)
+        and isinstance(raw_ages.get(f"machine_{i}"), dict)
+    } if isinstance(raw_ages, dict) else None
+    delays = raw.get("live_delivery_delays")
+    allowed_delay_keys = {"over_5s", "over_10s", "over_30s", "over_60s"}
+    clean["live_delivery_delays"] = ({key: _safe_number(delays.get(key)) for key in allowed_delay_keys}
+                                      if isinstance(delays, dict) else None)
+    lane_fields = ("live", "history", "superseded", "window_expired")
+    for name in ("lane_transition_message_count_by_reason", "initial_lane_assignment_count", "delivery_claimed_by_lane"):
+        raw_counts = raw.get(name)
+        clean[name] = ({key: _safe_number(raw_counts.get(key)) for key in lane_fields if key in raw_counts}
+                       if isinstance(raw_counts, dict) else None)
+    gateway_stages = ("source_sample_to_gateway_receive_ms", "gateway_receive_to_enqueue_ms", "source_to_enqueue_ms",
+        "enqueue_to_first_claim_ms", "claim_to_request_ms", "request_round_trip_ms",
+        "response_to_valid_ack_ms", "response_to_ack_commit_ms", "gateway_source_read_to_ack_ms",
+        "source_sample_to_ack_ms")
+    api_stages = ("api_authentication_ms", "api_pool_acquisition_ms", "api_transaction_execution_ms",
+        "api_commit_ms", "api_advisory_lock_wait_ms", "api_snapshot_lock_wait_ms",
+        "api_persistence_ms", "api_request_total_ms")
+    summary_fields = ("count", "p50", "p95", "p99", "max")
+    for name, allowed_stages in (("gateway_stage_durations_ms", gateway_stages),
+                                 ("api_reported_stage_durations_ms", api_stages)):
+        raw_stages = raw.get(name)
+        clean[name] = {stage: {stat: _safe_number(raw_stages[stage].get(stat)) for stat in summary_fields}
+                       for stage in allowed_stages if isinstance(raw_stages, dict)
+                       and isinstance(raw_stages.get(stage), dict)} if isinstance(raw_stages, dict) else None
+    return clean
+
+
 E2E_KEYS = ("test", "project_ref", "duration_seconds", "simulator_started", "gateway_started",
     "fastapi_ready", "gateway_process_exit_zero", "gateway_exit_code", "shutdown_reason",
     "shutdown_duration_seconds", "queue_drain_duration_seconds", "shutdown_parent_budget_seconds",
@@ -543,6 +614,8 @@ def main():
     parser.add_argument("--browser")
     parser.add_argument("--opcua-e2e")
     parser.add_argument("--opcua-e2e-requested", action="store_true")
+    parser.add_argument("--gateway-backlog")
+    parser.add_argument("--gateway-backlog-requested", action="store_true")
     parser.add_argument("--benchmark-requested", action="store_true")
     parser.add_argument("--burst-diagnostic-requested", action="store_true")
     parser.add_argument("--auth-requested", action="store_true")
@@ -556,13 +629,15 @@ def main():
     args = parser.parse_args()
     if args.burst_diagnostic_requested and (args.benchmark_requested or args.opcua_e2e_requested):
         parser.error("The burst-only diagnostic cannot share a run with full benchmark or OPC UA fixture writes.")
-    benchmark, auth, browser, opcua_e2e = load(args.benchmark), load(args.auth), load(args.browser), load(args.opcua_e2e)
+    benchmark, auth, browser, opcua_e2e, gateway_backlog = (load(args.benchmark), load(args.auth),
+        load(args.browser), load(args.opcua_e2e), load(args.gateway_backlog))
     sanitized_benchmark = sanitize_benchmark(benchmark)
     api_database_diagnostics = sanitize_api_database_diagnostics(args.api_diagnostics)
     connection_budget = sanitize_connection_budget(args.connection_budget)
     sanitized_auth = {key: auth[key] for key in AUTH_KEYS if auth and key in auth}
     sanitized_browser = {key: browser[key] for key in BROWSER_KEYS if browser and key in browser}
-    sanitized_e2e = {key: opcua_e2e[key] for key in E2E_KEYS if opcua_e2e and key in opcua_e2e}
+    sanitized_e2e = {key: opcua_e2e[key] for key in E2E_KEYS if opcua_e2e and key in E2E_KEYS and key in opcua_e2e}
+    sanitized_gateway_backlog = sanitize_gateway_backlog(gateway_backlog)
     if opcua_e2e is not None:
         sanitized_e2e["shutdown_stages"] = sanitize_shutdown_stages(opcua_e2e.get("shutdown_stages"))
         failure_stage = opcua_e2e.get("shutdown_failure_stage")
@@ -573,6 +648,7 @@ def main():
     auth_tested = auth is not None
     browser_tested = browser is not None
     e2e_tested = opcua_e2e is not None
+    gateway_backlog_tested = bool(gateway_backlog) and gateway_backlog.get("status") not in {"report missing", "not selected"}
     budget_blocked = (connection_budget.get("available") is True
         and connection_budget.get("within_role_limit") is False and benchmark is None
         and (args.burst_diagnostic_requested or args.benchmark_requested or args.opcua_e2e_requested))
@@ -593,7 +669,8 @@ def main():
         not args.auth_requested or (auth_tested and auth.get("passed") is True)) and (
         not args.browser_requested or (browser_tested and browser.get("passed") is True)) and (
         not args.opcua_e2e_requested or (e2e_tested and opcua_e2e.get("e2e_passed", opcua_e2e.get("passed")) is True
-            and opcua_e2e.get("message_id_integrity") is True and opcua_e2e.get("cleanup_succeeded") is True))
+            and opcua_e2e.get("message_id_integrity") is True and opcua_e2e.get("cleanup_succeeded") is True)) and (
+        not args.gateway_backlog_requested or (gateway_backlog_tested and gateway_backlog.get("passed") is True))
     generated = (int(benchmark_report.get("total_generated_including_burst") or 0) if run_tested else
                  (int(sanitized_benchmark.get("total_generated_including_burst") or 0) if diagnostic_tested else
                   (int(opcua_e2e.get("total_generated_messages", 0)) if e2e_tested else None)))
@@ -612,6 +689,10 @@ def main():
     if args.auth_requested and not auth_tested: failed_tests.append("auth_report_missing")
     if args.browser_requested and not browser_tested: failed_tests.append("browser_report_missing")
     if args.opcua_e2e_requested and not e2e_tested: failed_tests.append("opcua_gateway_e2e_report_missing")
+    if args.gateway_backlog_requested and not gateway_backlog_tested:
+        failed_tests.append("gateway_backlog_report_missing")
+    if gateway_backlog_tested and gateway_backlog.get("passed") is not True:
+        failed_tests.append("gateway_backlog_e2e")
     if e2e_tested and not (opcua_e2e.get("e2e_passed", opcua_e2e.get("passed"))
                            and opcua_e2e.get("message_id_integrity")):
         failed_tests.append("opcua_gateway_e2e")
@@ -636,7 +717,7 @@ def main():
     if browser_tested and not browser.get("passed"): failed_tests.append("playwright_browser_smoke")
     durations = [float(item.get("duration_seconds", 0)) for item in
         (benchmark_report if run_tested else sanitized_benchmark if diagnostic_tested else None,
-         auth, browser, opcua_e2e) if isinstance(item, dict)]
+         auth, browser, opcua_e2e, gateway_backlog if gateway_backlog_tested else None) if isinstance(item, dict)]
     ack = benchmark_report.get("api_ack_ms", {}) if run_tested else {}
     e2e_ack = sanitized_e2e if e2e_tested else {}
     workflow_elapsed = None
@@ -672,6 +753,20 @@ def main():
         "http_burst_cleanup_succeeded": diagnostic_data.get("cleanup_succeeded") if diagnostic_tested else None,
         "workflow_test_duration_seconds": workflow_elapsed,
         "selected_test_duration_seconds": round(sum(durations), 3),
+        "gateway_backlog_test_duration_seconds": gateway_backlog.get("duration_seconds") if gateway_backlog_tested else None,
+        "gateway_backlog_historical_acknowledged": gateway_backlog.get("historical_acknowledged") if gateway_backlog_tested else None,
+        "gateway_backlog_live_acknowledged": gateway_backlog.get("live_acknowledged") if gateway_backlog_tested else None,
+        "gateway_backlog_independent_live_manifest_count": gateway_backlog.get("independent_live_manifest_count") if gateway_backlog_tested else None,
+        "gateway_backlog_historical_drain_seconds": gateway_backlog.get("historical_backlog_drain_seconds") if gateway_backlog_tested else None,
+        "gateway_backlog_live_source_to_ack_p95_ms": gateway_backlog.get("live_source_to_ack_p95_ms") if gateway_backlog_tested else None,
+        "gateway_backlog_demoted_count": gateway_backlog.get("demoted_message_count") if gateway_backlog_tested else None,
+        "gateway_backlog_live_delivery_delays": gateway_backlog.get("live_delivery_delays") if gateway_backlog_tested else None,
+        "gateway_backlog_source_sampling_gaps": gateway_backlog.get("source_sampling_gap_count") if gateway_backlog_tested else None,
+        "gateway_backlog_ack_delivery_gaps": gateway_backlog.get("ack_delivery_gap_count") if gateway_backlog_tested else None,
+        "gateway_backlog_db_arrival_gaps": gateway_backlog.get("db_arrival_gap_count") if gateway_backlog_tested else None,
+        "gateway_backlog_latest_snapshot_age_ms": gateway_backlog.get("latest_snapshot_age_ms") if gateway_backlog_tested else None,
+        "gateway_backlog_real_supabase_execution": gateway_backlog.get("real_supabase_execution") if gateway_backlog_tested else None,
+        "gateway_backlog_supavisor_behavior_verified": gateway_backlog.get("supavisor_behavior_verified") if gateway_backlog_tested else None,
         "generated_message_count": generated,
         "recorded_message_count": recorded,
         "unique_receipt_count": e2e_ack.get("unique_receipt_ids") if e2e_tested else None,
@@ -768,6 +863,10 @@ def main():
     ]
     if e2e_tested:
         not_measured[0] = "Production PLC-to-Gateway behavior; E2E uses only the synthetic OPC UA simulator"
+    if gateway_backlog_tested:
+        not_measured[1] = ("Real Gateway backlog workload ran; this does not prove Supavisor routing/behavior unless independently verified"
+                            if sanitized_gateway_backlog.get("real_supabase_execution") else
+                            "Real Supabase Gateway backlog workload not run; only local/disposable PostgreSQL evidence exists")
     summary = {
         "report_version": 1,
         "workflow_status": args.workflow_status,
@@ -784,6 +883,8 @@ def main():
         "auth_tenant_smoke": sanitized_auth if auth_tested else {"status": "report missing" if args.auth_requested else "not selected"},
         "playwright_browser_smoke": sanitized_browser if browser_tested else {"status": "report missing" if args.browser_requested else "not selected"},
         "opcua_gateway_supabase_e2e": sanitized_e2e if e2e_tested else {"status": "report missing" if args.opcua_e2e_requested else "not selected"},
+        "gateway_backlog_e2e": sanitized_gateway_backlog if gateway_backlog_tested else
+            {"status": "report missing" if args.gateway_backlog_requested else "not selected"},
         "metrics": summary_metrics,
         "queue_counts": {"starting": e2e_ack.get("gateway_sqlite_queue_start") if e2e_tested else None,
                          "ending": e2e_ack.get("gateway_sqlite_queue_end") if e2e_tested else None,
@@ -803,6 +904,19 @@ def main():
         f"- Workflow test duration: **{workflow_elapsed if workflow_elapsed is not None else 'n/a'} s**",
         f"- Direct HTTP benchmark: **{'reported' if run_tested else 'not run / no report'}**",
     ]
+    if gateway_backlog_tested:
+        g = sanitized_gateway_backlog
+        rows += ["", "## Gateway historical backlog and live telemetry",
+            f"- Workload status / duration / Supabase execution / Supavisor verified: {g.get('status')} / {g.get('duration_seconds')} s / {g.get('real_supabase_execution')} / {g.get('supavisor_behavior_verified')}",
+            f"- Historical / live IDs sourced and ACKed: {g.get('historical_source_count')} / {g.get('historical_acknowledged')} ; {g.get('live_source_count')} / {g.get('live_acknowledged')}; independent live source-read manifest: {g.get('independent_live_manifest_count')} (witness mismatch {g.get('source_manifest_witness_mismatch_count')})",
+            f"- History drain seconds / live source-to-ACK P95 ms / delayed live ACKs over 10 s: {g.get('historical_backlog_drain_seconds')} / {g.get('live_source_to_ack_p95_ms')} / {g.get('live_ack_over_10s_count')}",
+            f"- Lane demotions / peak live-origin pending / oldest such queue age seconds: {g.get('demoted_message_count')} / {g.get('live_origin_peak_pending_count')} / {g.get('live_origin_oldest_pending_age_seconds_max')}",
+            f"- Source-sampling / ACK-delivery / DB-arrival gaps: {g.get('source_sampling_gap_count')} / {g.get('ack_delivery_gap_count')} / {g.get('db_arrival_gap_count')}",
+            f"- Latest snapshot age ms / cross-system clock uncertainty ms: {g.get('latest_snapshot_age_ms')} / {g.get('clock_uncertainty_ms')}",
+            f"- Coverage: {g.get('timing_coverage_notes')}"]
+    elif args.gateway_backlog_requested:
+        rows += ["", "## Gateway historical backlog and live telemetry",
+                 "- Selected Gateway backlog workload report missing."]
     if run_tested:
         rows += [
             f"- Duration: {b.get('duration_seconds', 'n/a')} s",
