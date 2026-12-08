@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import sqlite3
@@ -231,11 +232,17 @@ async def exercise_path(report: dict, cleanup, token: str, tmp: Path) -> None:
         opcua_max_overflow = int(os.environ.get("ERPSON_DB_OPCUA_MAX_OVERFLOW", "0"))
         if opcua_pool_size != 1 or opcua_max_overflow != 0:
             raise RuntimeError("The optional OPC UA subprocess runtime pool is fixed at one connection with no overflow.")
+        opcua_application_name = os.environ.get("ERPSON_DB_ADDITIONAL_RUNTIME_APPLICATION_NAME", "")
+        if not re.fullmatch(r"erp-son-ci-opcua-[0-9a-f]{12}", opcua_application_name):
+            raise RuntimeError("The optional OPC UA subprocess requires its unique bounded connection label.")
         engine = create_engine(os.environ["DATABASE_URL"],
-            connect_args={"connect_timeout": int(os.environ.get("ERPSON_DB_CONNECT_TIMEOUT_SECONDS", "10"))},
+            connect_args={"connect_timeout": int(os.environ.get("ERPSON_DB_CONNECT_TIMEOUT_SECONDS", "10")),
+                "application_name": opcua_application_name},
             pool_size=opcua_pool_size, max_overflow=opcua_max_overflow,
             pool_timeout=float(os.environ.get("ERPSON_DB_POOL_TIMEOUT_SECONDS", "30")),
             pool_pre_ping=True, pool_recycle=1800, pool_reset_on_return="rollback")
+        from backend.app.runtime_connection_registry import attach_runtime_engine_registry
+        attach_runtime_engine_registry(engine, "opcua_e2e")
         deadline = time.monotonic() + 45
         telemetry_rows = []
         receipt_ids: set[str] = set()

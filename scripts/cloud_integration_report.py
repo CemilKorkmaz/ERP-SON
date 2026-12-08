@@ -360,6 +360,8 @@ def sanitize_api_database_diagnostics(path):
         name = event.get("event")
         if name == "database_pool_summary":
             pool = {key: _safe_number(event.get(key)) for key in API_POOL_NUMBER_KEYS if key in event}
+            process_label = event.get("process_label")
+            pool["process_label"] = process_label if process_label in {"cloud_api", "cloud_preflight", "phase231_benchmark", "opcua_e2e", "other"} else "other"
             pool["connection_invalidated"] = event.get("connection_invalidated") is True
             for metric in API_TIMINGS:
                 if metric in event:
@@ -369,6 +371,9 @@ def sanitize_api_database_diagnostics(path):
                     for key, value in event["stage_timings"].items() if key in API_TIMINGS}
             counts = event.get("stage_failure_counts") if isinstance(event.get("stage_failure_counts"), dict) else {}
             pool["stage_failure_counts"] = {key: _safe_number(value) for key, value in counts.items()
+                if key in API_STAGES}
+            timing_counts = event.get("stage_timing_counts") if isinstance(event.get("stage_timing_counts"), dict) else {}
+            pool["stage_timing_counts"] = {key: _safe_number(value) for key, value in timing_counts.items()
                 if key in API_STAGES}
             failures = sanitize_server_failure_diagnostics(event.get("connection_failures", []))
             dropped_count = int(_safe_number(event.get("event_dropped_count")) or 0)
@@ -408,6 +413,10 @@ CONNECTION_BUDGET_NUMBERS = {
     "other_concurrent_runtime_connections", "reserved_connection_budget", "planned_connection_budget",
     "remaining_connection_budget", "configured_pool_timeout_seconds",
     "configured_connect_timeout_seconds", "observed_other_runtime_connections",
+    "api_labeled_runtime_connections", "api_owned_runtime_connections",
+    "api_connections_included_in_pool_budget", "unverified_api_label_connections",
+    "additional_runtime_labeled_connections", "additional_runtime_owned_connections",
+    "additional_connections_in_pool_budget", "unverified_additional_runtime_connections",
     "preflight_pool_wait_ms",
 }
 
@@ -428,9 +437,20 @@ def sanitize_connection_budget(path):
         value = _safe_number(raw.get(key))
         if value is not None:
             clean[key] = value
-    for key in ("within_role_limit", "preflight_connection_excluded_from_observed_count", "write_performed"):
+    for key in ("within_role_limit", "preflight_connection_excluded_from_observed_count",
+                "preflight_client_engine_disposed", "write_performed"):
         if isinstance(raw.get(key), bool):
             clean[key] = raw[key]
+    session_counts = raw.get("runtime_sessions_by_process_label")
+    safe_labels = {"cloud_api", "cloud_api_unverified", "opcua_e2e", "opcua_e2e_unverified",
+        "cloud_preflight", "unlabelled", "other"}
+    safe_states = {"active", "idle", "idle in transaction", "fastpath function call", "disabled", "other"}
+    if isinstance(session_counts, dict):
+        clean["runtime_sessions_by_process_label"] = {
+            label: {state: int(value) for state, value in states.items()
+                if state in safe_states and isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 100000}
+            for label, states in session_counts.items() if label in safe_labels and isinstance(states, dict)
+        }
     return clean
 
 
@@ -530,6 +550,20 @@ def main():
     auth_tested = auth is not None
     browser_tested = browser is not None
     e2e_tested = opcua_e2e is not None
+    budget_blocked = (connection_budget.get("available") is True
+        and connection_budget.get("within_role_limit") is False and benchmark is None
+        and (args.burst_diagnostic_requested or args.benchmark_requested or args.opcua_e2e_requested))
+    blocked_before_workload = {
+        "status": "blocked_before_workload" if budget_blocked else "report_missing",
+        "block_reason": "connection_budget_exceeded" if budget_blocked else None,
+        "workload_started": False if budget_blocked else None,
+        "selected_test_duration_seconds": 0 if budget_blocked else None,
+        "generated_ids_count": None, "attempted_ids_count": None,
+        "acknowledged_ids_count": None, "persisted_telemetry_ids_count": None,
+        "persisted_receipt_ids_count": None, "confirmed_missing_ids_count": None,
+        "unknown_unverified_ids_count": None, "lost_unaccounted_message_count": None,
+        "http_errors": None, "retry": None, "cleanup_succeeded": None,
+    }
     selected_checks_passed = args.workflow_status == "success" and (not args.benchmark_requested or
         (run_tested and benchmark_acceptance_passed(benchmark))) and (
         not args.burst_diagnostic_requested or (diagnostic_tested and burst_diagnostic_passed(benchmark))) and (
@@ -547,8 +581,10 @@ def main():
     failed_tests = []
     if args.workflow_status != "success" and not preflight_passed:
         failed_tests.append("workflow_or_preflight")
-    if args.benchmark_requested and not run_tested: failed_tests.append("benchmark_report_missing")
-    if args.burst_diagnostic_requested and not diagnostic_tested: failed_tests.append("burst_diagnostic_report_missing")
+    if budget_blocked:
+        failed_tests.append("connection_budget_exceeded_blocked_before_workload")
+    if args.benchmark_requested and not run_tested and not budget_blocked: failed_tests.append("benchmark_report_missing")
+    if args.burst_diagnostic_requested and not diagnostic_tested and not budget_blocked: failed_tests.append("burst_diagnostic_report_missing")
     if diagnostic_tested and not burst_diagnostic_passed(benchmark): failed_tests.append("burst_diagnostic_profile_incomplete")
     if args.auth_requested and not auth_tested: failed_tests.append("auth_report_missing")
     if args.browser_requested and not browser_tested: failed_tests.append("browser_report_missing")
@@ -714,9 +750,12 @@ def main():
         "workflow_status": args.workflow_status,
         "selected_checks_passed": selected_checks_passed,
         "read_only_preflight_passed": preflight_passed,
-        "benchmark": sanitized_benchmark if run_tested else {"status": "report missing" if args.benchmark_requested else "not selected"},
+        "benchmark": sanitized_benchmark if run_tested else
+            (blocked_before_workload if budget_blocked and args.benchmark_requested else
+             {"status": "report missing" if args.benchmark_requested else "not selected"}),
         "http_burst_diagnostic": sanitized_benchmark if diagnostic_tested else
-            {"status": "report missing" if args.burst_diagnostic_requested else "not selected"},
+            (blocked_before_workload if budget_blocked and args.burst_diagnostic_requested else
+             {"status": "report missing" if args.burst_diagnostic_requested else "not selected"}),
         "api_database_diagnostics": api_database_diagnostics,
         "runtime_connection_budget": connection_budget,
         "auth_tenant_smoke": sanitized_auth if auth_tested else {"status": "report missing" if args.auth_requested else "not selected"},
@@ -793,21 +832,23 @@ def main():
         rows += ["", "## Runtime role connection budget (read-only preflight)",
             f"- Role: {connection_budget.get('role')}; actual PostgreSQL CONNECTION LIMIT: {connection_budget.get('runtime_role_connection_limit', 'n/a')}",
             f"- API processes / QueuePool size / max overflow / API pool budget: {connection_budget.get('api_process_count', 'n/a')} / {connection_budget.get('configured_pool_size', 'n/a')} / {connection_budget.get('configured_max_overflow', 'n/a')} / {connection_budget.get('api_pool_connection_budget', 'n/a')}",
-            f"- Additional runtime client pool budget / other observed runtime sessions / reserved connections: {connection_budget.get('other_runtime_pool_budget', 'n/a')} / {connection_budget.get('observed_other_runtime_connections', 'n/a')} / {connection_budget.get('reserved_connection_budget', 'n/a')}",
+            f"- Additional runtime pool budget / other sessions observed / API-owned sessions included in API pool / unverified same-label sessions / genuinely external sessions / reserved: {connection_budget.get('other_runtime_pool_budget', 'n/a')} / {connection_budget.get('observed_other_runtime_connections', 'n/a')} / {connection_budget.get('api_connections_included_in_pool_budget', 'n/a')} / {connection_budget.get('unverified_api_label_connections', 'n/a')} / {connection_budget.get('other_concurrent_runtime_connections', 'n/a')} / {connection_budget.get('reserved_connection_budget', 'n/a')}",
+            f"- Additional-runtime sessions included in separate pool budget: {connection_budget.get('additional_connections_in_pool_budget', 'n/a')}; ownership counts by safe process/state label: {json.dumps(connection_budget.get('runtime_sessions_by_process_label', {}), sort_keys=True)}",
             f"- Planned total / remaining capacity / within actual role limit: {connection_budget.get('planned_connection_budget', 'n/a')} / {connection_budget.get('remaining_connection_budget', 'n/a')} / {connection_budget.get('within_role_limit', 'n/a')}",
             f"- Pool timeout / PostgreSQL connect timeout / preflight pool wait: {connection_budget.get('configured_pool_timeout_seconds', 'n/a')} s / {connection_budget.get('configured_connect_timeout_seconds', 'n/a')} s / {connection_budget.get('preflight_pool_wait_ms', 'n/a')} ms",
-            "- Other active sessions are counted only when visible to the restricted runtime role in `pg_stat_activity`; session-mode pool check-ins may retain PostgreSQL sessions, so every QueuePool slot is budgeted as occupied until engine disposal. The role limit remains authoritative.",
+            "- Every visible runtime-role session, including `idle`/retained Supavisor sessions, is counted. A per-run application label alone is insufficient: a session is credited to the API/OPC UA pool only when its current PostgreSQL backend PID also matches the private live-DBAPI-pool registry and it is within that pool's cap. Unregistered or retained same-label sessions, unlabeled sessions, preflight clients, and unrelated clients remain external budget. Registry PIDs stay in a mode-0600 runner-temp file and are not uploaded. Temporary preflight engines are disposed before continuing. The actual role limit remains authoritative.",
             "- OPC UA E2E, when selected, is budgeted as a separate one-connection runtime process and reduces the API pool to two; cleanup/reconciliation uses the separately capped cleanup role."]
     elif args.connection_budget:
         rows += ["", "## Runtime role connection budget", "- Read-only connection budget report is missing or invalid."]
     if args.burst_diagnostic_requested or diagnostic_tested:
-        d = sanitized_benchmark if diagnostic_tested else {}
+        d = sanitized_benchmark if diagnostic_tested else (blocked_before_workload if budget_blocked else {})
         lane = d.get("burst", {}) if isinstance(d.get("burst"), dict) else {}
         db = lane.get("database_metrics", {}) if isinstance(lane.get("database_metrics"), dict) else {}
         query_counts = lane.get("database_query_counts", {}) if isinstance(lane.get("database_query_counts"), dict) else {}
         ack_metrics = d.get("burst_api_ack_ms", {}) if isinstance(d.get("burst_api_ack_ms"), dict) else {}
         rows += ["", "## HTTP burst diagnostic (diagnostic-only; NOT Phase 2.3.1 full acceptance)",
-            f"- Diagnostic-only / diagnostic result: {d.get('diagnostic_only', 'report missing')} / {d.get('diagnostic_passed', 'n/a')}",
+            f"- Status / blocked reason / workload started / selected-test duration: {d.get('status', 'executed' if diagnostic_tested else 'report missing')} / {d.get('block_reason', 'none')} / {d.get('workload_started', diagnostic_tested)} / {d.get('selected_test_duration_seconds', d.get('duration_seconds', 'n/a'))} s",
+            f"- Diagnostic-only / diagnostic result: {d.get('diagnostic_only', 'n/a')} / {d.get('diagnostic_passed', 'n/a')}",
             "- Profile: fixed 600 messages, 12 batches × 50, 6 workers; skips the 600-second normal-load stage.",
             f"- Generated / attempted / acknowledged / telemetry persisted / receipts persisted: {d.get('generated_ids_count', 'n/a')} / {d.get('attempted_ids_count', 'n/a')} / {d.get('acknowledged_ids_count', 'n/a')} / {d.get('persisted_telemetry_ids_count', 'n/a')} / {d.get('persisted_receipt_ids_count', 'n/a')}",
             f"- HTTP status / application / transport error categories: {json.dumps(d.get('http_status_error_attempts', {}), sort_keys=True)} / {json.dumps(d.get('failure_categories', {}), sort_keys=True)} / {json.dumps(d.get('transport_error_categories', {}), sort_keys=True)}",

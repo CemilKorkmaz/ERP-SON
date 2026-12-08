@@ -17,6 +17,9 @@ if str(ROOT) not in sys.path:
 
 EXPECTED_REF = "dycumykhciwzplyiqftz"
 EXPECTED_REVISION = "91485b87d171"
+# Every invocation is a temporary, separately identifiable runtime-role client.
+os.environ["ERPSON_DB_APPLICATION_NAME"] = "erp-son-cloud-preflight"
+os.environ["ERPSON_DB_PROCESS_LABEL"] = "cloud_preflight"
 
 
 def write_connection_budget_report(report: dict) -> None:
@@ -229,29 +232,47 @@ def main() -> int:
                             stage="runtime_identity", category="unsafe_role_attribute")
 
             stage = "connection_budget_preflight"
-            other_runtime_connections = int(conn.execute(text("""
-                SELECT count(*) FROM pg_stat_activity
-                WHERE usename = current_user AND pid <> pg_backend_pid()
-            """)).scalar_one())
             connection_budget = None
             if role == "erp_cloud_ci_runtime":
-                from backend.app.connection_budget import calculate_connection_budget, ConnectionBudgetError
+                from backend.app.connection_budget import (
+                    calculate_connection_budget, attribute_runtime_sessions, ConnectionBudgetError)
+                session_rows = conn.execute(text("""
+                    SELECT pid, application_name, state
+                    FROM pg_stat_activity
+                    WHERE usename = current_user AND pid <> pg_backend_pid()
+                    ORDER BY pid
+                """)).all()
+                api_process_count = int(os.getenv("ERPSON_DB_API_PROCESS_COUNT", "1"))
+                additional_pool_budget = int(os.getenv("ERPSON_DB_ADDITIONAL_RUNTIME_POOL_BUDGET", "0"))
+                api_pool_capacity = api_process_count * (int(POOL_SIZE) + int(MAX_OVERFLOW))
+                from backend.app.runtime_connection_registry import active_backend_pids
+                registry_path = os.getenv("ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE", "")
+                api_backend_pids = active_backend_pids(registry_path, "cloud_api")
+                additional_backend_pids = active_backend_pids(registry_path, "opcua_e2e")
                 try:
+                    ownership = attribute_runtime_sessions(
+                        [(int(row[0]), row[1], row[2]) for row in session_rows],
+                        api_application_name=os.getenv("ERPSON_DB_API_APPLICATION_NAME", ""),
+                        api_pool_budget=api_pool_capacity,
+                        additional_application_name=os.getenv("ERPSON_DB_ADDITIONAL_RUNTIME_APPLICATION_NAME", ""),
+                        additional_pool_budget=additional_pool_budget,
+                        api_backend_pids=api_backend_pids,
+                        additional_backend_pids=additional_backend_pids)
                     connection_budget = calculate_connection_budget(
                         role_connection_limit=int(role_connection_limit), pool_size=int(POOL_SIZE),
-                        max_overflow=int(MAX_OVERFLOW),
-                        api_process_count=int(os.getenv("ERPSON_DB_API_PROCESS_COUNT", "1")),
+                        max_overflow=int(MAX_OVERFLOW), api_process_count=api_process_count,
                         reserved_connections=int(os.getenv("ERPSON_DB_RESERVED_CONNECTIONS", "1")),
-                        other_runtime_pool_budget=int(os.getenv("ERPSON_DB_ADDITIONAL_RUNTIME_POOL_BUDGET", "0")),
-                        other_runtime_connections=other_runtime_connections)
+                        other_runtime_pool_budget=additional_pool_budget,
+                        other_runtime_connections=ownership["other_concurrent_runtime_connections"])
                 except (ValueError, TypeError, ConnectionBudgetError):
                     return fail("Runtime connection budget configuration is invalid or the CI role has no finite connection limit.",
                         stage=stage, category="connection_budget_invalid")
+                connection_budget.update(ownership)
                 connection_budget.update({
                     "configured_pool_timeout_seconds": float(POOL_TIMEOUT_SECONDS),
                     "configured_connect_timeout_seconds": int(CONNECT_TIMEOUT_SECONDS),
-                    "observed_other_runtime_connections": other_runtime_connections,
                     "preflight_connection_excluded_from_observed_count": True,
+                    "preflight_client_engine_disposed": True,
                     "write_performed": False,
                 })
                 if not connection_budget["within_role_limit"]:

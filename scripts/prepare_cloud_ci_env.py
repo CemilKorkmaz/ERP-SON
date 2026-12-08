@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 import argparse
 import shlex
+import uuid
 
 from sqlalchemy.engine import make_url
 
@@ -37,7 +38,9 @@ def main() -> int:
     cleanup_raw = os.environ.get("ERPSON_CLOUD_CLEANUP_DATABASE_URL", "")
     gateway_token = os.environ.get("ERPSON_CLOUD_TEST_GATEWAY_TOKEN", "")
     run_opcua_e2e = os.environ.get("RUN_OPCUA_E2E", "false").lower() == "true"
+    run_burst_diagnostic = os.environ.get("RUN_BURST_DIAGNOSTIC", "false").lower() == "true"
     connection_budget_report = os.environ.get("ERPSON_CLOUD_CONNECTION_BUDGET_REPORT", "").strip()
+    runtime_connections_file = os.environ.get("ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE", "").strip()
     if os.environ.get("ERPSON_CLOUD_TEST_ENABLED") != "true":
         stop("environment variable ERPSON_CLOUD_TEST_ENABLED must equal true")
     if os.environ.get("ERPSON_SUPABASE_PROJECT_REF") != EXPECTED_REF:
@@ -82,6 +85,9 @@ def main() -> int:
 
     runtime = normalize(runtime_raw, "erp_cloud_ci_runtime")
     cleanup = normalize(cleanup_raw, "erp_cloud_ci_cleanup") if cleanup_raw else ""
+    instance_suffix = uuid.uuid4().hex[:12]
+    api_application_name = f"erp-son-ci-api-{instance_suffix}"
+    opcua_application_name = f"erp-son-ci-opcua-{instance_suffix}"
     env_file = root / "phase231-cloud-env.sh"
     lines = {
         "ERPSON_CLOUD_TEST_ENABLE": "1",
@@ -95,10 +101,14 @@ def main() -> int:
         "ERPSON_CLOUD_CI_CA_PATH": str(ca_path),
         "APP_ENV": "cloud_test",
         "PYTHONUNBUFFERED": "1",
-        # The CI runtime role is provisioned with CONNECTION LIMIT 4. Leave one slot
-        # reserved; OPC UA E2E runs a second, one-connection runtime engine concurrently.
-        "ERPSON_DB_POOL_SIZE": "2" if run_opcua_e2e else "3",
+        # Role limit stays 4 with one slot reserved. The short burst is conservatively
+        # pool=2 to tolerate one independent client; the full profile stays at 3. OPC UA
+        # E2E also uses API=2 plus a separately budgeted one-connection runtime engine.
+        "ERPSON_DB_POOL_SIZE": "2" if (run_opcua_e2e or run_burst_diagnostic) else "3",
         "ERPSON_DB_MAX_OVERFLOW": "0",
+        "ERPSON_DB_APPLICATION_NAME": api_application_name,
+        "ERPSON_DB_API_APPLICATION_NAME": api_application_name,
+        "ERPSON_DB_ADDITIONAL_RUNTIME_APPLICATION_NAME": opcua_application_name,
         "ERPSON_DB_POOL_TIMEOUT_SECONDS": "30",
         "ERPSON_DB_CONNECT_TIMEOUT_SECONDS": "10",
         "ERPSON_DB_API_PROCESS_COUNT": "1",
@@ -109,6 +119,8 @@ def main() -> int:
     }
     if connection_budget_report:
         lines["ERPSON_CLOUD_CONNECTION_BUDGET_REPORT"] = connection_budget_report
+    if runtime_connections_file:
+        lines["ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE"] = runtime_connections_file
     if cleanup:
         lines["ERPSON_FIXTURE_DATABASE_URL"] = cleanup
         lines["ERPSON_FIXTURE_DB_ROLE"] = "erp_cloud_ci_cleanup"

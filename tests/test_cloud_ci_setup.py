@@ -104,6 +104,7 @@ def test_ci_environment_builder_requires_new_narrow_runtime_identity(tmp_path):
         "ERPSON_SUPABASE_CA_B64": base64.b64encode(pem.group(0).encode()).decode(),
         "ERPSON_CLOUD_RUNTIME_DATABASE_URL": "postgresql://erp_cloud_ci_runtime.dycumykhciwzplyiqftz:NEVER_LOG_THIS@db.dycumykhciwzplyiqftz.supabase.co:5432/postgres",
         "ERPSON_CLOUD_CONNECTION_BUDGET_REPORT": str(tmp_path / "connection-budget.json"),
+        "ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE": str(tmp_path / "runtime-pool-connections.jsonl"),
     })
     result = subprocess.run([sys.executable, str(ROOT / "scripts/prepare_cloud_ci_env.py")],
                             cwd=ROOT, env=env, capture_output=True, text=True, check=False)
@@ -113,15 +114,45 @@ def test_ci_environment_builder_requires_new_narrow_runtime_identity(tmp_path):
     assert "sslmode=verify-full" in prepared
     assert "NEVER_LOG_THIS" in prepared  # protected temp env contains the secret for trusted job steps only
     assert "ERPSON_DB_POOL_SIZE=3" in prepared
+    api_application_name = re.search(r"ERPSON_DB_API_APPLICATION_NAME='?(erp-son-ci-api-[0-9a-f]{12})", prepared)
+    opcua_application_name = re.search(r"ERPSON_DB_ADDITIONAL_RUNTIME_APPLICATION_NAME='?(erp-son-ci-opcua-[0-9a-f]{12})", prepared)
+    assert api_application_name and opcua_application_name
+    assert "ERPSON_DB_APPLICATION_NAME=" + api_application_name.group(1) in prepared
     assert "ERPSON_DB_MAX_OVERFLOW=0" in prepared
     assert "ERPSON_DB_POOL_TIMEOUT_SECONDS=30" in prepared
     assert "ERPSON_DB_CONNECT_TIMEOUT_SECONDS=10" in prepared
     assert "ERPSON_DB_RESERVED_CONNECTIONS=1" in prepared
     assert "ERPSON_DB_ADDITIONAL_RUNTIME_POOL_BUDGET=0" in prepared
     assert str(tmp_path / "connection-budget.json") in prepared
+    assert str(tmp_path / "runtime-pool-connections.jsonl") in prepared
     assert "NEVER_LOG_THIS" not in result.stdout + result.stderr
     if os.name != "nt":
         assert stat.S_IMODE((tmp_path / "phase231-cloud-env.sh").stat().st_mode) == 0o600
+
+
+def test_burst_only_cloud_profile_uses_pool_two_without_changing_full_profile(tmp_path):
+    import certifi
+    pem = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", Path(certifi.where()).read_text(), re.S)
+    assert pem
+    env = os.environ.copy()
+    env.update({
+        "RUNNER_TEMP": str(tmp_path), "RUN_BURST_DIAGNOSTIC": "true",
+        "ERPSON_CLOUD_TEST_ENABLED": "true", "ERPSON_SUPABASE_PROJECT_REF": cloud_ci_roles.PROJECT_REF,
+        "ERPSON_EXPECTED_DB_HOST": "db.dycumykhciwzplyiqftz.supabase.co",
+        "ERPSON_SUPABASE_CA_B64": base64.b64encode(pem.group(0).encode()).decode(),
+        "ERPSON_CLOUD_RUNTIME_DATABASE_URL": "postgresql://erp_cloud_ci_runtime.dycumykhciwzplyiqftz:NEVER_LOG@db.dycumykhciwzplyiqftz.supabase.co:5432/postgres",
+        "ERPSON_CLOUD_CLEANUP_DATABASE_URL": "postgresql://erp_cloud_ci_cleanup.dycumykhciwzplyiqftz:NEVER_LOG@db.dycumykhciwzplyiqftz.supabase.co:5432/postgres",
+        "ERPSON_CLOUD_TEST_GATEWAY_TOKEN": "synthetic-gateway-token-for-test-only-0123456789",
+    })
+    result = subprocess.run([sys.executable, str(ROOT / "scripts/prepare_cloud_ci_env.py"), "--require-burst-diagnostic"],
+        cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    prepared = (tmp_path / "phase231-cloud-env.sh").read_text()
+    assert "ERPSON_DB_POOL_SIZE=2" in prepared
+    assert "ERPSON_DB_MAX_OVERFLOW=0" in prepared
+    assert "ERPSON_DB_RESERVED_CONNECTIONS=1" in prepared
+    assert "ERPSON_DB_ADDITIONAL_RUNTIME_POOL_BUDGET=0" in prepared
+    assert "NEVER_LOG" not in result.stdout + result.stderr
 
 
 def test_policy_normalization_requires_exact_comparisons_not_marker_presence():

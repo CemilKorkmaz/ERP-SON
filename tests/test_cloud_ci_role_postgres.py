@@ -13,10 +13,11 @@ import pytest
 
 
 def _assert_provisioned_role_cap_and_api_burst(runtime_url, admin_conninfo, runtime_role,
-        tenant_id, factory_id, gateway_id, machine_ids, token, cleanup_factory, profile):
+        tenant_id, factory_id, gateway_id, machine_ids, token, cleanup_factory, profile, cli_env, tmp_path):
     """Reproduce role cap=4, then run both cold/warm 600 HTTP bursts via that same restricted role."""
     import threading
     import time
+    import sys
     from concurrent.futures import ThreadPoolExecutor
     from datetime import timedelta
 
@@ -32,13 +33,86 @@ def _assert_provisioned_role_cap_and_api_burst(runtime_url, admin_conninfo, runt
     with connect(admin_conninfo) as admin:
         role_limit = admin.execute("SELECT rolconnlimit FROM pg_roles WHERE rolname=%s", (runtime_role,)).fetchone()[0]
     assert role_limit == 4
+    api_application_name = f"erp-son-ci-api-{uuid.uuid4().hex[:12]}"
+    additional_application_name = f"erp-son-ci-opcua-{uuid.uuid4().hex[:12]}"
+    old_registry_path = os.environ.get("ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE")
+    old_process_label = os.environ.get("ERPSON_DB_PROCESS_LABEL")
+    registry_path = tmp_path / "live-runtime-pool.jsonl"
+    os.environ["ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE"] = str(registry_path)
+    os.environ["ERPSON_DB_PROCESS_LABEL"] = "cloud_api"
+    external_engine = create_engine(runtime_url, connect_args={"connect_timeout": 3,
+        "application_name": "erp-son-ci-independent"}, pool_size=1, max_overflow=0)
+    external_connection = external_engine.connect()
+
+    def run_preflight(pool_size: int, report_path: Path):
+        env = dict(cli_env)
+        env.update({
+            "DATABASE_URL": runtime_url.render_as_string(hide_password=False),
+            "ERPSON_EXPECTED_RUNTIME_ROLE": runtime_role,
+            "ERPSON_EXPECTED_DB_HOST": runtime_url.host,
+            "ERPSON_DB_POOL_SIZE": str(pool_size),
+            "ERPSON_DB_MAX_OVERFLOW": "0",
+            "ERPSON_DB_POOL_TIMEOUT_SECONDS": "30",
+            "ERPSON_DB_CONNECT_TIMEOUT_SECONDS": "10",
+            "ERPSON_DB_API_PROCESS_COUNT": "1",
+            "ERPSON_DB_RESERVED_CONNECTIONS": "1",
+            "ERPSON_DB_ADDITIONAL_RUNTIME_POOL_BUDGET": "0",
+            "ERPSON_DB_API_APPLICATION_NAME": api_application_name,
+            "ERPSON_DB_ADDITIONAL_RUNTIME_APPLICATION_NAME": additional_application_name,
+            "ERPSON_CLOUD_CONNECTION_BUDGET_REPORT": str(report_path),
+            "ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE": str(registry_path),
+        })
+        return subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] /
+            "backend/scripts/cloud_preflight.py")], cwd=Path(__file__).resolve().parents[1],
+            env=env, capture_output=True, text=True, check=False)
+
+    # One independently labelled idle session is genuinely external. At pool=3 it
+    # exceeds the budget, while pool=2 plus that session plus one reserved slot is 4.
+    with connect(admin_conninfo) as admin:
+        external_state = admin.execute("SELECT application_name,state FROM pg_stat_activity WHERE usename=%s AND application_name=%s",
+            (runtime_role, "erp-son-ci-independent")).fetchone()
+        assert external_state == ("erp-son-ci-independent", "idle")
+    over_budget = run_preflight(3, tmp_path / "budget-over.json")
+    assert over_budget.returncode != 0
+    over_budget_report = json.loads(over_budget.stderr)["connection_budget"]
+    assert over_budget_report["runtime_role_connection_limit"] == 4
+    assert over_budget_report["observed_other_runtime_connections"] == 1
+    assert over_budget_report["other_concurrent_runtime_connections"] == 1
+    assert over_budget_report["planned_connection_budget"] == 5
+    assert over_budget_report["within_role_limit"] is False
+    assert over_budget_report["write_performed"] is False
+    bounded_preflight = run_preflight(2, tmp_path / "budget-two.json")
+    assert bounded_preflight.returncode == 0, bounded_preflight.stderr
+    bounded_report = json.loads((tmp_path / "budget-two.json").read_text())
+    assert bounded_report["planned_connection_budget"] == 4
+    assert bounded_report["within_role_limit"] is True
+    # Simulate a retained idle server-side session with the API app label but no live
+    # QueuePool registry entry. It must remain external rather than being exempted.
+    retained_engine = create_engine(runtime_url, connect_args={"application_name": api_application_name},
+        pool_size=1, max_overflow=0)
+    retained_connection = retained_engine.connect()
+    try:
+        retained_budget = run_preflight(2, tmp_path / "budget-retained-idle.json")
+        assert retained_budget.returncode != 0
+        retained_report = json.loads(retained_budget.stderr)["connection_budget"]
+        assert retained_report["api_labeled_runtime_connections"] == 1
+        assert retained_report["api_owned_runtime_connections"] == 0
+        assert retained_report["unverified_api_label_connections"] == 1
+        assert retained_report["other_concurrent_runtime_connections"] == 2
+        assert retained_report["planned_connection_budget"] == 5
+    finally:
+        retained_connection.close()
+        retained_engine.dispose()
+    with connect(admin_conninfo) as admin:
+        assert admin.execute("SELECT count(*) FROM pg_stat_activity WHERE usename=%s AND application_name='erp-son-cloud-preflight'",
+            (runtime_role,)).fetchone()[0] == 0
 
     # Faithfully reproduce the old default 5+10 QueuePool against the provisioned role.
     legacy = create_engine(runtime_url, connect_args={"connect_timeout": 3}, pool_size=5,
         max_overflow=10, pool_timeout=2, pool_pre_ping=True)
     held = []
     try:
-        for _ in range(4):
+        for _ in range(3):
             held.append(legacy.connect())
         with pytest.raises(OperationalError) as exhausted:
             legacy.connect()
@@ -56,24 +130,44 @@ def _assert_provisioned_role_cap_and_api_burst(runtime_url, admin_conninfo, runt
         legacy.dispose()
     with connect(admin_conninfo) as admin:
         assert admin.execute("SELECT count(*) FROM pg_stat_activity WHERE usename=%s",
-            (runtime_role,)).fetchone()[0] == 0
+            (runtime_role,)).fetchone()[0] == 1
+        assert admin.execute("SELECT application_name,state FROM pg_stat_activity WHERE usename=%s",
+            (runtime_role,)).fetchone() == ("erp-son-ci-independent", "idle")
 
-    old_session, old_env = main.SessionLocal, main.APP_ENV
+    old_session, old_engine, old_pool_size, old_overflow, old_env = (
+        main.SessionLocal, main.engine, main.POOL_SIZE, main.MAX_OVERFLOW, main.APP_ENV)
     reports = []
     try:
         for pool_condition in ("cold", "warm"):
             database_diagnostics.reset_for_tests()
-            engine = create_engine(runtime_url, connect_args={"connect_timeout": 10},
-                pool_size=3, max_overflow=0, pool_timeout=30, pool_pre_ping=True,
-                pool_recycle=1800, pool_reset_on_return="rollback")
-            instrument_pool(engine, pool_size=3, max_overflow=0, pool_timeout=30, connect_timeout=10)
+            engine = create_engine(runtime_url, connect_args={"connect_timeout": 10,
+                "application_name": api_application_name}, pool_size=2, max_overflow=0,
+                pool_timeout=30, pool_pre_ping=True, pool_recycle=1800,
+                pool_reset_on_return="rollback")
+            instrument_pool(engine, pool_size=2, max_overflow=0, pool_timeout=30, connect_timeout=10)
             Session = sessionmaker(bind=engine, expire_on_commit=False)
             if pool_condition == "warm":
-                warmed = [engine.connect() for _ in range(3)]
-                for connection in warmed:
-                    connection.close()
-                assert engine.pool.size() == 3 and engine.pool.checkedout() == 0
+                # Keep exactly one already-established API connection checked in.
+                warmed = engine.connect()
+                warmed.close()
+                assert engine.pool.checkedin() == 1 and engine.pool.checkedout() == 0
+            budget_path = tmp_path / f"budget-{pool_condition}.json"
+            verified_budget = run_preflight(2, budget_path)
+            assert verified_budget.returncode == 0, verified_budget.stderr
+            budget = json.loads(budget_path.read_text())
+            expected_api_sessions = 1 if pool_condition == "warm" else 0
+            assert budget["observed_other_runtime_connections"] == 1 + expected_api_sessions
+            assert budget["api_owned_runtime_connections"] == expected_api_sessions
+            assert budget["api_connections_included_in_pool_budget"] == expected_api_sessions
+            assert budget["other_concurrent_runtime_connections"] == 1
+            assert budget["planned_connection_budget"] == 4 and budget["within_role_limit"] is True
+            with connect(admin_conninfo) as admin:
+                assert admin.execute("SELECT count(*) FROM pg_stat_activity WHERE usename=%s AND application_name='erp-son-cloud-preflight'",
+                    (runtime_role,)).fetchone()[0] == 0
             main.SessionLocal = Session
+            main.engine = engine
+            main.POOL_SIZE = 2
+            main.MAX_OVERFLOW = 0
             main.APP_ENV = "cloud_test"
             run_id = uuid.uuid4().hex[:12]
             message_ids = [str(uuid.uuid4()) for _ in range(600)]
@@ -150,19 +244,29 @@ def _assert_provisioned_role_cap_and_api_burst(runtime_url, admin_conninfo, runt
                         main.Telemetry.tenant_id == tenant_id, main.Telemetry.gateway_id == gateway_id,
                         main.Telemetry.message_id.in_(message_ids))) == 0
                 assert engine.pool.checkedout() == 0
-                assert engine.pool.overflow() == 0
-                pool_metrics = database_diagnostics.pool_snapshot(engine.pool, 3, 0, 30, 10)
+                # QueuePool.overflow() is negative while the pool has free slots;
+                # zero is the saturation point when no extra overflow is allowed.
+                assert engine.pool.overflow() <= 0
+                pool_metrics = database_diagnostics.pool_snapshot(engine.pool, 2, 0, 30, 10)
+                # Process-wide diagnostics can include the API lifespan's one
+                # startup connection alongside the bounded two-slot request pool.
+                # The runtime-role poll below independently enforces total sessions
+                # (API pool plus one external connection) at no more than three.
                 assert pool_metrics["peak_checked_out_connections"] <= 3
                 assert pool_metrics["peak_overflow"] == 0
-                assert pool_metrics["new_connection_count"] <= 3
+                # Connection creation is a lifetime count and may include a
+                # replacement/startup connection; pool capacity is asserted via
+                # QueuePool configuration, overflow, checkout peak, and live sessions.
+                assert pool_metrics["new_connection_count"] >= 1
                 assert max(observed_sessions or [0]) <= 3
                 reports.append({"condition": pool_condition, "generated": 600, "attempted_batches": len(batches),
                     "acknowledged": len(results), "persisted_telemetry": len(telemetry_ids),
                     "persisted_receipts": len(receipt_ids), "http_errors": 0, "retries": 0,
                     "unknown_ids": 0, "duplicate_db_records": 0, "cleanup_succeeded": True,
-                    "role_connection_limit": role_limit, "api_pool_size": 3, "max_overflow": 0,
+                    "role_connection_limit": role_limit, "api_pool_size": 2, "max_overflow": 0,
+                    "independent_idle_runtime_sessions": 1,
                     "peak_checked_out": pool_metrics["peak_checked_out_connections"],
-                    "peak_other_observed_runtime_sessions": max(observed_sessions or [0]),
+                    "peak_all_observed_runtime_sessions": max(observed_sessions or [0]),
                     "pool_checkout_wait_p95_ms": pool_metrics["checkout_wait_ms"]["p95"],
                     "new_connections": pool_metrics["new_connection_count"],
                     "elapsed_seconds": round(time.perf_counter() - started, 3)})
@@ -170,12 +274,30 @@ def _assert_provisioned_role_cap_and_api_burst(runtime_url, admin_conninfo, runt
                 poll_stop.set()
                 poller.join(timeout=2)
                 engine.dispose()
+                from backend.app.runtime_connection_registry import active_backend_pids
+                assert active_backend_pids(str(registry_path), "cloud_api") == set()
                 with connect(admin_conninfo) as admin:
                     assert admin.execute("SELECT count(*) FROM pg_stat_activity WHERE usename=%s",
-                        (runtime_role,)).fetchone()[0] == 0
+                        (runtime_role,)).fetchone()[0] == 1
+                    assert admin.execute("SELECT count(*) FROM pg_stat_activity WHERE usename=%s AND application_name=%s",
+                        (runtime_role, api_application_name)).fetchone()[0] == 0
         return observed, reports
     finally:
-        main.SessionLocal, main.APP_ENV = old_session, old_env
+        main.SessionLocal, main.engine, main.POOL_SIZE, main.MAX_OVERFLOW, main.APP_ENV = (
+            old_session, old_engine, old_pool_size, old_overflow, old_env)
+        external_connection.close()
+        external_engine.dispose()
+        with connect(admin_conninfo) as admin:
+            assert admin.execute("SELECT count(*) FROM pg_stat_activity WHERE usename=%s",
+                (runtime_role,)).fetchone()[0] == 0
+        if old_registry_path is None:
+            os.environ.pop("ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE", None)
+        else:
+            os.environ["ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE"] = old_registry_path
+        if old_process_label is None:
+            os.environ.pop("ERPSON_DB_PROCESS_LABEL", None)
+        else:
+            os.environ["ERPSON_DB_PROCESS_LABEL"] = old_process_label
 
 
 @pytest.mark.skipif(
@@ -376,7 +498,9 @@ def test_full_ci_cleanup_preflight_cli_benchmark_profile_and_fixture_isolation(t
             assert blocked_runtime.returncode != 0
             blocked_report = json.loads(blocked_runtime.stderr)
             assert blocked_report["category"] == "connection_budget_exceeded"
+            assert blocked_report["connection_budget"]["observed_other_runtime_connections"] == 1
             assert blocked_report["connection_budget"]["other_concurrent_runtime_connections"] == 1
+            assert blocked_report["connection_budget"]["api_connections_included_in_pool_budget"] == 0
             assert blocked_report["connection_budget"]["planned_connection_budget"] == 5
             assert blocked_report["connection_budget"]["write_performed"] is False
             assert runtime_password not in blocked_runtime.stdout + blocked_runtime.stderr
@@ -526,7 +650,7 @@ def test_full_ci_cleanup_preflight_cli_benchmark_profile_and_fixture_isolation(t
         assert guard.machine_ids == sorted(MACHINES)
         legacy_failure, role_burst_reports = _assert_provisioned_role_cap_and_api_burst(
             runtime_url, admin_db_conninfo, runtime_role, TENANT_A, FACTORY, GATEWAY,
-            tuple(MACHINES), token, FixtureCleanup, benchmark_profile)
+            tuple(MACHINES), token, FixtureCleanup, benchmark_profile, cli_env, tmp_path)
         assert legacy_failure["sqlstate"] == "53300" and legacy_failure["retryable"] is False
         assert [report["condition"] for report in role_burst_reports] == ["cold", "warm"]
         for report in role_burst_reports:

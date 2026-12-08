@@ -4,6 +4,8 @@ import os
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 from . import database_diagnostics as db_diagnostics
+from .runtime_connection_registry import (
+    record_pool_connection, validated_api_application_name, validated_opcua_application_name)
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./industrial_erp.db")
 _is_sqlite = DATABASE_URL.startswith("sqlite")
@@ -47,6 +49,15 @@ else:
     POOL_TIMEOUT_SECONDS = _bounded_float("ERPSON_DB_POOL_TIMEOUT_SECONDS", 30.0, 0.1, 120.0)
     CONNECT_TIMEOUT_SECONDS = _bounded_int("ERPSON_DB_CONNECT_TIMEOUT_SECONDS", 10, 1, 60)
     _connect_args["connect_timeout"] = CONNECT_TIMEOUT_SECONDS
+    # Stable, per-run labels let read-only preflight distinguish a live API pool slot
+    # from independent clients and retained sessions without exposing connection data.
+    _application_name = os.getenv("ERPSON_DB_APPLICATION_NAME", "").strip()
+    if _application_name:
+        if (_application_name != "erp-son-cloud-preflight"
+                and not (validated_api_application_name(_application_name)
+                    or validated_opcua_application_name(_application_name))):
+            raise RuntimeError("ERPSON_DB_APPLICATION_NAME is outside the fixed safe label format")
+        _connect_args["application_name"] = _application_name
     engine = create_engine(DATABASE_URL, connect_args=_connect_args,
         pool_size=POOL_SIZE, max_overflow=MAX_OVERFLOW, pool_timeout=POOL_TIMEOUT_SECONDS,
         pool_pre_ping=True, pool_recycle=1800, pool_reset_on_return="rollback")
@@ -66,12 +77,25 @@ def instrument_pool(target_engine, *, pool_size: int, max_overflow: int,
         return None
 
     def on_handle_error(exception_context):
-        if db_diagnostics.current_stage() == "auth_pool_checkout":
+        # A DBAPI connect failure has no SQLAlchemy Connection wrapper; pre-ping failures
+        # are separately attributable even though a wrapper exists. Never relabel ordinary
+        # statement errors as pool connection failures.
+        if (db_diagnostics.current_stage() == "auth_pool_checkout"
+                or getattr(exception_context, "engine_connection", None) is None
+                or getattr(exception_context, "is_pre_ping", False)):
             db_diagnostics.pool_event("connect_error", None, exception_context.original_exception,
                 pool_size=pool_size, max_overflow=max_overflow, pool_timeout=pool_timeout,
                 connect_timeout=connect_timeout)
 
     def on_connect(dbapi_connection, connection_record):
+        backend_pid = None
+        try:
+            backend_pid = int(dbapi_connection.info.backend_pid)
+        except (AttributeError, TypeError, ValueError):
+            pass
+        if backend_pid is not None:
+            connection_record.info["_erp_backend_pid"] = backend_pid
+            record_pool_connection("open", backend_pid, db_diagnostics.process_label())
         db_diagnostics.pool_event("connect", connection_record, pool_size=pool_size,
             max_overflow=max_overflow, pool_timeout=pool_timeout, connect_timeout=connect_timeout)
 
@@ -89,6 +113,9 @@ def instrument_pool(target_engine, *, pool_size: int, max_overflow: int,
             connect_timeout=connect_timeout)
 
     def on_close(dbapi_connection, connection_record):
+        backend_pid = connection_record.info.pop("_erp_backend_pid", None)
+        if backend_pid is not None:
+            record_pool_connection("close", backend_pid, db_diagnostics.process_label())
         db_diagnostics.pool_event("close", connection_record, pool_size=pool_size,
             max_overflow=max_overflow, pool_timeout=pool_timeout, connect_timeout=connect_timeout)
 
