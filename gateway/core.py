@@ -675,6 +675,10 @@ def run_http_gateway(config_path: str) -> None:
             progress.begin("sender_workers_stopped")
             progress.begin("heartbeat_stopped")
             await sender_future
+            # If workers stop early with durable rows still pending, preserve the full configured
+            # drain window before declaring failure; this is bounded by drain_deadline.
+            if store.count() and time.monotonic() < drain_deadline["at"]:
+                await asyncio.sleep(drain_deadline["at"] - time.monotonic())
             progress.complete("drain_finished")
             progress.complete("sender_workers_stopped")
             await background_future
