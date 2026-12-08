@@ -243,9 +243,11 @@ def test_postgresql_gateway_authorization_and_http_ack_only_after_commit(pg_sche
         response=client.post("/api/telemetry/ingest/batch",json={"messages":[failed]},
             headers={"X-Gateway-Token":"demo-gateway-token"})
     finally:event.remove(Session.class_,"before_commit",fail_before_commit)
-    assert response.status_code==200
-    body=response.json()
-    assert body["accepted_count"]==0 and body["results"][0]["status"]=="retry"
+    assert response.status_code==500
+    detail=response.json()["detail"]
+    assert detail["error_category"]=="unexpected_application_error"
+    assert detail["failure_stage"]=="transaction_commit"
+    assert isinstance(detail["duration_ms"],(int,float))
     with Session() as db:
         assert db.scalar(select(func.count()).select_from(main.Telemetry).where(
             main.Telemetry.message_id==failed["message_id"]))==0
@@ -363,6 +365,8 @@ def test_postgresql_600_message_burst_collects_every_batch(pg_schema):
 def test_postgresql_http_producer_preserves_schedule_and_measures_auth_roundtrips(pg_schema):
     import importlib.util
     from fastapi.testclient import TestClient
+    import sys
+    if str(ROOT) not in sys.path:sys.path.insert(0,str(ROOT))
     from scripts.phase231_benchmark_runner import run_bounded_normal_producer, send_batch_with_retry
     main=pg_schema["main"]
     original_env=main.APP_ENV;original_persist=main.persist_batch_sync
