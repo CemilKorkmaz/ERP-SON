@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import pytest
-from sqlalchemy import create_engine, event, select, func
+from sqlalchemy import create_engine, event, select, func, text
 from sqlalchemy.orm import sessionmaker
 
 ROOT=Path(__file__).resolve().parents[2]
