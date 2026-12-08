@@ -49,6 +49,93 @@ def test_report_only_serializes_allowlisted_metrics_and_never_secrets(tmp_path):
     assert "MQTT broker QoS/application ACK path" in report["not_measured_in_this_cloud_workflow"]
 
 
+def test_benchmark_report_reconciliation_gate_and_nested_metrics_are_allowlisted(tmp_path):
+    benchmark = tmp_path / "benchmark-rich.json"
+    benchmark.write_text(json.dumps({
+        "run_id": "a1b2c3d4e5f6", "scope": "private connection string DO_NOT_LEAK",
+        "fixture_profile": "phase231_ci", "duration_seconds": 606,
+        "normal_window_duration_seconds": 600, "normal_sampling_seconds": 2,
+        "normal_generated": 900, "total_generated_including_burst": 1500,
+        "accepted": 1500, "inserted": 1500, "duplicates": 0,
+        "duplicate_db_records": 0, "idempotent_duplicate_acks": 0, "retry": 0,
+        "failed_attempt_count": 0, "rejected": 0, "http_errors": 0,
+        "unresolved_http_errors": 0, "transport_exception_attempts": 0,
+        "transport_error_categories": {"ReadError": 1, "private endpoint DO_NOT_LEAK": 2},
+        "http_status_error_attempts": {"503": 1, "private status DO_NOT_LEAK": 1},
+        "failure_categories": {"database_retry": 2, "Bearer secret DO_NOT_LEAK": 1},
+        "normal_message_rate": 1.5, "normal_acknowledged_rate": 1.5,
+        "capacity_burst_messages_per_second": 100, "burst_generated_rate_per_second": 100,
+        "burst_elapsed_seconds": 6, "batches_submitted": 30,
+        "batches_successfully_acknowledged": 30, "burst_batches_submitted": 12,
+        "burst_batch_size": 50, "burst_workers": 6,
+        "generated_ids_count": 1500, "attempted_ids_count": 1500,
+        "acknowledged_ids_count": 1500, "persisted_telemetry_ids_count": 1500,
+        "persisted_receipt_ids_count": 1500, "persisted_but_ack_missing_ids_count": 0,
+        "acknowledged_but_not_persisted_ids_count": 0, "unsent_ids_count": 0,
+        "confirmed_missing_ids_count": 0, "unknown_unverified_ids_count": 0,
+        "database_reconciliation_available": True, "message_id_integrity": True,
+        "cleanup_succeeded": True, "duplicate_telemetry_records": 0,
+        "duplicate_receipt_records": 0,
+        "burst_sql_statement_calls_per_batch": {"count": 12, "p50": 5, "p95": 5, "p99": 5, "max": 5},
+        "api_ack_ms": {"count": 900, "p50": 10, "p95": 20, "p99": 30, "max": 40},
+        "burst_api_ack_ms": {"count": 12, "p50": 20, "p95": 30, "p99": 40, "max": 50,
+                              "access_token": "DO_NOT_LEAK"},
+        "normal": {"generated": 900, "attempted": 900, "acknowledged": 900,
+                   "api_ack_ms": {"count": 900, "p95": 20, "password": "DO_NOT_LEAK"},
+                   "database_metrics": {"commit_ms": {"count": 900, "p95": 2},
+                                        "dsn": "DO_NOT_LEAK"}},
+        "burst": {"generated": 600, "attempted": 600, "acknowledged": 600},
+        "message_ids": ["DO_NOT_LEAK"], "database_url": "postgresql://DO_NOT_LEAK",
+        "run_error": None,
+    }))
+    output = tmp_path / "benchmark-rich-report"
+    result = subprocess.run([
+        sys.executable, str(ROOT / "scripts/cloud_integration_report.py"),
+        "--benchmark", str(benchmark), "--benchmark-requested", "--workflow-status", "success",
+        "--output-dir", str(output),
+    ], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    rendered = (output / "cloud-integration-report.json").read_text()
+    markdown = (output / "cloud-integration-report.md").read_text()
+    for forbidden in ("DO_NOT_LEAK", "postgresql://", "message_ids", "access_token", "private endpoint"):
+        assert forbidden not in rendered
+        assert forbidden not in markdown
+    report = json.loads(rendered)
+    clean = report["benchmark"]
+    assert clean["scope"] == "fixed synthetic test fixture only"
+    assert clean["transport_error_categories"] == {"ReadError": 1, "other": 2}
+    assert clean["http_status_error_attempts"] == {"503": 1, "other": 1}
+    assert clean["normal"]["database_metrics"]["commit_ms"]["p95"] == 2
+    assert clean["burst_api_ack_ms"]["p95"] == 30
+    assert report["metrics"]["unknown_unverified_id_count"] == 0
+    assert report["metrics"]["estimated_lost_message_count"] == 0
+    assert report["metrics"]["burst_api_ack_latency_ms_p95"] == 30
+    assert report["selected_checks_passed"] is True
+
+
+def test_requested_benchmark_fails_if_reconciliation_is_unknown(tmp_path):
+    benchmark = tmp_path / "benchmark-unverified.json"
+    benchmark.write_text(json.dumps({
+        "normal_generated": 900, "total_generated_including_burst": 1500,
+        "accepted": 900, "inserted": 900, "http_errors": 1, "rejected": 0,
+        "message_id_integrity": False, "cleanup_succeeded": True,
+        "database_reconciliation_available": False, "unknown_unverified_ids_count": 600,
+        "unsent_ids_count": 0, "confirmed_missing_ids_count": 0,
+    }))
+    output = tmp_path / "benchmark-unverified-report"
+    result = subprocess.run([
+        sys.executable, str(ROOT / "scripts/cloud_integration_report.py"),
+        "--benchmark", str(benchmark), "--benchmark-requested", "--workflow-status", "success",
+        "--output-dir", str(output),
+    ], capture_output=True, text=True, check=False)
+    assert result.returncode != 0
+    report = json.loads((output / "cloud-integration-report.json").read_text())
+    assert report["selected_checks_passed"] is False
+    assert report["metrics"]["estimated_lost_message_count"] is None
+    assert report["metrics"]["unknown_unverified_id_count"] == 600
+    assert "benchmark_id_reconciliation_incomplete" in report["metrics"]["failed_tests"]
+
+
 def test_failed_browser_report_stays_sanitized_and_separate_from_preflight(tmp_path):
     browser = tmp_path / "browser-failed.json"
     browser.write_text(json.dumps({

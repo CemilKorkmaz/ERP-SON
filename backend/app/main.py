@@ -343,8 +343,16 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
                 "status": "rejected", "error": "Message not processed"} for i, p in enumerate(payloads)]
 
     tx_start = time.perf_counter()
+    transaction_work_start = tx_start
+    sql_stats = _ingest_sql_stats.get()
     try:
         with SessionLocal() as db:
+            pool_started = time.perf_counter()
+            db.connection()  # Force checkout here so pool wait is timed separately from SQL work.
+            sql_stats = _ingest_sql_stats.get()
+            if sql_stats is not None:
+                sql_stats["pool_acquisition_ms"] = (time.perf_counter() - pool_started) * 1000
+            transaction_work_start = time.perf_counter()
             # Batch API scope is one principal. One joined lookup replaces per-message Tenant/Factory/Gateway gets.
             first = payloads[candidate_indexes[0]]
             scope = db.execute(select(Tenant, Factory, Gateway)
@@ -389,11 +397,17 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
                 machine_keys = sorted({(payloads[i].tenant_id, payloads[i].machine_id) for i in new_indexes})
                 if db.bind.dialect.name == "postgresql":
                     lock_keys = [f"{tenant_id}:{machine_id}" for tenant_id, machine_id in machine_keys]
+                    lock_started = time.perf_counter()
                     db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(k, 0)) "
                                     "FROM unnest(CAST(:keys AS text[])) AS lock_keys(k) ORDER BY k"), {"keys": lock_keys})
+                    if sql_stats is not None:
+                        sql_stats["advisory_lock_wait_ms"] = (time.perf_counter() - lock_started) * 1000
+                snapshot_lock_started = time.perf_counter()
                 snapshots = db.scalars(select(MachineLatestValue).where(
                     tuple_(MachineLatestValue.tenant_id, MachineLatestValue.machine_id).in_(machine_keys)
                 ).with_for_update()).all()
+                if sql_stats is not None:
+                    sql_stats["snapshot_lock_wait_ms"] = (time.perf_counter() - snapshot_lock_started) * 1000
                 snapshot_by_key = {(row.tenant_id, row.machine_id): row for row in snapshots}
                 old_timestamps = {key: (_aware(row.timestamp) or datetime.min.replace(tzinfo=timezone.utc))
                                   for key, row in snapshot_by_key.items()}
@@ -475,7 +489,14 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
                 for i in new_indexes:
                     results[i] = {"message_id": str(payloads[i].message_id), "accepted": True,
                                   "duplicate": False, "status": "inserted"}
-                db.commit()
+                if sql_stats is not None:
+                    sql_stats["transaction_execution_ms"] = (time.perf_counter() - transaction_work_start) * 1000
+                commit_started = time.perf_counter()
+                try:
+                    db.commit()
+                finally:
+                    if sql_stats is not None:
+                        sql_stats["commit_ms"] = (time.perf_counter() - commit_started) * 1000
 
             for alias, owner in aliases.items():
                 owner_result = results[owner]
@@ -491,6 +512,10 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
             return [r or {"message_id": str(p.message_id), "accepted": False, "duplicate": False,
                     "status": "retry", "error": "Batch outcome missing"} for p, r in zip(payloads, results)]
     except IntegrityError:
+        if sql_stats is not None:
+            sql_stats["db_transaction_ms"] = (time.perf_counter() - tx_start) * 1000
+            sql_stats["transaction_execution_ms"] = max(0.0, (time.perf_counter() - transaction_work_start) * 1000
+                - float(sql_stats.get("commit_ms", 0.0)))
         # The transaction rolled back. Do not optimistically ACK any candidate; the gateway's
         # stable IDs make a retry safe and the next batch will classify committed races as duplicate.
         for i in candidate_indexes:
@@ -504,6 +529,10 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
         return [r or {"message_id": str(p.message_id), "accepted": False, "duplicate": False,
                 "status": "retry", "error": "Batch integrity conflict; retry"} for p, r in zip(payloads, results)]
     except Exception as exc:
+        if sql_stats is not None:
+            sql_stats["db_transaction_ms"] = (time.perf_counter() - tx_start) * 1000
+            sql_stats["transaction_execution_ms"] = max(0.0, (time.perf_counter() - transaction_work_start) * 1000
+                - float(sql_stats.get("commit_ms", 0.0)))
         category = type(exc).__name__
         if APP_ENV == "test": category += ":" + str(getattr(exc, "orig", exc))[:120]
         for i in candidate_indexes:
@@ -599,9 +628,15 @@ async def ingest_batch(payload: TelemetryBatch, x_gateway_token: str | None = He
     first = payload.messages[0]
     if any((m.tenant_id, m.factory_id, m.gateway_id) != (first.tenant_id, first.factory_id, first.gateway_id) for m in payload.messages):
         raise HTTPException(422, "Batch must contain one tenant, factory and gateway identity")
-    if not await authorize_gateway(first, x_gateway_token):
+    auth_started = time.perf_counter()
+    authorized = await authorize_gateway(first, x_gateway_token)
+    authentication_ms = (time.perf_counter() - auth_started) * 1000
+    if not authorized:
         raise HTTPException(401, "Gateway kimlik doğrulaması başarısız")
-    sql_stats: dict[str, Any] = {"sql_statements": 0, "executemany_calls": 0, "db_execute_ms": 0.0, "db_transaction_ms": 0.0}
+    sql_stats: dict[str, Any] = {"sql_statements": 0, "executemany_calls": 0, "db_execute_ms": 0.0,
+        "db_transaction_ms": 0.0, "authentication_ms": round(authentication_ms, 3),
+        "pool_acquisition_ms": 0.0, "transaction_execution_ms": 0.0, "commit_ms": 0.0,
+        "advisory_lock_wait_ms": 0.0, "snapshot_lock_wait_ms": 0.0}
     context_token = _ingest_sql_stats.set(sql_stats)
     persistence_started = time.perf_counter()
     try:

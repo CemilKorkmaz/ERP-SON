@@ -7,9 +7,11 @@ snapshots only when they still point at this run's own records. Use the shell wr
 """
 from __future__ import annotations
 import argparse, concurrent.futures, hashlib, json, os, subprocess, sys, time, uuid
+from concurrent.futures import as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
+import importlib.util
 import httpx
 from sqlalchemy import create_engine, delete, select, text
 from sqlalchemy.engine import make_url
@@ -17,6 +19,15 @@ from sqlalchemy.orm import sessionmaker
 
 ROOT=Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:sys.path.insert(0,str(ROOT))
+_runner_spec=importlib.util.spec_from_file_location("phase231_benchmark_runner",ROOT/"scripts"/"phase231_benchmark_runner.py")
+if _runner_spec is None or _runner_spec.loader is None:raise RuntimeError("Benchmark runner module is unavailable")
+_runner=importlib.util.module_from_spec(_runner_spec);_runner_spec.loader.exec_module(_runner)
+aggregate_batch_results=_runner.aggregate_batch_results
+metric_summary=_runner.metric_summary
+performance_summaries=_runner.performance_summaries
+reconcile_generated_ids=_runner.reconcile_generated_ids
+run_concurrent_batches=_runner.run_concurrent_batches
+send_batch_with_retry=_runner.send_batch_with_retry
 EXPECTED_REF="dycumykhciwzplyiqftz"
 SAFE_TENANT="phase22-int-tenant-a"
 SAFE_FACTORY="phase22-int-factory-a"
@@ -290,98 +301,192 @@ def main():
     if preflight.returncode:parser.error("Read-only exact-project/TLS preflight failed; no benchmark request was sent.")
     try:guard=FixtureCleanup(config,token,args.fixture_profile)
     except Exception as exc:parser.error(f"Synthetic fixture/cleanup preflight failed ({type(exc).__name__}); no request sent.")
-    run_id=uuid.uuid4().hex[:12];all_ids=[];latencies=[];source_ack=[];sql_stats=[];server_times=[]
-    results={"http_errors":0,"accepted":0,"inserted":0,"duplicates":0,"retries":0,"rejected":0}
+    run_id=uuid.uuid4().hex[:12]
+    all_ids=[];normal_ids=set();burst_ids=set();normal_chunks=[];burst_chunks=[]
+    normal_batch_results=[];burst_batch_results=[]
+    normal_sample_delays_ms=[];normal_sample_intervals_ms=[]
     report_path=Path(args.report) if args.report else ROOT/".demo-logs"/f"phase231-report-{run_id}.json"
-    started=None;cleanup_ok=False;cleanup_error=None;run_error=None;normal_ticks=0;burst_rate=0.0
-    headers={"X-Gateway-Token":token}
+    started=None;normal_elapsed=0.0;burst_elapsed=0.0;cleanup_ok=False
+    cleanup_error=None;run_error=None;reconciliation=None;combined=None
     client=httpx.Client(timeout=30,limits=httpx.Limits(max_connections=8,max_keepalive_connections=8))
+    headers={"X-Gateway-Token":token}
     try:
         health=client.get(target+"/ready")
         if health.status_code!=200:raise RuntimeError("Local API is not ready; no synthetic message sent.")
-        started=time.monotonic();base=datetime.now(timezone.utc);deadline=started+args.duration_seconds;next_sample=started;sequence=0
+        started=time.monotonic();normal_started=started
+        base=datetime.now(timezone.utc);deadline=normal_started+args.duration_seconds
+        normal_ticks=0;sequence=0;previous_sample_start=None
         machine_ids=tuple(guard.machine_ids)
-        while next_sample<deadline:
+        while normal_started+normal_ticks*args.sample_interval_seconds < deadline:
+            scheduled_at=normal_started+normal_ticks*args.sample_interval_seconds
+            sample_started=time.monotonic()
+            normal_sample_delays_ms.append(max(0.0,(sample_started-scheduled_at)*1000))
+            if previous_sample_start is not None:
+                normal_sample_intervals_ms.append(max(0.0,(sample_started-previous_sample_start)*1000))
+            previous_sample_start=sample_started
             stamp=datetime.now(timezone.utc)
             batch=generate_profile_rows(config,machine_ids,run_id,stamp,sequence)
-            guard.record(batch);all_ids.extend(row["message_id"] for row in batch)
-            sent_at=datetime.now(timezone.utc);t0=time.perf_counter()
-            response=client.post(target+"/api/telemetry/ingest/batch",json={"messages":batch},headers=headers)
-            elapsed_ms=(time.perf_counter()-t0)*1000;latencies.append(elapsed_ms)
-            if response.status_code!=200:results["http_errors"]+=1
-            else:
-                body=response.json();performance=body.get("performance",{})
-                sql_stats.append(float(performance.get("sql_statements",0)))
-                server_times.append(float(performance.get("persistence_ms",0)))
-                by_id={str(x.get("message_id")):x for x in body.get("results",[])}
-                ack_at=datetime.now(timezone.utc)
-                for row in batch:
-                    outcome=by_id.get(row["message_id"],{});status=outcome.get("status","missing_ack")
-                    if outcome.get("accepted"):
-                        results["accepted"]+=1;results["duplicates" if outcome.get("duplicate") else "inserted"]+=1
-                        source_ack.append(max(0,(ack_at-sent_at).total_seconds()*1000))
-                    elif status=="retry":results["retries"]+=1
-                    else:results["rejected"]+=1
-            normal_ticks+=1;sequence+=3;next_sample=started+normal_ticks*args.sample_interval_seconds
-            wait=next_sample-time.monotonic()
+            batch_ids={str(row["message_id"]) for row in batch}
+            guard.record(batch);all_ids.extend(batch_ids);normal_ids.update(batch_ids)
+            normal_chunks.append(batch)
+            normal_batch_results.append(send_batch_with_retry(
+                client,target+"/api/telemetry/ingest/batch",batch,headers,batch_index=normal_ticks))
+            normal_ticks+=1;sequence+=len(batch)
+            wait_until=normal_started+normal_ticks*args.sample_interval_seconds
+            wait=wait_until-time.monotonic()
             if wait>0:time.sleep(wait)
-        normal_elapsed=time.monotonic()-started
-        # Capacity burst uses same dedicated machines/run ID, still cleaned with exact generated IDs.
+        normal_elapsed=max(time.monotonic()-normal_started,0.001)
+
+        # Preserve the acceptance burst exactly: 600 IDs, twelve 50-row batches, six workers.
         burst_stamp=datetime.now(timezone.utc)
         burst=generate_profile_rows(config,machine_ids,run_id,burst_stamp,sequence,count=600,interval_ms=1)
-        chunks=[burst[i:i+50] for i in range(0,len(burst),50)]
-        guard.record(burst);all_ids.extend(row["message_id"] for row in burst)
-        burst_start=time.perf_counter()
-        def send(chunk):return client.post(target+"/api/telemetry/ingest/batch",json={"messages":chunk},headers=headers)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:responses=list(pool.map(send,chunks))
-        burst_elapsed=time.perf_counter()-burst_start;burst_rate=len(burst)/burst_elapsed if burst_elapsed else 0
-        for response,chunk in zip(responses,chunks):
-            if response.status_code!=200:results["http_errors"]+=1;continue
-            body=response.json();performance=body.get("performance",{})
-            sql_stats.append(float(performance.get("sql_statements",0)))
-            server_times.append(float(performance.get("persistence_ms",0)))
-            by_id={str(x.get("message_id")):x for x in body.get("results",[])}
-            for row in chunk:
-                outcome=by_id.get(row["message_id"],{});status=outcome.get("status","missing_ack")
-                if outcome.get("accepted"):
-                    results["accepted"]+=1;results["duplicates" if outcome.get("duplicate") else "inserted"]+=1
-                elif status=="retry":results["retries"]+=1
-                else:results["rejected"]+=1
-        # Verify IDs on PostgreSQL before cleanup; exact equality only, no broad table scans.
-        with guard.Session() as db:
-            expected=set(all_ids)
-            stored=set(db.scalars(select(guard.Telemetry.message_id).where(guard.Telemetry.message_id.in_(expected))).all())
-            receipts=set(db.scalars(select(guard.Receipt.message_id).where(guard.Receipt.message_id.in_(expected))).all())
-        integrity_ok=stored==set(all_ids) and receipts==set(all_ids) and len(all_ids)==len(set(all_ids))
+        burst_chunks=[burst[i:i+50] for i in range(0,len(burst),50)]
+        burst_ids={str(row["message_id"]) for row in burst}
+        guard.record(burst);all_ids.extend(burst_ids)
+        burst_started=time.perf_counter()
+        burst_batch_results=run_concurrent_batches(
+            client,target+"/api/telemetry/ingest/batch",burst_chunks,headers,max_workers=6)
+        burst_elapsed=max(time.perf_counter()-burst_started,0.001)
     except Exception as exc:
+        # Preserve a safe category; never put exception text, DSNs, headers or IDs in the report.
         run_error=type(exc).__name__
-        results["http_errors"]+=1
     finally:
-        client.close()
+        # run_concurrent_batches joins every worker before returning, so close/reconcile/cleanup
+        # cannot race an in-flight HTTP request.
+        try:client.close()
+        except Exception as exc:
+            run_error=run_error or type(exc).__name__
+        normal_aggregate=aggregate_batch_results(normal_batch_results)
+        burst_aggregate=aggregate_batch_results(burst_batch_results)
+        combined=aggregate_batch_results(normal_batch_results+burst_batch_results)
+        generated_set=set(all_ids)
+        reconciliation=reconcile_generated_ids(guard,generated_set,combined["attempted_ids"],
+            combined["acknowledged_ids"],combined["worker_unknown_ids"])
         try:cleanup_ok=guard.cleanup()
-        except Exception as exc:cleanup_error=str(exc)
+        except Exception as exc:cleanup_error=type(exc).__name__
+
+    normal_acked=set(normal_aggregate["acknowledged_ids"])
+    burst_acked=set(burst_aggregate["acknowledged_ids"])
+    normal_ack_ms=[float(result["completion_ms"]) for result,chunk in zip(normal_batch_results,normal_chunks)
+        if result.get("completion_ms") is not None
+        and result.get("acknowledged_ids")=={str(row["message_id"]) for row in chunk}]
+    burst_ack_ms=[float(result["completion_ms"]) for result,chunk in zip(burst_batch_results,burst_chunks)
+        if result.get("completion_ms") is not None
+        and result.get("acknowledged_ids")=={str(row["message_id"]) for row in chunk}]
+    normal_source_ack=[value for value,chunk in zip(normal_ack_ms,normal_chunks)
+        for _row in chunk]
+    persisted_both=reconciliation["telemetry_ids"] & reconciliation["receipt_ids"]
+    unsent_ids=generated_set-combined["attempted_ids"]-combined["worker_unknown_ids"]
+    duplicate_db_records=(reconciliation["duplicate_telemetry_record_count"] or 0)+(
+        reconciliation["duplicate_receipt_record_count"] or 0)
+    integrity_ok=bool(generated_set) and reconciliation["available"] and (
+        generated_set==reconciliation["telemetry_ids"]==reconciliation["receipt_ids"]==combined["acknowledged_ids"]
+        and not unsent_ids and not combined["unresolved_ids"] and not combined["rejected_ids"]
+        and not combined["worker_unknown_ids"] and not reconciliation["unverified_ids"]
+        and duplicate_db_records==0)
+    normal_capacity_rate=len(normal_acked)/(normal_elapsed or 1)
+    burst_capacity_rate=len(burst_acked)/(burst_elapsed or 1)
+    successful_batch_count=sum(bool(result.get("acknowledged_ids")) and not result.get("unresolved_ids")
+        and not result.get("rejected_ids") for result in normal_batch_results+burst_batch_results)
+    total_batches=len(normal_batch_results)+len(burst_batch_results)
+
+    def lane_report(aggregate, ack_ms, group_ids, elapsed):
+        return {"generated":len(group_ids),"attempted":len(aggregate["attempted_ids"]),
+            "acknowledged":len(aggregate["acknowledged_ids"]),"inserted_acknowledgements":len(aggregate["inserted_ids"]),
+            "idempotent_duplicate_acks":len(aggregate["duplicate_ack_ids"]),"rejected":len(aggregate["rejected_ids"]),
+            "unresolved_http_errors":len(aggregate["http_error_ids"]),
+            "retry_count":aggregate["retry_count"],"failed_attempt_count":aggregate["failed_attempt_count"],
+            "throughput_generated_per_second":round(len(group_ids)/(elapsed or 1),3),
+            "throughput_acknowledged_per_second":round(len(aggregate["acknowledged_ids"])/(elapsed or 1),3),
+            "api_ack_ms":metric_summary(ack_ms),
+            "request_response_ms":metric_summary(aggregate["response_ms"]),
+            "batch_completion_ms":metric_summary(aggregate["completion_ms"]),
+            "retry_scheduling_delay_ms":{"total":round(aggregate["retry_delay_ms"],2),
+                "per_batch":metric_summary([float(result["retry_delay_ms"]) for result in
+                    (normal_batch_results if aggregate is normal_aggregate else burst_batch_results)])},
+            "database_metrics":performance_summaries(aggregate)}
+
+    normal_report=lane_report(normal_aggregate,normal_ack_ms,normal_ids,normal_elapsed)
+    burst_report=lane_report(burst_aggregate,burst_ack_ms,burst_ids,burst_elapsed)
+    total_duration=round(max(0,time.monotonic()-(started or time.monotonic())),2)
     report={"run_id":run_id,"project_ref":EXPECTED_REF,"fixture_profile":args.fixture_profile,
-        "scope":"fixed synthetic test fixture only",
-        "duration_seconds":round(max(0,time.monotonic()-(started or time.monotonic())),2),
-        "normal_window_duration_seconds":round(normal_elapsed,2) if "normal_elapsed" in locals() else 0,
-        "normal_sampling_seconds":args.sample_interval_seconds,"virtual_machines":3,"normal_generated":normal_ticks*3,
-        "total_generated_including_burst":len(all_ids),"accepted":results["accepted"],"inserted":results["inserted"],
-        "duplicates":results["duplicates"],"retry":results["retries"],"rejected":results["rejected"],"http_errors":results["http_errors"],
-        "normal_message_rate":round(normal_ticks*3/(normal_elapsed or 1),3),"capacity_burst_messages_per_second":round(burst_rate,2),
-        "api_ack_ms":{"p50":percentile(latencies,.5),"p95":percentile(latencies,.95),"max":round(max(latencies),2) if latencies else 0},
-        "source_to_api_ack_ms":{"p50":percentile(source_ack,.5),"p95":percentile(source_ack,.95),"max":round(max(source_ack),2) if source_ack else 0},
-        "server_persistence_ms":{"p50":percentile(server_times,.5),"p95":percentile(server_times,.95)},
-        "sql_statement_calls_per_batch":{"p50":percentile(sql_stats,.5),"p95":percentile(sql_stats,.95)},
-        "message_id_integrity":bool(locals().get("integrity_ok",False)),"cleanup_succeeded":cleanup_ok,
-        "run_error":run_error,
-        "cleanup_error":cleanup_error,"gateway_sqlite_queue":{"before":None,"after":None,"touched":False},
+        "scope":"fixed synthetic test fixture only","duration_seconds":total_duration,
+        "normal_window_duration_seconds":round(normal_elapsed,2),
+        "normal_sampling_seconds":args.sample_interval_seconds,"virtual_machines":3,
+        "normal_generated":len(normal_ids),"total_generated_including_burst":len(generated_set),
+        "accepted":len(combined["acknowledged_ids"]),"inserted":len(persisted_both),
+        "duplicates":len(combined["duplicate_ack_ids"]),"duplicate_db_records":duplicate_db_records,
+        "duplicate_telemetry_records":reconciliation["duplicate_telemetry_record_count"],
+        "duplicate_receipt_records":reconciliation["duplicate_receipt_record_count"],
+        "idempotent_duplicate_acks":len(combined["duplicate_ack_ids"]),
+        "retry":combined["retry_count"],"failed_attempt_count":combined["failed_attempt_count"],
+        "rejected":len(combined["rejected_ids"]),"http_errors":len(combined["http_error_ids"]),
+        "unresolved_http_errors":len(combined["http_error_ids"]),
+        "transport_exception_attempts":sum(combined["transport_errors"].values()),
+        "transport_error_categories":combined["transport_errors"],
+        "http_status_error_attempts":combined["http_status_errors"],
+        "retryable_server_error_count":combined["retryable_server_errors"],
+        "missing_ack_occurrences":combined["missing_ack_occurrences"],
+        "missing_ack_ids_count":len(combined["missing_ack_ids"]),
+        "failure_categories":combined["failure_categories"],
+        "normal_message_rate":round(len(normal_ids)/(normal_elapsed or 1),3),
+        "normal_acknowledged_rate":round(len(normal_acked)/(normal_elapsed or 1),3),
+        "capacity_burst_messages_per_second":round(burst_capacity_rate,2),
+        "burst_generated_rate_per_second":round(len(burst_ids)/(burst_elapsed or 1),2),
+        "burst_elapsed_seconds":round(burst_elapsed,3),"normal":normal_report,"burst":burst_report,
+        "api_ack_ms":normal_report["api_ack_ms"],
+        "burst_api_ack_ms":burst_report["api_ack_ms"],
+        "source_to_api_ack_ms":metric_summary(normal_source_ack),
+        "server_persistence_ms":normal_report["database_metrics"]["server_persistence_ms"],
+        "burst_server_persistence_ms":burst_report["database_metrics"]["server_persistence_ms"],
+        "sql_statement_calls_per_batch":normal_report["database_metrics"]["sql_statements_per_batch"],
+        "burst_sql_statement_calls_per_batch":burst_report["database_metrics"]["sql_statements_per_batch"],
+        "database_pool_acquisition_ms":normal_report["database_metrics"]["database_pool_acquisition_ms"],
+        "burst_database_pool_acquisition_ms":burst_report["database_metrics"]["database_pool_acquisition_ms"],
+        "authentication_ms":normal_report["database_metrics"]["authentication_ms"],
+        "burst_authentication_ms":burst_report["database_metrics"]["authentication_ms"],
+        "transaction_execution_ms":normal_report["database_metrics"]["transaction_execution_ms"],
+        "burst_transaction_execution_ms":burst_report["database_metrics"]["transaction_execution_ms"],
+        "commit_ms":normal_report["database_metrics"]["commit_ms"],
+        "burst_commit_ms":burst_report["database_metrics"]["commit_ms"],
+        "batch_response_ms":normal_report["request_response_ms"],
+        "burst_batch_response_ms":burst_report["request_response_ms"],
+        "retry_scheduling_delay_ms":{"total":round(combined["retry_delay_ms"],2),
+            "per_batch":metric_summary([float(r["retry_delay_ms"]) for r in normal_batch_results+burst_batch_results])},
+        "normal_sample_delay_ms":metric_summary(normal_sample_delays_ms),
+        "normal_sample_interval_ms":metric_summary(normal_sample_intervals_ms),
+        "normal_sample_delays_over_100ms":sum(delay>100 for delay in normal_sample_delays_ms),
+        "normal_sample_delays_over_1000ms":sum(delay>1000 for delay in normal_sample_delays_ms),
+        "missed_or_delayed_sample_count":sum(delay>args.sample_interval_seconds*1000
+            for delay in normal_sample_delays_ms),
+        "generated_ids_count":len(generated_set),"attempted_ids_count":len(combined["attempted_ids"]),
+        "acknowledged_ids_count":len(combined["acknowledged_ids"]),
+        "persisted_telemetry_ids_count":len(reconciliation["telemetry_ids"]),
+        "persisted_receipt_ids_count":len(reconciliation["receipt_ids"]),
+        "persisted_but_ack_missing_ids_count":len(reconciliation["persisted_but_ack_missing_ids"]),
+        "acknowledged_but_not_persisted_ids_count":len(reconciliation["acknowledged_but_not_persisted_ids"]),
+        "unsent_ids_count":len(unsent_ids),
+        "confirmed_missing_ids_count":len(reconciliation["confirmed_missing_ids"]),
+        "unknown_unverified_ids_count":len(reconciliation["unverified_ids"]),
+        "database_reconciliation_available":reconciliation["available"],
+        "database_reconciliation_error_category":reconciliation["error_category"],
+        "message_id_integrity":bool(integrity_ok),"cleanup_succeeded":cleanup_ok,
+        "cleanup_error_category":cleanup_error,"run_error":run_error,
+        "batches_submitted":total_batches,"batches_successfully_acknowledged":successful_batch_count,
+        "burst_batches_submitted":len(burst_chunks),"burst_batch_size":50,"burst_workers":6,
+        "gateway_sqlite_queue":{"before":None,"after":None,"touched":False},
         "history_backlog_test":"not performed by this direct HTTP runner; use CI PostgreSQL lane test",
         "browser_render_latency":"not measured; API ACK is not ERP screen latency",
-        "note":"API/DB-side benchmark only; this does not establish real end-to-end browser latency."}
-    report_path.parent.mkdir(parents=True,exist_ok=True);report_path.write_text(json.dumps(report,indent=2,sort_keys=True),encoding="utf-8")
+        "note":"Direct API/DB benchmark only. IDs are independently reconciled before scoped cleanup; this does not measure Gateway SQLite or browser latency."}
+    report_path.parent.mkdir(parents=True,exist_ok=True)
+    report_path.write_text(json.dumps(report,indent=2,sort_keys=True),encoding="utf-8")
     print(json.dumps(report,indent=2,sort_keys=True))
     print(f"Report saved: {report_path}")
-    if not cleanup_ok or not report["message_id_integrity"] or results["http_errors"] or results["retries"] or results["rejected"]:
+    if (not cleanup_ok or not integrity_ok or combined["http_error_ids"] or combined["retry_count"]
+        or combined["rejected_ids"]
+        or combined["unresolved_ids"] or duplicate_db_records or not reconciliation["available"]
+        or not burst_batch_results or len(burst_ids)!=600 or len(burst_chunks)!=12
+        or any(len(chunk)!=50 for chunk in burst_chunks)):
         return 2
     return 0
 
