@@ -79,6 +79,14 @@ def test_diagnostic_workflow_input_is_opt_in_and_never_shares_fixture_write_prof
     assert "--write" in diag_step
     assert "supabase-integration-test" in workflow
     assert "run_http_burst_diagnostic" in workflow
+    assert "ERPSON_CLOUD_DIAGNOSTICS_FILE" in workflow
+    assert "--api-diagnostics" in workflow
+    assert "--connection-budget" in workflow
+    assert "ERPSON_DB_POOL_SIZE=\"$ERPSON_DB_POOL_SIZE\"" in workflow
+    assert "ERPSON_DB_MAX_OVERFLOW=\"$ERPSON_DB_MAX_OVERFLOW\"" in workflow
+    assert "cloud_preflight.py >/dev/null" in workflow
+    assert workflow.index("Stop API and flush bounded database diagnostics") < workflow.index("Create credential-free JSON and Markdown run reports")
+    assert "uvicorn backend.app.main:app --host 127.0.0.1 --port 8000 >/dev/null 2>&1" in workflow
 
 
 def test_diagnostic_profile_is_fixed_to_600_messages_12_batches_and_six_workers():
@@ -146,7 +154,9 @@ def test_http_error_response_captures_only_allowlisted_sqlstate_and_failure_stag
     assert outcome["http_status_errors"] == {"500": 1}
     assert outcome["server_failure_categories"] == {"deadlock": 1}
     assert outcome["server_failure_diagnostics"] == [{
-        "error_category": "deadlock", "failure_stage": "transaction_commit", "sqlstate": "40P01"}]
+        "error_category": "deadlock", "failure_stage": "transaction_commit", "sqlstate": "40P01",
+        "exception_class": None, "driver_exception_class": None, "failure_subtype": None,
+        "connection_invalidated": False, "retryable": None}]
     assert "SHOULD_NOT_APPEAR" not in json.dumps(outcome["server_failure_diagnostics"])
 
 
@@ -160,8 +170,12 @@ def test_safe_sqlstate_failure_stage_reporting_drops_untrusted_text():
         "message": "SHOULD_NOT_APPEAR",
     }])
     assert sanitized == [
-        {"error_category": "deadlock", "failure_stage": "transaction_commit", "sqlstate": "40P01", "count": 1},
-        {"error_category": "other", "failure_stage": None, "sqlstate": None, "count": 1},
+        {"error_category": "deadlock", "failure_stage": "transaction_commit", "sqlstate": "40P01",
+            "exception_class": None, "driver_exception_class": None, "failure_subtype": None,
+            "connection_invalidated": False, "retryable": None, "count": 1},
+        {"error_category": "other", "failure_stage": None, "sqlstate": None,
+            "exception_class": None, "driver_exception_class": None, "failure_subtype": None,
+            "connection_invalidated": False, "retryable": None, "count": 1},
     ]
     assert "SHOULD_NOT_APPEAR" not in json.dumps(sanitized)
 

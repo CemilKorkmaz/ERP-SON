@@ -36,6 +36,8 @@ def main() -> int:
     runtime_raw = os.environ.get("ERPSON_CLOUD_RUNTIME_DATABASE_URL", "")
     cleanup_raw = os.environ.get("ERPSON_CLOUD_CLEANUP_DATABASE_URL", "")
     gateway_token = os.environ.get("ERPSON_CLOUD_TEST_GATEWAY_TOKEN", "")
+    run_opcua_e2e = os.environ.get("RUN_OPCUA_E2E", "false").lower() == "true"
+    connection_budget_report = os.environ.get("ERPSON_CLOUD_CONNECTION_BUDGET_REPORT", "").strip()
     if os.environ.get("ERPSON_CLOUD_TEST_ENABLED") != "true":
         stop("environment variable ERPSON_CLOUD_TEST_ENABLED must equal true")
     if os.environ.get("ERPSON_SUPABASE_PROJECT_REF") != EXPECTED_REF:
@@ -93,7 +95,20 @@ def main() -> int:
         "ERPSON_CLOUD_CI_CA_PATH": str(ca_path),
         "APP_ENV": "cloud_test",
         "PYTHONUNBUFFERED": "1",
+        # The CI runtime role is provisioned with CONNECTION LIMIT 4. Leave one slot
+        # reserved; OPC UA E2E runs a second, one-connection runtime engine concurrently.
+        "ERPSON_DB_POOL_SIZE": "2" if run_opcua_e2e else "3",
+        "ERPSON_DB_MAX_OVERFLOW": "0",
+        "ERPSON_DB_POOL_TIMEOUT_SECONDS": "30",
+        "ERPSON_DB_CONNECT_TIMEOUT_SECONDS": "10",
+        "ERPSON_DB_API_PROCESS_COUNT": "1",
+        "ERPSON_DB_RESERVED_CONNECTIONS": "1",
+        "ERPSON_DB_ADDITIONAL_RUNTIME_POOL_BUDGET": "1" if run_opcua_e2e else "0",
+        "ERPSON_DB_OPCUA_POOL_SIZE": "1",
+        "ERPSON_DB_OPCUA_MAX_OVERFLOW": "0",
     }
+    if connection_budget_report:
+        lines["ERPSON_CLOUD_CONNECTION_BUDGET_REPORT"] = connection_budget_report
     if cleanup:
         lines["ERPSON_FIXTURE_DATABASE_URL"] = cleanup
         lines["ERPSON_FIXTURE_DB_ROLE"] = "erp_cloud_ci_cleanup"

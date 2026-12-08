@@ -56,7 +56,9 @@ DB_METRIC_KEYS = ("sql_statements_per_batch", "authentication_sql_statements", "
 SAFE_EXCEPTION_NAMES = {"ReadError", "ReadTimeout", "WriteError", "WriteTimeout", "ConnectError",
     "ConnectTimeout", "PoolTimeout", "RemoteProtocolError", "ProtocolError", "TimeoutException",
     "IntegrityError", "OperationalError", "ProgrammingError", "DatabaseError", "HTTPStatusError",
-    "ValueError", "RuntimeError", "ReadError", "worker_result_missing", "worker_exception",
+    "InterfaceError", "ConnectionError", "ConnectionResetError", "ConnectionAbortedError",
+    "ConnectionRefusedError", "BrokenPipeError", "OSError", "SSLError", "EOFError", "Other",
+    "ValueError", "RuntimeError", "ReadError", "TooManyConnections", "worker_result_missing", "worker_exception",
     "missing_ack", "application_rejected", "server_settlement_timeout", "settlement_endpoint_unavailable",
     "server_transactions_unsettled", "client_responses_complete"}
 AUTH_KEYS = ("test", "project_ref", "duration_seconds", "login", "tenant_isolation", "http_statuses", "passed", "failure")
@@ -103,8 +105,8 @@ def sanitize_category_counts(raw, status_codes=False):
                 "http_404", "http_408", "http_409", "http_413", "http_425", "http_429",
                 "http_422", "http_500", "http_502", "http_503", "http_504", "http_505",
                 "deadlock", "serialization_failure", "lock_timeout", "integrity_violation",
-                "connection_failure", "statement_timeout", "unexpected_application_error",
-                "pool_timeout", "database_timeout", "settlement_endpoint_unavailable",
+                "connection_failure", "postgres_connection_limit", "database_authentication_failure", "database_operational_error",
+                "statement_timeout", "unexpected_application_error", "pool_timeout", "database_timeout", "settlement_endpoint_unavailable",
                 "server_settlement_timeout", "server_transactions_unsettled", "client_responses_complete"}:
             key = str(name)
         else:
@@ -118,10 +120,13 @@ def sanitize_category_counts(raw, status_codes=False):
 def sanitize_server_failure_diagnostics(raw):
     raw = raw if isinstance(raw, list) else []
     allowed_categories = {"deadlock", "serialization_failure", "lock_timeout", "integrity_violation",
-        "connection_failure", "statement_timeout", "unexpected_application_error", "pool_timeout",
+        "connection_failure", "postgres_connection_limit", "database_authentication_failure", "database_operational_error",
+        "statement_timeout", "unexpected_application_error", "pool_timeout",
         "database_timeout", "database_retry", "idempotency_conflict", "identity_mismatch",
         "source_not_allowed", "invalid_payload", "validation_rejected"}
-    allowed_stages = {"gateway_authorization", "pool_checkout", "scope_validation", "machine_lookup",
+    allowed_stages = {"gateway_authorization", "auth_pool_checkout", "auth_connection_open", "auth_pre_ping",
+        "auth_query", "auth_transaction_rollback", "auth_connection_return", "pool_connect", "pool_checkout",
+        "pool_checkin", "pool_invalidate", "scope_validation", "machine_lookup",
         "receipt_lookup", "advisory_lock", "snapshot_lock", "telemetry_insert", "receipt_insert",
         "snapshot_upsert", "transaction_commit", "post_commit_fanout", "batch_persistence"}
     counts = {}
@@ -134,12 +139,33 @@ def sanitize_server_failure_diagnostics(raw):
         stage = stage if isinstance(stage, str) and stage in allowed_stages else None
         state = item.get("sqlstate")
         state = state.upper() if isinstance(state, str) and re.fullmatch(r"[0-9A-Za-z]{5}", state) else None
-        key = (category, stage, state)
+        classes = {"OperationalError", "InterfaceError", "DatabaseError", "IntegrityError", "ProgrammingError",
+            "PoolTimeout", "TimeoutError", "ConnectionError", "ConnectionResetError", "ConnectionAbortedError",
+            "ConnectionRefusedError", "BrokenPipeError", "OSError", "SSLError", "EOFError",
+            "SerializationFailure", "DeadlockDetected", "LockNotAvailable", "TooManyConnections", "Other"}
+        subtypes = {"connection_refused", "connection_timeout", "connection_reset", "connection_aborted",
+            "server_closed_connection", "dns_resolution_failure", "tls_certificate_failure", "tls_handshake_failure",
+            "tls_transport_failure", "pool_checkout_timeout", "postgres_connection_limit",
+            "postgres_authentication_rejected", "postgres_connection_sqlstate", "stale_connection_detected", "stale_connection_recovered",
+            "connection_error_unclassified", "database_operational_error", "database_interface_error", "other_database_error"}
+        exception_class = item.get("exception_class")
+        exception_class = exception_class if exception_class in classes else None
+        driver_class = item.get("driver_exception_class")
+        driver_class = driver_class if driver_class in classes else None
+        subtype = item.get("failure_subtype")
+        subtype = subtype if subtype in subtypes else None
+        invalidated = item.get("connection_invalidated") is True
+        retryable = item.get("retryable") if isinstance(item.get("retryable"), bool) else None
+        key = (category, stage, state, exception_class, driver_class, subtype, invalidated, retryable)
         count = _safe_number(item.get("count", 1))
         if count is not None:
             counts[key] = counts.get(key, 0) + count
-    return [{"error_category": category, "failure_stage": stage, "sqlstate": state, "count": count}
-        for (category, stage, state), count in sorted(counts.items(), key=lambda row: tuple(str(v or "") for v in row[0]))]
+    return [{"error_category": category, "failure_stage": stage, "sqlstate": state,
+        "exception_class": exception_class, "driver_exception_class": driver_class,
+        "failure_subtype": subtype, "connection_invalidated": invalidated, "retryable": retryable,
+        "count": count}
+        for (category, stage, state, exception_class, driver_class, subtype, invalidated, retryable), count
+        in sorted(counts.items(), key=lambda row: tuple(str(v or "") for v in row[0]))]
 
 
 def sanitize_retry_delays(raw):
@@ -274,6 +300,140 @@ def sanitize_shutdown_stages(raw):
     return stages
 
 
+API_POOL_NUMBER_KEYS = {
+    "configured_pool_size", "configured_max_overflow", "configured_pool_timeout_seconds",
+    "configured_connect_timeout_seconds", "pool_capacity", "active_checked_out_connections",
+    "pool_size", "pool_checked_out", "pool_overflow", "peak_checked_out_connections", "peak_overflow",
+    "new_connection_count", "connection_attempt_count", "invalidated_connection_count",
+    "failed_connection_count", "checkout_count", "checkin_count", "physical_close_count", "event_dropped_count",
+}
+API_TIMINGS = {"checkout_wait_ms", "connection_establishment_ms", "auth_query_ms", "auth_rollback_ms", "auth_return_ms"}
+API_STAGES = {"gateway_authorization", "auth_pool_checkout", "auth_connection_open", "auth_pre_ping",
+    "auth_query", "auth_transaction_rollback", "auth_connection_return", "pool_connect", "pool_checkout",
+    "pool_checkin", "pool_invalidate", "scope_validation", "machine_lookup", "receipt_lookup",
+    "advisory_lock", "snapshot_lock", "telemetry_insert", "receipt_insert", "snapshot_upsert",
+    "transaction_commit", "batch_persistence", "post_commit_fanout"}
+
+
+def _summary_values(values):
+    ordered = sorted(values)
+    if not ordered:
+        return sanitize_metric_summary({})
+    def pick(fraction):
+        return round(ordered[min(len(ordered) - 1, int((len(ordered) - 1) * fraction))], 3)
+    return {"count": len(ordered), "p50": pick(.50), "p95": pick(.95), "p99": pick(.99), "max": round(ordered[-1], 3)}
+
+
+def sanitize_api_database_diagnostics(path):
+    """Read bounded JSONL from the API and retain only fixed operational fields."""
+    source = Path(path) if path else None
+    if source is None or not source.is_file():
+        return {"available": False, "scope": "api_process_pool_only", "event_count": 0, "pool": {}, "stage_timings": {},
+            "stage_failure_counts": {}, "authorization_outcomes": {}, "connection_failures": [],
+            "invalidations": []}
+    try:
+        if source.stat().st_size > 256 * 1024:
+            raw_lines = source.open("rb").read(256 * 1024).splitlines()[:1024]
+            truncated = True
+        else:
+            raw_lines = source.read_bytes().splitlines()[:1024]
+            truncated = False
+    except OSError:
+        return {"available": False, "scope": "api_process_pool_only", "event_count": 0, "pool": {}, "stage_timings": {},
+            "stage_failure_counts": {}, "authorization_outcomes": {}, "connection_failures": [],
+            "invalidations": []}
+    pool = {}
+    timings = {}
+    failures = []
+    invalidations = []
+    outcomes = {}
+    event_count = 0
+    dropped_count = 0
+    for line in raw_lines:
+        try:
+            event = json.loads(line)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        event_count += 1
+        name = event.get("event")
+        if name == "database_pool_summary":
+            pool = {key: _safe_number(event.get(key)) for key in API_POOL_NUMBER_KEYS if key in event}
+            pool["connection_invalidated"] = event.get("connection_invalidated") is True
+            for metric in API_TIMINGS:
+                if metric in event:
+                    pool[metric] = sanitize_metric_summary(event.get(metric))
+            if isinstance(event.get("stage_timings"), dict):
+                pool["stage_timings"] = {key: sanitize_metric_summary(value)
+                    for key, value in event["stage_timings"].items() if key in API_TIMINGS}
+            counts = event.get("stage_failure_counts") if isinstance(event.get("stage_failure_counts"), dict) else {}
+            pool["stage_failure_counts"] = {key: _safe_number(value) for key, value in counts.items()
+                if key in API_STAGES}
+            failures = sanitize_server_failure_diagnostics(event.get("connection_failures", []))
+            dropped_count = int(_safe_number(event.get("event_dropped_count")) or 0)
+        elif name == "database_connection_failure":
+            failures.extend(sanitize_server_failure_diagnostics([event]))
+        elif name in {"database_connection_invalidated", "database_connection_recovered"}:
+            subtype = event.get("failure_subtype")
+            subtype = subtype if subtype in {"connection_refused", "connection_timeout", "connection_reset",
+                "connection_aborted", "server_closed_connection", "dns_resolution_failure", "tls_certificate_failure",
+                "tls_handshake_failure", "tls_transport_failure", "pool_checkout_timeout", "postgres_connection_limit",
+                "postgres_authentication_rejected", "postgres_connection_sqlstate", "stale_connection_detected", "stale_connection_recovered",
+                "connection_error_unclassified", "database_operational_error", "database_interface_error",
+                "other_database_error"} else "other_database_error"
+            invalidations.append({"failure_stage": event.get("failure_stage") if event.get("failure_stage") in API_STAGES else None,
+                "failure_subtype": subtype, "connection_invalidated": event.get("connection_invalidated") is True,
+                "recovered": name == "database_connection_recovered"})
+        elif name == "gateway_authorization":
+            outcome = event.get("outcome")
+            outcome = outcome if outcome in {"authorized", "invalid_credentials", "gateway_out_of_scope", "missing_token"} else "other"
+            outcomes[outcome] = outcomes.get(outcome, 0) + 1
+        elif name in {"database_stage_timing", "database_connection_opened"}:
+            stage = event.get("failure_stage")
+            duration = _safe_number(event.get("duration_ms"))
+            if stage in API_STAGES and duration is not None:
+                timings.setdefault(stage, []).append(float(duration))
+    summarized_timings = {stage: _summary_values(values) for stage, values in timings.items()}
+    return {"available": True, "scope": "api_process_pool_only", "event_count": event_count, "truncated": truncated,
+        "dropped_event_count": dropped_count, "pool": pool, "stage_timings": summarized_timings,
+        "stage_failure_counts": pool.get("stage_failure_counts", {}),
+        "authorization_outcomes": outcomes, "connection_failures": failures[:128],
+        "invalidations": invalidations[:128]}
+
+
+CONNECTION_BUDGET_NUMBERS = {
+    "runtime_role_connection_limit", "configured_pool_size", "configured_max_overflow",
+    "api_process_count", "api_pool_connection_budget", "other_runtime_pool_budget",
+    "other_concurrent_runtime_connections", "reserved_connection_budget", "planned_connection_budget",
+    "remaining_connection_budget", "configured_pool_timeout_seconds",
+    "configured_connect_timeout_seconds", "observed_other_runtime_connections",
+    "preflight_pool_wait_ms",
+}
+
+
+def sanitize_connection_budget(path):
+    if not path or not Path(path).is_file():
+        return {"available": False}
+    try:
+        if Path(path).stat().st_size > 16 * 1024:
+            return {"available": False}
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {"available": False}
+    if not isinstance(raw, dict):
+        return {"available": False}
+    clean = {"available": True, "role": "erp_cloud_ci_runtime"}
+    for key in CONNECTION_BUDGET_NUMBERS:
+        value = _safe_number(raw.get(key))
+        if value is not None:
+            clean[key] = value
+    for key in ("within_role_limit", "preflight_connection_excluded_from_observed_count", "write_performed"):
+        if isinstance(raw.get(key), bool):
+            clean[key] = raw[key]
+    return clean
+
+
 def load(path):
     if not path or not Path(path).is_file():
         return None
@@ -348,11 +508,15 @@ def main():
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--started-at-file")
     parser.add_argument("--preflight-passed-file")
+    parser.add_argument("--api-diagnostics", help="Bounded JSONL from the API process; only allowlisted values enter reports")
+    parser.add_argument("--connection-budget", help="Read-only numeric runtime-role budget report from cloud preflight")
     args = parser.parse_args()
     if args.burst_diagnostic_requested and (args.benchmark_requested or args.opcua_e2e_requested):
         parser.error("The burst-only diagnostic cannot share a run with full benchmark or OPC UA fixture writes.")
     benchmark, auth, browser, opcua_e2e = load(args.benchmark), load(args.auth), load(args.browser), load(args.opcua_e2e)
     sanitized_benchmark = sanitize_benchmark(benchmark)
+    api_database_diagnostics = sanitize_api_database_diagnostics(args.api_diagnostics)
+    connection_budget = sanitize_connection_budget(args.connection_budget)
     sanitized_auth = {key: auth[key] for key in AUTH_KEYS if auth and key in auth}
     sanitized_browser = {key: browser[key] for key in BROWSER_KEYS if browser and key in browser}
     sanitized_e2e = {key: opcua_e2e[key] for key in E2E_KEYS if opcua_e2e and key in opcua_e2e}
@@ -553,6 +717,8 @@ def main():
         "benchmark": sanitized_benchmark if run_tested else {"status": "report missing" if args.benchmark_requested else "not selected"},
         "http_burst_diagnostic": sanitized_benchmark if diagnostic_tested else
             {"status": "report missing" if args.burst_diagnostic_requested else "not selected"},
+        "api_database_diagnostics": api_database_diagnostics,
+        "runtime_connection_budget": connection_budget,
         "auth_tenant_smoke": sanitized_auth if auth_tested else {"status": "report missing" if args.auth_requested else "not selected"},
         "playwright_browser_smoke": sanitized_browser if browser_tested else {"status": "report missing" if args.browser_requested else "not selected"},
         "opcua_gateway_supabase_e2e": sanitized_e2e if e2e_tested else {"status": "report missing" if args.opcua_e2e_requested else "not selected"},
@@ -608,6 +774,32 @@ def main():
             f"- Transport exceptions / unresolved HTTP errors / retries / rejects / duplicate DB records / duplicate ACKs: {b.get('transport_exception_attempts', 'n/a')} / {b.get('http_errors', 'n/a')} / {b.get('retry', 'n/a')} / {b.get('rejected', 'n/a')} / {b.get('duplicate_db_records', 'n/a')} / {b.get('idempotent_duplicate_acks', 'n/a')}",
             f"- Database reconciliation / message-ID integrity / scoped cleanup: {b.get('database_reconciliation_available', 'n/a')} / {b.get('message_id_integrity', 'n/a')} / {b.get('cleanup_succeeded', 'n/a')}",
         ]
+    if api_database_diagnostics.get("available"):
+        pool = api_database_diagnostics.get("pool", {})
+        rows += ["", "## API database connection diagnostics (sanitized allowlist)",
+            f"- Observer scope: {api_database_diagnostics.get('scope')}; does not observe other Supavisor clients or project-wide connections.",
+            f"- Events / truncation / dropped events: {api_database_diagnostics.get('event_count')} / {api_database_diagnostics.get('truncated')} / {api_database_diagnostics.get('dropped_event_count')}",
+            f"- Pool size / max overflow / total bounded capacity / timeout / PostgreSQL connect timeout: {pool.get('configured_pool_size', 'n/a')} / {pool.get('configured_max_overflow', 'n/a')} / {pool.get('pool_capacity', 'n/a')} / {pool.get('configured_pool_timeout_seconds', 'n/a')} s / {pool.get('configured_connect_timeout_seconds', 'n/a')} s",
+            f"- Peak checked-out / peak overflow / new connections / invalidated / failed connections / invalidated boolean: {pool.get('peak_checked_out_connections', 'n/a')} / {pool.get('peak_overflow', 'n/a')} / {pool.get('new_connection_count', 'n/a')} / {pool.get('invalidated_connection_count', 'n/a')} / {pool.get('failed_connection_count', 'n/a')} / {pool.get('connection_invalidated', 'n/a')}",
+            f"- Pool checkout / checkin / physical close event counts: {pool.get('checkout_count', 'n/a')} / {pool.get('checkin_count', 'n/a')} / {pool.get('physical_close_count', 'n/a')}",
+            f"- Checkout wait p95/max ms / connection establishment p95/max ms: {pool.get('checkout_wait_ms', {}).get('p95', 'n/a')} / {pool.get('checkout_wait_ms', {}).get('max', 'n/a')} / {pool.get('connection_establishment_ms', {}).get('p95', 'n/a')} / {pool.get('connection_establishment_ms', {}).get('max', 'n/a')}",
+            f"- Authorization outcomes: {json.dumps(api_database_diagnostics.get('authorization_outcomes', {}), sort_keys=True)}",
+            f"- Safe connection failures: {json.dumps(api_database_diagnostics.get('connection_failures', []), sort_keys=True)}",
+            f"- Pool invalidations / pre-ping recovery clues: {json.dumps(api_database_diagnostics.get('invalidations', []), sort_keys=True)}",
+            f"- Safe authorization stage timings: {json.dumps(api_database_diagnostics.get('stage_timings', {}), sort_keys=True)}"]
+    elif args.api_diagnostics:
+        rows += ["", "## API database connection diagnostics", "- Dedicated diagnostics file was unavailable or empty."]
+    if connection_budget.get("available"):
+        rows += ["", "## Runtime role connection budget (read-only preflight)",
+            f"- Role: {connection_budget.get('role')}; actual PostgreSQL CONNECTION LIMIT: {connection_budget.get('runtime_role_connection_limit', 'n/a')}",
+            f"- API processes / QueuePool size / max overflow / API pool budget: {connection_budget.get('api_process_count', 'n/a')} / {connection_budget.get('configured_pool_size', 'n/a')} / {connection_budget.get('configured_max_overflow', 'n/a')} / {connection_budget.get('api_pool_connection_budget', 'n/a')}",
+            f"- Additional runtime client pool budget / other observed runtime sessions / reserved connections: {connection_budget.get('other_runtime_pool_budget', 'n/a')} / {connection_budget.get('observed_other_runtime_connections', 'n/a')} / {connection_budget.get('reserved_connection_budget', 'n/a')}",
+            f"- Planned total / remaining capacity / within actual role limit: {connection_budget.get('planned_connection_budget', 'n/a')} / {connection_budget.get('remaining_connection_budget', 'n/a')} / {connection_budget.get('within_role_limit', 'n/a')}",
+            f"- Pool timeout / PostgreSQL connect timeout / preflight pool wait: {connection_budget.get('configured_pool_timeout_seconds', 'n/a')} s / {connection_budget.get('configured_connect_timeout_seconds', 'n/a')} s / {connection_budget.get('preflight_pool_wait_ms', 'n/a')} ms",
+            "- Other active sessions are counted only when visible to the restricted runtime role in `pg_stat_activity`; session-mode pool check-ins may retain PostgreSQL sessions, so every QueuePool slot is budgeted as occupied until engine disposal. The role limit remains authoritative.",
+            "- OPC UA E2E, when selected, is budgeted as a separate one-connection runtime process and reduces the API pool to two; cleanup/reconciliation uses the separately capped cleanup role."]
+    elif args.connection_budget:
+        rows += ["", "## Runtime role connection budget", "- Read-only connection budget report is missing or invalid."]
     if args.burst_diagnostic_requested or diagnostic_tested:
         d = sanitized_benchmark if diagnostic_tested else {}
         lane = d.get("burst", {}) if isinstance(d.get("burst"), dict) else {}

@@ -15,10 +15,13 @@ import httpx
 RETRYABLE_STATUS_CODES = {408, 425, 429}
 MAX_BATCH_ATTEMPTS = 3  # one original request plus at most two bounded retries
 SAFE_SERVER_ERROR_CATEGORIES = {"deadlock", "serialization_failure", "lock_timeout",
-    "integrity_violation", "connection_failure", "statement_timeout", "unexpected_application_error",
+    "integrity_violation", "connection_failure", "postgres_connection_limit", "database_authentication_failure",
+    "database_operational_error", "statement_timeout", "unexpected_application_error",
     "pool_timeout", "database_timeout", "database_retry", "idempotency_conflict",
     "identity_mismatch", "source_not_allowed", "invalid_payload", "validation_rejected"}
-SAFE_FAILURE_STAGES = {"gateway_authorization", "pool_checkout", "scope_validation", "machine_lookup",
+SAFE_FAILURE_STAGES = {"gateway_authorization", "auth_pool_checkout", "auth_connection_open", "auth_pre_ping",
+    "auth_query", "auth_transaction_rollback", "auth_connection_return", "pool_connect", "pool_checkout",
+    "pool_checkin", "pool_invalidate", "scope_validation", "machine_lookup",
     "receipt_lookup", "advisory_lock", "snapshot_lock", "telemetry_insert", "receipt_insert",
     "snapshot_upsert", "transaction_commit", "post_commit_fanout", "batch_persistence"}
 
@@ -31,9 +34,27 @@ def safe_server_failure(source: dict) -> dict | None:
         return None
     stage = source.get("failure_stage")
     sqlstate = source.get("sqlstate")
+    driver_classes = {"OperationalError", "InterfaceError", "DatabaseError", "IntegrityError", "ProgrammingError",
+        "PoolTimeout", "TimeoutError", "ConnectionError", "ConnectionResetError", "ConnectionAbortedError",
+        "ConnectionRefusedError", "BrokenPipeError", "OSError", "SSLError", "EOFError",
+        "SerializationFailure", "DeadlockDetected", "LockNotAvailable", "TooManyConnections", "Other"}
+    subtypes = {"connection_refused", "connection_timeout", "connection_reset", "connection_aborted",
+        "server_closed_connection", "dns_resolution_failure", "tls_certificate_failure", "tls_handshake_failure",
+        "tls_transport_failure", "pool_checkout_timeout", "postgres_connection_limit",
+        "postgres_authentication_rejected", "postgres_connection_sqlstate", "stale_connection_detected", "stale_connection_recovered",
+        "connection_error_unclassified", "database_operational_error", "database_interface_error", "other_database_error"}
+    driver_class = source.get("driver_exception_class")
+    exception_class = source.get("exception_class")
+    subtype = source.get("failure_subtype")
+    state = sqlstate.upper() if isinstance(sqlstate, str) and re.fullmatch(r"[0-9A-Za-z]{5}", sqlstate) else None
     return {"error_category": category,
         "failure_stage": stage if isinstance(stage, str) and stage in SAFE_FAILURE_STAGES else None,
-        "sqlstate": sqlstate.upper() if isinstance(sqlstate, str) and re.fullmatch(r"[0-9A-Za-z]{5}", sqlstate) else None}
+        "sqlstate": state,
+        "exception_class": exception_class if isinstance(exception_class, str) and exception_class in driver_classes else None,
+        "driver_exception_class": driver_class if isinstance(driver_class, str) and driver_class in driver_classes else None,
+        "failure_subtype": subtype if isinstance(subtype, str) and subtype in subtypes else None,
+        "connection_invalidated": source.get("connection_invalidated") is True,
+        "retryable": source.get("retryable") if isinstance(source.get("retryable"), bool) else None}
 
 
 def percentile(values: list[float], fraction: float) -> float:
@@ -133,15 +154,19 @@ def send_batch_with_retry(client: httpx.Client, url: str, rows: list[dict], head
                 error_body = response.json()
             except ValueError:
                 error_body = None
+            response_retryable = None
             if isinstance(error_body, dict):
                 detail = error_body.get("detail")
                 source = detail if isinstance(detail, dict) else error_body
+                response_retryable = source.get("retryable") if isinstance(source.get("retryable"), bool) else None
                 safe_failure = safe_server_failure(source)
                 if safe_failure is not None:
                     count(result["server_failure_categories"], safe_failure["error_category"])
                     result["server_failure_diagnostics"].append(safe_failure)
             result["failed_attempt_count"] += 1
-            retryable = status_code in RETRYABLE_STATUS_CODES or 500 <= status_code <= 599
+            retryable = (status_code in RETRYABLE_STATUS_CODES or 500 <= status_code <= 599)
+            if response_retryable is False:
+                retryable = False
             current_ids = set(pending)
             if retryable and attempt < max_attempts:
                 result["retryable_error_ids"].update(current_ids)

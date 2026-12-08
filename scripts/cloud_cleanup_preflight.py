@@ -85,7 +85,10 @@ def verify_cleanup_readonly(config: dict, token: str, cleanup_dsn: str, expected
                 or config_machines != expected["machines"]):
             _fail("cleanup_fixture", "fixture_missing")
 
-        engine = create_engine(cleanup_dsn, pool_pre_ping=True)
+        # CI cleanup identity is capped at two sessions; reserve one and never overflow.
+        engine = create_engine(cleanup_dsn, connect_args={"connect_timeout": 10}, pool_size=1,
+            max_overflow=0, pool_timeout=30, pool_pre_ping=True, pool_recycle=1800,
+            pool_reset_on_return="rollback")
         with engine.connect() as conn:
             with conn.begin():
                 # This must be the first SQL command in the transaction.

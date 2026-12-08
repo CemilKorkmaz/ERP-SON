@@ -156,7 +156,9 @@ class FixtureCleanup:
         from backend.scripts.local_pg_test_security import is_disposable_ci_pg_url
         if not tls_verified and not is_disposable_ci_pg_url(parsed,expected_role):
             raise RuntimeError("Cleanup DSN requires sslmode=verify-full and an existing CA file.")
-        self.engine=create_engine(raw,pool_pre_ping=True)
+        # The disposable CI cleanup role has CONNECTION LIMIT 2; retain one safety slot.
+        self.engine=create_engine(raw,connect_args={"connect_timeout":10},pool_size=1,max_overflow=0,
+            pool_timeout=30,pool_pre_ping=True,pool_recycle=1800,pool_reset_on_return="rollback")
         self.Session=sessionmaker(bind=self.engine,expire_on_commit=False)
         from backend.scripts.cloud_ci_roles import CLEANUP_POLICIES, ROLE_POLICY_NAMES, normalize_policy_expression
         with self.engine.connect() as conn:

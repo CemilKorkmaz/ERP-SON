@@ -103,6 +103,7 @@ def test_ci_environment_builder_requires_new_narrow_runtime_identity(tmp_path):
         "ERPSON_EXPECTED_DB_HOST": "db.dycumykhciwzplyiqftz.supabase.co",
         "ERPSON_SUPABASE_CA_B64": base64.b64encode(pem.group(0).encode()).decode(),
         "ERPSON_CLOUD_RUNTIME_DATABASE_URL": "postgresql://erp_cloud_ci_runtime.dycumykhciwzplyiqftz:NEVER_LOG_THIS@db.dycumykhciwzplyiqftz.supabase.co:5432/postgres",
+        "ERPSON_CLOUD_CONNECTION_BUDGET_REPORT": str(tmp_path / "connection-budget.json"),
     })
     result = subprocess.run([sys.executable, str(ROOT / "scripts/prepare_cloud_ci_env.py")],
                             cwd=ROOT, env=env, capture_output=True, text=True, check=False)
@@ -111,6 +112,13 @@ def test_ci_environment_builder_requires_new_narrow_runtime_identity(tmp_path):
     assert "ERPSON_EXPECTED_RUNTIME_ROLE=erp_cloud_ci_runtime" in prepared
     assert "sslmode=verify-full" in prepared
     assert "NEVER_LOG_THIS" in prepared  # protected temp env contains the secret for trusted job steps only
+    assert "ERPSON_DB_POOL_SIZE=3" in prepared
+    assert "ERPSON_DB_MAX_OVERFLOW=0" in prepared
+    assert "ERPSON_DB_POOL_TIMEOUT_SECONDS=30" in prepared
+    assert "ERPSON_DB_CONNECT_TIMEOUT_SECONDS=10" in prepared
+    assert "ERPSON_DB_RESERVED_CONNECTIONS=1" in prepared
+    assert "ERPSON_DB_ADDITIONAL_RUNTIME_POOL_BUDGET=0" in prepared
+    assert str(tmp_path / "connection-budget.json") in prepared
     assert "NEVER_LOG_THIS" not in result.stdout + result.stderr
     if os.name != "nt":
         assert stat.S_IMODE((tmp_path / "phase231-cloud-env.sh").stat().st_mode) == 0o600

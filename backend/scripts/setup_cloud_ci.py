@@ -343,7 +343,7 @@ def seed_fixture() -> int:
     return 0
 
 
-def safe_preflight_diagnostic(stdout: str, stderr: str, returncode: int) -> dict[str, str]:
+def safe_preflight_diagnostic(stdout: str, stderr: str, returncode: int) -> dict:
     """Map known error codes to fixed text; never trust subprocess output as a safe string."""
     safe_messages = {
         "required_schema_objects_missing": "Required application schema objects are absent from the database catalog.",
@@ -355,6 +355,8 @@ def safe_preflight_diagnostic(stdout: str, stderr: str, returncode: int) -> dict
         "migration_revision_mismatch": "The database migration revision differs from the expected application revision.",
         "tls_verification_required": "The database connection does not meet the required TLS verification settings.",
         "postgresql_check_failed": "A PostgreSQL check failed; inspect the reported stage and category, not raw driver text.",
+        "connection_budget_exceeded": "Configured runtime pools and observed sessions exceed the role's current CONNECTION LIMIT.",
+        "connection_budget_invalid": "Runtime connection budget settings are invalid or the role has no finite CONNECTION LIMIT.",
     }
     for output in (stderr, stdout):
         try:
@@ -368,8 +370,22 @@ def safe_preflight_diagnostic(stdout: str, stderr: str, returncode: int) -> dict
                 stage = "preflight"
             if not isinstance(category, str) or not category.replace("_", "").isalnum():
                 category = "preflight_failed"
-            return {"stage": stage[:80], "category": category[:80],
+            result = {"stage": stage[:80], "category": category[:80],
                     "error": safe_messages.get(category, "Preflight failed; details suppressed.")}
+            budget = payload.get("connection_budget") if isinstance(payload, dict) else None
+            if isinstance(budget, dict):
+                number_keys = {"runtime_role_connection_limit", "configured_pool_size", "configured_max_overflow",
+                    "api_process_count", "api_pool_connection_budget", "other_runtime_pool_budget",
+                    "other_concurrent_runtime_connections", "reserved_connection_budget", "planned_connection_budget",
+                    "remaining_connection_budget", "configured_pool_timeout_seconds",
+                    "configured_connect_timeout_seconds", "observed_other_runtime_connections", "preflight_pool_wait_ms"}
+                clean_budget = {key: value for key, value in budget.items() if key in number_keys
+                    and isinstance(value, (int, float)) and not isinstance(value, bool)}
+                for key in ("within_role_limit", "preflight_connection_excluded_from_observed_count", "write_performed"):
+                    if isinstance(budget.get(key), bool):
+                        clean_budget[key] = budget[key]
+                result["connection_budget"] = clean_budget
+            return result
     return {"stage": "preflight_cli", "category": "subprocess_failed",
             "error": f"Read-only preflight exited with status {returncode}; connection details suppressed."}
 
@@ -455,6 +471,10 @@ def verify_runtime() -> int:
         "ERPSON_CLOUD_TEST_ENABLE": "1", "ERPSON_SUPABASE_PROJECT_REF": PROJECT_REF,
         "ERPSON_EXPECTED_DB_HOST": expected_host, "SUPABASE_URL": f"https://{PROJECT_REF}.supabase.co",
         "ERPSON_EXPECTED_RUNTIME_ROLE": "erp_cloud_ci_runtime", "DATABASE_URL": dsn,
+        "ERPSON_DB_POOL_SIZE": "3", "ERPSON_DB_MAX_OVERFLOW": "0",
+        "ERPSON_DB_POOL_TIMEOUT_SECONDS": "30", "ERPSON_DB_CONNECT_TIMEOUT_SECONDS": "10",
+        "ERPSON_DB_API_PROCESS_COUNT": "1", "ERPSON_DB_RESERVED_CONNECTIONS": "1",
+        "ERPSON_DB_ADDITIONAL_RUNTIME_POOL_BUDGET": "0",
     })
     result = subprocess.run([sys.executable, str(ROOT / "backend/scripts/cloud_preflight.py")],
         cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)

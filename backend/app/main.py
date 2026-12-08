@@ -26,7 +26,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select, text, tuple_, event
 from sqlalchemy.exc import IntegrityError, TimeoutError as SQLAlchemyTimeoutError
 
-from .database import Base, SessionLocal, engine
+from .database import (Base, SessionLocal, engine, POOL_SIZE, MAX_OVERFLOW,
+    POOL_TIMEOUT_SECONDS, CONNECT_TIMEOUT_SECONDS)
+from . import database_diagnostics as db_diagnostics
 from .auth import UserContext, current_user, user_from_token, websocket_user
 from .supabase_keys import supabase_admin_key
 from .models import (AlarmAcknowledgement, AlarmEvent, AuditLog, Factory, FactoryAccess,
@@ -39,7 +41,8 @@ _ingest_logger = logging.getLogger("erp.telemetry.ingestion")
 _BENCHMARK_RUN_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 _benchmark_run_lock = threading.Lock()
 _benchmark_run_counts: dict[str, dict[str, int]] = {}
-_INGESTION_STAGES = {"gateway_authorization", "pool_checkout", "scope_validation", "machine_lookup",
+_INGESTION_STAGES = {"gateway_authorization", "auth_pool_checkout", "auth_connection_open", "auth_pre_ping",
+    "auth_query", "auth_transaction_rollback", "auth_connection_return", "pool_checkout", "scope_validation", "machine_lookup",
     "receipt_lookup", "advisory_lock", "snapshot_lock", "telemetry_insert", "receipt_insert",
     "snapshot_upsert", "transaction_commit", "post_commit_fanout", "batch_persistence"}
 _SAFE_EXCEPTION_CLASSES = {"IntegrityError", "OperationalError", "ProgrammingError", "DatabaseError",
@@ -68,25 +71,8 @@ def _sqlstate_from_exception(exc: BaseException) -> str | None:
 
 
 def classify_ingestion_error(exc: BaseException) -> tuple[str, str | None]:
-    sqlstate = _sqlstate_from_exception(exc)
-    if sqlstate == "40P01": return "deadlock", sqlstate
-    if sqlstate == "40001": return "serialization_failure", sqlstate
-    if sqlstate == "55P03": return "lock_timeout", sqlstate
-    if sqlstate == "57014": return "statement_timeout", sqlstate
-    if sqlstate and sqlstate.startswith("08"): return "connection_failure", sqlstate
-    if sqlstate and sqlstate.startswith("23"): return "integrity_violation", sqlstate
-    names = {type(exc).__name__}
-    original = getattr(exc, "orig", None)
-    if original is not None: names.add(type(original).__name__)
-    if isinstance(exc, SQLAlchemyTimeoutError) or names & {"PoolTimeout", "TimeoutError"}:
-        return "pool_timeout", sqlstate
-    if names & {"OperationalError", "InterfaceError", "ConnectionError", "ConnectionResetError"}:
-        return "connection_failure", sqlstate
-    if isinstance(exc, IntegrityError): return "integrity_violation", sqlstate
-    if names & {"SerializationFailure"}: return "serialization_failure", sqlstate
-    if names & {"DeadlockDetected"}: return "deadlock", sqlstate
-    if names & {"LockNotAvailable"}: return "lock_timeout", sqlstate
-    return "unexpected_application_error", sqlstate
+    classification = db_diagnostics.classify_exception(exc)
+    return classification["error_category"], classification["sqlstate"]
 
 
 def record_ingestion_failure(exc: BaseException, stage: str, started_at: float,
@@ -94,14 +80,24 @@ def record_ingestion_failure(exc: BaseException, stage: str, started_at: float,
     category, sqlstate = classify_ingestion_error(exc)
     safe_stage = stage if stage in _INGESTION_STAGES else "batch_persistence"
     class_name = type(exc).__name__
+    details = db_diagnostics.classify_exception(exc)
     diagnostic = {"event": "telemetry_ingestion_failure", "stage": safe_stage,
         "category": category, "sqlstate": sqlstate,
         "exception_class": class_name if class_name in _SAFE_EXCEPTION_CLASSES else "Other",
+        "driver_exception_class": details["driver_exception_class"],
+        "failure_subtype": details["failure_subtype"],
+        "connection_invalidated": details["connection_invalidated"],
+        "retryable": details["retryable"],
         "duration_ms": round(max(0.0, (time.perf_counter() - started_at) * 1000), 3)}
     if isinstance(run_id, str) and _BENCHMARK_RUN_ID_RE.fullmatch(run_id):
         diagnostic["benchmark_run_id"] = run_id
     _ingest_logger.error(json.dumps(diagnostic, sort_keys=True, separators=(",", ":")))
-    return {"error_category": category, "failure_stage": safe_stage, "sqlstate": sqlstate}
+    if not db_diagnostics.failure_already_recorded(exc):
+        db_diagnostics.record_failure(safe_stage, exc, diagnostic["duration_ms"])
+    return {"error_category": category, "failure_stage": safe_stage, "sqlstate": sqlstate,
+        "exception_class": details["exception_class"], "driver_exception_class": details["driver_exception_class"],
+        "failure_subtype": details["failure_subtype"],
+        "connection_invalidated": details["connection_invalidated"], "retryable": details["retryable"]}
 
 
 def _benchmark_run_enter(run_id: str | None) -> str | None:
@@ -323,6 +319,11 @@ async def lifespan(_app):
     finally:
         await hub.stop()
         mqtt_ack_listener.stop()
+        # Dispose idle QueuePool connections at graceful shutdown so session-mode pooler
+        # backends are released rather than retained by a stopped API process.
+        engine.dispose()
+        db_diagnostics.write_pool_summary(engine, POOL_SIZE, MAX_OVERFLOW,
+            POOL_TIMEOUT_SECONDS, CONNECT_TIMEOUT_SECONDS)
 
 app = FastAPI(title="Industrial ERP Telemetry API", version="0.1.0",
               description="Monitoring API; physical PLC writes are intentionally unsupported.", lifespan=lifespan)
@@ -343,23 +344,123 @@ except json.JSONDecodeError as exc:
     raise RuntimeError("AUTHORIZED_GATEWAYS must be a JSON object") from exc
 
 async def authorize_gateway_identity(tenant_id: str, factory_id: str, gateway_id: str, token: str | None) -> bool:
-    if not token: return False
+    if not token:
+        db_diagnostics.emit_event("gateway_authorization", {"failure_stage": "gateway_authorization", "outcome": "missing_token"})
+        return False
     identity = f"{tenant_id}/{factory_id}/{gateway_id}"
     if APP_ENV in {"local", "demo", "test"}:
-        return hmac.compare_digest(str(AUTHORIZED_GATEWAYS.get(identity, "")), token)
+        authorized = hmac.compare_digest(str(AUTHORIZED_GATEWAYS.get(identity, "")), token)
+        db_diagnostics.emit_event("gateway_authorization", {"failure_stage": "gateway_authorization",
+            "outcome": "authorized" if authorized else "invalid_credentials"})
+        return authorized
     token_hash = hashlib.sha256(token.encode()).hexdigest()
+
+    def annotate_and_record(exc: BaseException, failure_stage: str, elapsed_ms: float) -> None:
+        db_diagnostics.record_failure(failure_stage, exc, elapsed_ms)
+        try:
+            setattr(exc, "_erp_db_diagnostic_recorded", True)
+            setattr(exc, "_erp_db_failure_stage", failure_stage)
+        except Exception:
+            pass
+
     def lookup() -> bool:
-        with SessionLocal() as db:
-            scope = db.execute(select(Gateway, Tenant, Factory)
-                .join(Tenant, Tenant.id == Gateway.tenant_id)
-                .join(Factory, (Factory.id == Gateway.factory_id) & (Factory.tenant_id == Tenant.id))
-                .where(Gateway.id == gateway_id, Gateway.tenant_id == tenant_id,
-                    Gateway.factory_id == factory_id, Gateway.revoked_at.is_(None))).first()
+        db = SessionLocal()
+        active_failure: BaseException | None = None
+        try:
+            before = db_diagnostics.counter_snapshot()
+            checkout_started = time.perf_counter()
+            try:
+                with db_diagnostics.stage("auth_pool_checkout"):
+                    db.connection()
+            except Exception as exc:
+                after = db_diagnostics.counter_snapshot()
+                stage_name = "auth_pool_checkout"
+                if after.get("invalidated_connection_count", 0) > before.get("invalidated_connection_count", 0):
+                    stage_name = "auth_pre_ping"
+                elif after.get("connection_attempt_count", 0) > before.get("connection_attempt_count", 0):
+                    stage_name = "auth_connection_open"
+                checkout_elapsed_ms = (time.perf_counter() - checkout_started) * 1000
+                db_diagnostics.record_timing("checkout_wait_ms", "auth_pool_checkout", checkout_elapsed_ms)
+                if stage_name == "auth_connection_open":
+                    db_diagnostics.record_timing("connection_establishment_ms", stage_name, checkout_elapsed_ms)
+                annotate_and_record(exc, stage_name, checkout_elapsed_ms)
+                raise
+            db_diagnostics.record_timing("checkout_wait_ms", "auth_pool_checkout",
+                (time.perf_counter() - checkout_started) * 1000)
+            after_checkout = db_diagnostics.counter_snapshot()
+            if after_checkout.get("invalidated_connection_count", 0) > before.get("invalidated_connection_count", 0):
+                db_diagnostics.emit_event("database_connection_recovered", {
+                    "failure_stage": "auth_pre_ping", "failure_subtype": "stale_connection_recovered",
+                    "connection_invalidated": True, "outcome": "recovered"})
+
+            query_started = time.perf_counter()
+            try:
+                with db_diagnostics.stage("auth_query"):
+                    scope = db.execute(select(Gateway, Tenant, Factory)
+                        .join(Tenant, Tenant.id == Gateway.tenant_id)
+                        .join(Factory, (Factory.id == Gateway.factory_id) & (Factory.tenant_id == Tenant.id))
+                        .where(Gateway.id == gateway_id, Gateway.tenant_id == tenant_id,
+                            Gateway.factory_id == factory_id, Gateway.revoked_at.is_(None))).first()
+            except Exception as exc:
+                annotate_and_record(exc, "auth_query", (time.perf_counter() - query_started) * 1000)
+                raise
+            finally:
+                db_diagnostics.record_timing("auth_query_ms", "auth_query",
+                    (time.perf_counter() - query_started) * 1000)
+
             if not scope:
-                return False
-            gateway, tenant, factory = scope
-            return bool(gateway.credential_hash and hmac.compare_digest(gateway.credential_hash, token_hash)
-                        and tenant.is_active and factory.tenant_id == tenant_id and factory.is_active)
+                outcome = "gateway_out_of_scope"
+                authorized = False
+            else:
+                gateway, tenant, factory = scope
+                credential_matches = bool(gateway.credential_hash and
+                    hmac.compare_digest(gateway.credential_hash, token_hash))
+                authorized = bool(credential_matches and tenant.is_active and
+                    factory.tenant_id == tenant_id and factory.is_active)
+                outcome = "authorized" if authorized else (
+                    "invalid_credentials" if not credential_matches else "gateway_out_of_scope")
+            db_diagnostics.emit_event("gateway_authorization", {"failure_stage": "gateway_authorization", "outcome": outcome})
+
+            rollback_started = time.perf_counter()
+            try:
+                with db_diagnostics.stage("auth_transaction_rollback"):
+                    db.rollback()
+            except Exception as exc:
+                annotate_and_record(exc, "auth_transaction_rollback", (time.perf_counter() - rollback_started) * 1000)
+                raise
+            finally:
+                db_diagnostics.record_timing("auth_rollback_ms", "auth_transaction_rollback",
+                    (time.perf_counter() - rollback_started) * 1000)
+            return authorized
+        except Exception as exc:
+            active_failure = exc
+            try:
+                if db.in_transaction():
+                    rollback_started = time.perf_counter()
+                    try:
+                        with db_diagnostics.stage("auth_transaction_rollback"):
+                            db.rollback()
+                    except Exception as rollback_exc:
+                        annotate_and_record(rollback_exc, "auth_transaction_rollback",
+                            (time.perf_counter() - rollback_started) * 1000)
+                    finally:
+                        db_diagnostics.record_timing("auth_rollback_ms", "auth_transaction_rollback",
+                            (time.perf_counter() - rollback_started) * 1000)
+            except Exception:
+                pass
+            raise
+        finally:
+            return_started = time.perf_counter()
+            try:
+                with db_diagnostics.stage("auth_connection_return"):
+                    db.close()
+            except Exception as exc:
+                annotate_and_record(exc, "auth_connection_return", (time.perf_counter() - return_started) * 1000)
+                if active_failure is None:
+                    raise
+            finally:
+                db_diagnostics.record_timing("auth_return_ms", "auth_connection_return",
+                    (time.perf_counter() - return_started) * 1000)
     return await asyncio.to_thread(lookup)
 
 async def authorize_gateway(payload: TelemetryIn, token: str | None) -> bool:
@@ -817,7 +918,8 @@ async def ingest_batch(payload: TelemetryBatch, x_gateway_token: str | None = He
         if retry_outcome is not None:
             category = retry_outcome.get("error_category")
             if category not in {"deadlock", "serialization_failure", "lock_timeout", "integrity_violation",
-                    "connection_failure", "statement_timeout", "pool_timeout", "unexpected_application_error",
+                    "connection_failure", "postgres_connection_limit", "statement_timeout", "pool_timeout",
+                    "database_authentication_failure", "database_operational_error", "unexpected_application_error",
                     "database_retry"}:
                 category = "database_retry"
             failure_stage = retry_outcome.get("failure_stage")
@@ -826,8 +928,16 @@ async def ingest_batch(payload: TelemetryBatch, x_gateway_token: str | None = He
             sqlstate = retry_outcome.get("sqlstate")
             if not isinstance(sqlstate, str) or not re.fullmatch(r"[0-9A-Z]{5}", sqlstate):
                 sqlstate = None
-            raise HTTPException(status_code=500, detail={"message": "Telemetry ingestion failed",
+            retryable = retry_outcome.get("retryable") if isinstance(retry_outcome.get("retryable"), bool) else None
+            status_code = 503 if category in {"connection_failure", "pool_timeout", "postgres_connection_limit",
+                "database_authentication_failure", "database_operational_error"} else 500
+            raise HTTPException(status_code=status_code, detail={"message": "Telemetry ingestion failed",
                 "error_category": category, "failure_stage": failure_stage, "sqlstate": sqlstate,
+                "exception_class": retry_outcome.get("exception_class"),
+                "driver_exception_class": retry_outcome.get("driver_exception_class"),
+                "failure_subtype": retry_outcome.get("failure_subtype"),
+                "connection_invalidated": retry_outcome.get("connection_invalidated") is True,
+                "retryable": retryable,
                 "duration_ms": round(max(0.0, (time.perf_counter() - request_started) * 1000), 3)})
         inserted_ids = {r["message_id"] for r in outcomes if r["accepted"] and r["status"] == "inserted"}
         inserted_messages = [m.model_dump(mode="json") for m in payload.messages if str(m.message_id) in inserted_ids]
@@ -843,10 +953,19 @@ async def ingest_batch(payload: TelemetryBatch, x_gateway_token: str | None = He
     except HTTPException:
         raise
     except Exception as exc:
-        diagnostic = record_ingestion_failure(exc, stage, request_started, run_id)
-        raise HTTPException(status_code=500, detail={"message": "Telemetry ingestion failed",
+        failure_stage = getattr(exc, "_erp_db_failure_stage", stage)
+        if failure_stage not in _INGESTION_STAGES:
+            failure_stage = stage
+        diagnostic = record_ingestion_failure(exc, failure_stage, request_started, run_id)
+        details = db_diagnostics.classify_exception(exc)
+        status_code = 503 if details["error_category"] in {
+            "connection_failure", "pool_timeout", "database_authentication_failure", "database_operational_error",
+            "postgres_connection_limit"} else 500
+        raise HTTPException(status_code=status_code, detail={"message": "Telemetry ingestion failed",
             "error_category": diagnostic["error_category"], "failure_stage": diagnostic["failure_stage"],
-            "sqlstate": diagnostic["sqlstate"],
+            "sqlstate": diagnostic["sqlstate"], "failure_subtype": details["failure_subtype"],
+            "exception_class": details["exception_class"], "driver_exception_class": details["driver_exception_class"],
+            "connection_invalidated": details["connection_invalidated"], "retryable": details["retryable"],
             "duration_ms": round(max(0.0, (time.perf_counter() - request_started) * 1000), 3)}) from None
     finally:
         _ingest_sql_stats.reset(context_token)
