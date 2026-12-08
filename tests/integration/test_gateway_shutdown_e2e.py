@@ -115,7 +115,8 @@ def local_ingest_server(pg_shutdown_schema):
         thread.join(timeout=5)
 
 
-def _config(path: Path, sqlite_path: Path, endpoint: str, base_url: str, drain: float) -> None:
+def _config(path: Path, sqlite_path: Path, endpoint: str, base_url: str, drain: float,
+            disconnect_timeout: float = 4.0) -> None:
     machines = [{"machine_id": mid, "tags": [
         {"name": "temperature_actual", "node_id": f"ns=2;s={mid}.temperature_actual"},
         {"name": "machine_state", "node_id": f"ns=2;s={mid}.machine_state"},
@@ -133,6 +134,8 @@ def _config(path: Path, sqlite_path: Path, endpoint: str, base_url: str, drain: 
         "heartbeat_interval_seconds": 30, "metrics_interval_seconds": 30,
         "reconnect_delay_seconds": 0.1, "reconnect_max_seconds": 1,
         "sqlite_path": str(sqlite_path), "e2e_audit_enabled": True,
+        "opcua_disconnect_timeout_seconds": disconnect_timeout,
+        "shutdown_collector_timeout_seconds": 12,
         "shutdown_drain_timeout_seconds": drain,
         "shutdown_status_path": str(sqlite_path.with_suffix(".shutdown.json")),
         "machines": machines,
@@ -141,10 +144,23 @@ def _config(path: Path, sqlite_path: Path, endpoint: str, base_url: str, drain: 
     path.chmod(0o600)
 
 
-def _start_gateway(config_path: Path) -> subprocess.Popen:
-    env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(ROOT),
+def _start_gateway(config_path: Path, disconnect_delay: float = 0.0) -> subprocess.Popen:
+    patch_dir = config_path.parent / "subprocess-patches"
+    if disconnect_delay > 0:
+        patch_dir.mkdir(exist_ok=True)
+        (patch_dir / "sitecustomize.py").write_text(
+            "import asyncio, os\\n"
+            "from asyncua import Client\\n"
+            "_disconnect = Client.disconnect\\n"
+            "async def _delayed_disconnect(self):\\n"
+            "    await asyncio.sleep(float(os.environ['ERPSON_TEST_DISCONNECT_DELAY']))\\n"
+            "    await _disconnect(self)\\n"
+            "Client.disconnect = _delayed_disconnect\\n", encoding="utf-8")
+    pythonpath = os.pathsep.join(([str(patch_dir)] if disconnect_delay > 0 else []) + [str(ROOT)])
+    env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": pythonpath,
            "APP_ENV": "cloud_test", "PYTHONUNBUFFERED": "1",
-           "GATEWAY_TOKEN": TOKEN, "GATEWAY_LOG_LEVEL": "CRITICAL"}
+           "GATEWAY_TOKEN": TOKEN, "GATEWAY_LOG_LEVEL": "CRITICAL",
+           "ERPSON_TEST_DISCONNECT_DELAY": str(disconnect_delay)}
     return subprocess.Popen([sys.executable, str(ROOT / "gateway/core.py"), "--config", str(config_path)],
                             cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -177,6 +193,18 @@ def _live_sqlite_count(path: Path, query: str, params: tuple = ()) -> int:
         return 0
 
 
+def _assert_shutdown_stages(status: dict) -> None:
+    stages = status.get("shutdown_stages", {})
+    required = (
+        "signal_received", "collector_stopped", "drain_started", "drain_finished",
+        "sender_workers_stopped", "heartbeat_stopped", "opcua_disconnected",
+        "http_client_closed", "sqlite_closed", "main_coroutine_finished",
+        "asyncio_run_shutdown_started", "default_executor_shutdown", "process_exited",
+    )
+    assert all(stages.get(name, {}).get("completed") is True for name in required), stages
+    assert all(isinstance(stages[name].get("elapsed_seconds"), (int, float)) for name in required)
+
+
 def _persisted_ids(pg_shutdown_schema, ids: set[str]):
     from backend.app.models import Telemetry, TelemetryIngestionReceipt
     Session = pg_shutdown_schema["session"]
@@ -188,7 +216,8 @@ def _persisted_ids(pg_shutdown_schema, ids: set[str]):
 
 
 async def _run_simulated_gateway(tmp_path: Path, server, stop_during_generation=False,
-                                 target_messages=9, timeout=12, drain=5):
+                                 target_messages=9, timeout=12, drain=5,
+                                 disconnect_delay=0.0, disconnect_timeout=4.0):
     from simulator.server import FactorySimulator
     tmp_path.mkdir(parents=True, exist_ok=True)
     from gateway.core import StoreAndForward
@@ -212,11 +241,11 @@ async def _run_simulated_gateway(tmp_path: Path, server, stop_during_generation=
     ticker = asyncio.create_task(tick())
     sqlite_path = tmp_path / "gateway.sqlite3"
     config_path = tmp_path / "gateway.json"
-    _config(config_path, sqlite_path, endpoint, server.url, drain)
+    _config(config_path, sqlite_path, endpoint, server.url, drain, disconnect_timeout)
     with server.lock:
         server.request_count = 0
         server.request_started.clear()
-    proc = _start_gateway(config_path)
+    proc = _start_gateway(config_path, disconnect_delay=disconnect_delay)
     in_flight_before_shutdown = None
     try:
         assert await _wait_for_async(lambda: proc.poll() is not None or
@@ -258,6 +287,11 @@ async def _run_simulated_gateway(tmp_path: Path, server, stop_during_generation=
     metrics, queued_ids, audit = _queue(sqlite_path)
     status_path = sqlite_path.with_suffix(".shutdown.json")
     status = json.loads(status_path.read_text()) if status_path.is_file() else {}
+    status.setdefault("shutdown_stages", {})["process_exited"] = {
+        "completed": proc.poll() is not None,
+        "elapsed_seconds": status.get("shutdown_duration_seconds"),
+        "duration_seconds": 0.0,
+    }
     status["in_flight_before_shutdown"] = in_flight_before_shutdown
     return proc.returncode, metrics, queued_ids, audit, status, sqlite_path, config_path
 
@@ -268,6 +302,7 @@ def test_real_opcua_gateway_graceful_and_inflight_shutdown(pg_shutdown_schema, l
         exit_code, metrics, queued, audit, status, sqlite_path, config = await _run_simulated_gateway(
             tmp_path / "normal", local_ingest_server, target_messages=9)
         assert exit_code == 0 and status["shutdown_reason"] == "signal_sigterm"
+        _assert_shutdown_stages(status)
         assert metrics["pending"] == metrics["error_queue"] == metrics["blocked_pending"] == metrics["in_flight"] == 0
         assert queued == set()
         assert audit["generated_ids"] == audit["acknowledged_ids"]
@@ -356,5 +391,18 @@ def test_connection_loss_preserves_sqlite_rows_restart_recovers_and_duplicate_is
         assert audit3["generated_ids"] == audit3["acknowledged_ids"]
         telemetry3, receipts3 = _persisted_ids(pg_shutdown_schema, audit3["generated_ids"])
         assert telemetry3 == receipts3 == audit3["generated_ids"]
+
+        # Force a real Gateway subprocess disconnect to exceed its configured short deadline.
+        # The UA client must take its bounded socket-close fallback, then continue normal drain.
+        code4, metrics4, queued4, audit4, status4, _, _ = await _run_simulated_gateway(
+            tmp_path / "delayed-disconnect", local_ingest_server, target_messages=9,
+            timeout=12, drain=5, disconnect_delay=0.7, disconnect_timeout=0.2)
+        assert code4 == 0 and not queued4 and metrics4["pending"] == 0
+        assert status4["opcua_disconnect_fallback"] is True
+        assert status4["shutdown_stages"]["opcua_disconnected"]["completed"] is True
+        _assert_shutdown_stages(status4)
+        assert audit4["generated_ids"] == audit4["acknowledged_ids"]
+        telemetry4, receipts4 = _persisted_ids(pg_shutdown_schema, audit4["generated_ids"])
+        assert telemetry4 == receipts4 == audit4["generated_ids"]
 
     asyncio.run(scenario())

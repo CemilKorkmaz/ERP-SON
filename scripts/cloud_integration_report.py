@@ -14,9 +14,16 @@ BENCH_KEYS = (
 )
 AUTH_KEYS = ("test", "project_ref", "duration_seconds", "login", "tenant_isolation", "http_statuses", "passed", "failure")
 BROWSER_KEYS = ("test", "project_ref", "duration_seconds", "stage", "error_category", "browser_started", "auth_form_rendered", "login_succeeded", "dashboard_rendered", "passed", "secrets_written")
+SHUTDOWN_STAGE_KEYS = (
+    "signal_received", "collector_stopped", "drain_started", "drain_finished",
+    "sender_workers_stopped", "heartbeat_stopped", "opcua_disconnected", "http_client_closed",
+    "sqlite_closed", "main_coroutine_finished", "asyncio_run_shutdown_started",
+    "default_executor_shutdown", "process_exited",
+)
 E2E_KEYS = ("test", "project_ref", "duration_seconds", "simulator_started", "gateway_started",
     "fastapi_ready", "gateway_process_exit_zero", "gateway_exit_code", "shutdown_reason",
-    "shutdown_duration_seconds", "queue_drain_duration_seconds", "total_generated_messages",
+    "shutdown_duration_seconds", "queue_drain_duration_seconds", "shutdown_parent_budget_seconds",
+    "shutdown_stages", "shutdown_failure_stage", "opcua_disconnect_fallback", "total_generated_messages",
     "unique_telemetry_ids", "unique_receipt_ids", "acknowledged_messages", "pending_messages",
     "in_flight_messages", "in_flight_messages_at_shutdown", "retry_count", "duplicate_count", "duplicate_enqueue_count",
     "lost_unaccounted_messages", "telemetry_count", "receipt_count", "machine_count",
@@ -24,6 +31,20 @@ E2E_KEYS = ("test", "project_ref", "duration_seconds", "simulator_started", "gat
     "gateway_sqlite_error_queue_end", "gateway_sqlite_blocked_end", "opcua_to_db_persist_ms_p50",
     "opcua_to_db_persist_ms_p95", "cleanup_attempted", "cleanup_succeeded", "e2e_passed",
     "failed_conditions", "passed", "failure")
+
+
+def sanitize_shutdown_stages(raw):
+    raw = raw if isinstance(raw, dict) else {}
+    stages = {}
+    for name in SHUTDOWN_STAGE_KEYS:
+        value = raw.get(name, {})
+        value = value if isinstance(value, dict) else {}
+        item = {"completed": value.get("completed") is True}
+        for key in ("elapsed_seconds", "duration_seconds"):
+            number = value.get(key)
+            item[key] = number if isinstance(number, (int, float)) and not isinstance(number, bool) else None
+        stages[name] = item
+    return stages
 
 
 def load(path):
@@ -56,6 +77,10 @@ def main():
     sanitized_auth = {key: auth[key] for key in AUTH_KEYS if auth and key in auth}
     sanitized_browser = {key: browser[key] for key in BROWSER_KEYS if browser and key in browser}
     sanitized_e2e = {key: opcua_e2e[key] for key in E2E_KEYS if opcua_e2e and key in opcua_e2e}
+    if opcua_e2e is not None:
+        sanitized_e2e["shutdown_stages"] = sanitize_shutdown_stages(opcua_e2e.get("shutdown_stages"))
+        failure_stage = opcua_e2e.get("shutdown_failure_stage")
+        sanitized_e2e["shutdown_failure_stage"] = failure_stage if failure_stage in SHUTDOWN_STAGE_KEYS else None
     run_tested = benchmark is not None
     auth_tested = auth is not None
     browser_tested = browser is not None
@@ -95,7 +120,7 @@ def main():
     if browser_tested and not browser.get("passed"): failed_tests.append("playwright_browser_smoke")
     durations = [float(item.get("duration_seconds", 0)) for item in (benchmark, auth, browser, opcua_e2e) if item]
     ack = benchmark.get("api_ack_ms", {}) if run_tested else {}
-    e2e_ack = opcua_e2e if e2e_tested else {}
+    e2e_ack = sanitized_e2e if e2e_tested else {}
     workflow_elapsed = None
     if args.started_at_file and Path(args.started_at_file).is_file():
         try: workflow_elapsed = max(0, round(time.time() - float(Path(args.started_at_file).read_text().strip()), 3))
@@ -114,6 +139,10 @@ def main():
         "shutdown_reason": e2e_ack.get("shutdown_reason") if e2e_tested else None,
         "shutdown_duration_seconds": e2e_ack.get("shutdown_duration_seconds") if e2e_tested else None,
         "queue_drain_duration_seconds": e2e_ack.get("queue_drain_duration_seconds") if e2e_tested else None,
+        "shutdown_parent_budget_seconds": e2e_ack.get("shutdown_parent_budget_seconds") if e2e_tested else None,
+        "shutdown_stages": e2e_ack.get("shutdown_stages") if e2e_tested else None,
+        "shutdown_failure_stage": e2e_ack.get("shutdown_failure_stage") if e2e_tested else None,
+        "opcua_disconnect_fallback": e2e_ack.get("opcua_disconnect_fallback") if e2e_tested else None,
         "starting_queue_count": e2e_ack.get("gateway_sqlite_queue_start") if e2e_tested else None,
         "ending_queue_count": e2e_ack.get("gateway_sqlite_queue_end") if e2e_tested else None,
         "throughput_messages_per_second": benchmark.get("normal_message_rate") if run_tested else None,
@@ -195,6 +224,8 @@ def main():
                  f"- Pending / in-flight-at-shutdown / ending in-flight / retries / duplicate ACKs / unaccounted: {sanitized_e2e.get('pending_messages')} / {sanitized_e2e.get('in_flight_messages_at_shutdown')} / {sanitized_e2e.get('in_flight_messages')} / {sanitized_e2e.get('retry_count')} / {sanitized_e2e.get('duplicate_count')} / {sanitized_e2e.get('lost_unaccounted_messages')}",
                  f"- ID integrity / SQLite ending pending / error queue / blocked: {sanitized_e2e.get('message_id_integrity')} / {sanitized_e2e.get('gateway_sqlite_queue_end')} / {sanitized_e2e.get('gateway_sqlite_error_queue_end')} / {sanitized_e2e.get('gateway_sqlite_blocked_end')}",
                  f"- Gateway exit / shutdown / drain seconds: {sanitized_e2e.get('gateway_exit_code')} / {sanitized_e2e.get('shutdown_reason')} / {sanitized_e2e.get('shutdown_duration_seconds')} / {sanitized_e2e.get('queue_drain_duration_seconds')}",
+                 f"- Shutdown last incomplete stage: {sanitized_e2e.get('shutdown_failure_stage') or 'none reported'}; OPC UA socket fallback: {sanitized_e2e.get('opcua_disconnect_fallback')}",
+                 f"- Shutdown stage timings (safe stage names / numeric data): {json.dumps(sanitized_e2e.get('shutdown_stages'), sort_keys=True, separators=(',', ':'))}",
                  f"- E2E / scoped cleanup: {sanitized_e2e.get('e2e_passed')} / {sanitized_e2e.get('cleanup_succeeded')} (separate results)",
                  f"- Failed conditions: {', '.join(sanitized_e2e.get('failed_conditions') or []) or 'none'}",
                  f"- OPC UA gateway timestamp to Supabase persistence p50/p95 (not HTTP ACK round-trip): {sanitized_e2e.get('opcua_to_db_persist_ms_p50')} / {sanitized_e2e.get('opcua_to_db_persist_ms_p95')} ms",
