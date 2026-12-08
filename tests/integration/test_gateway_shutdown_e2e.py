@@ -341,8 +341,11 @@ def test_connection_loss_preserves_sqlite_rows_restart_recovers_and_duplicate_is
         local_ingest_server.unavailable = True
         code, metrics, queued, audit, status, sqlite_path, config_path = await _run_simulated_gateway(
             tmp_path / "recover", local_ingest_server, target_messages=9, timeout=12, drain=1)
-        assert code == 0, status
-        assert status["drain_timed_out"] is True, status
+        if code != 0 or status.get("drain_timed_out") is not True:
+            raise AssertionError(
+                "connection-loss shutdown diagnostic: "
+                f"exit={code}; pending={metrics.get('pending')}; status={status}"
+            )
         assert metrics["pending"] > 0 and queued
         assert audit["generated_ids"] >= queued
         persisted, receipts = _persisted_ids(pg_shutdown_schema, audit["generated_ids"])
