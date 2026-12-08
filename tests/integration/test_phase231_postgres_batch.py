@@ -718,7 +718,8 @@ def test_postgresql_http_burst_600_with_bounded_pool_and_worker_profiles(pg_sche
                 responses = list(executor.map(send, chunks))
             assert len(responses) == 12
             assert all(response.status_code == 200 for response in responses), [
-                response.json() for response in responses if response.status_code != 200]
+                {"status": response.status_code, "detail": response.text[:500]}
+                for response in responses if response.status_code != 200]
             response_rows = [item for response in responses for item in response.json()["results"]]
             assert len(response_rows) == 600
             assert all(item["accepted"] for item in response_rows)
