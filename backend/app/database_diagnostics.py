@@ -107,6 +107,14 @@ def safe_sqlstate(exc: BaseException | None) -> str | None:
         if current is None or id(current) in seen:
             break
         seen.add(id(current))
+        # libpq can surface a connection-startup FATAL as OperationalError without
+        # attaching its structured SQLSTATE. Inspect only in-process and normalize
+        # the known PostgreSQL role-limit message to its fixed code; never serialize text.
+        try:
+            if "too many connections for role" in str(current).lower():
+                return "53300"
+        except Exception:
+            pass
         original = getattr(current, "orig", None)
         for candidate in (current, original, getattr(original, "diag", None)):
             if candidate is None:

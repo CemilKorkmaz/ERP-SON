@@ -49,6 +49,15 @@ def test_postgres_connection_limit_is_classified_and_not_retried():
     assert result["retryable"] is False
     assert "private server text" not in json.dumps(result)
 
+    # Startup failures can arrive from libpq as OperationalError without structured
+    # SQLSTATE fields; normalize only the fixed PostgreSQL role-limit phrase.
+    startup_limit = OperationalError("CONNECT", {}, Exception("FATAL: too many connections for role \\\"erp_cloud_ci_runtime\\\""))
+    startup_result = diagnostics.classify_exception(startup_limit)
+    assert startup_result["sqlstate"] == "53300"
+    assert startup_result["error_category"] == "postgres_connection_limit"
+    assert startup_result["retryable"] is False
+    assert "erp_cloud_ci_runtime" not in json.dumps(startup_result)
+
 
 def test_pool_timeout_tls_and_postgres_authentication_are_distinct():
     pool_timeout = SQLAlchemyTimeoutError("pool secret")
