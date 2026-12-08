@@ -14,7 +14,7 @@ BENCH_KEYS = (
     "missing_ack_occurrences", "missing_ack_ids_count", "failure_categories", "normal_message_rate",
     "normal_acknowledged_rate", "capacity_burst_messages_per_second", "burst_generated_rate_per_second",
     "burst_elapsed_seconds", "normal", "burst", "api_ack_ms", "burst_api_ack_ms",
-    "source_to_api_ack_ms", "server_persistence_ms", "burst_server_persistence_ms",
+    "source_to_api_ack_ms", "burst_source_to_api_ack_ms", "server_persistence_ms", "burst_server_persistence_ms",
     "sql_statement_calls_per_batch", "burst_sql_statement_calls_per_batch", "database_pool_acquisition_ms",
     "burst_database_pool_acquisition_ms", "authentication_ms", "burst_authentication_ms",
     "transaction_execution_ms", "burst_transaction_execution_ms", "commit_ms", "burst_commit_ms",
@@ -28,21 +28,35 @@ BENCH_KEYS = (
     "database_reconciliation_error_category", "message_id_integrity", "cleanup_succeeded",
     "cleanup_error_category", "run_error", "batches_submitted", "batches_successfully_acknowledged",
     "gateway_sqlite_queue", "history_backlog_test", "browser_render_latency", "note",
-    "burst_batches_submitted", "burst_batch_size", "burst_workers",
+    "burst_batches_submitted", "burst_batch_size", "burst_workers", "normal_delivery_window_seconds",
+    "normal_queue_capacity_batches", "normal_queue_peak_batches", "normal_queue_depth_at_window_end",
+    "normal_ending_queue_batches", "normal_in_flight_at_window_end", "normal_producer_backpressure_ticks",
+    "normal_queue_full_events", "normal_unattempted_batch_count", "normal_final_drain_seconds",
+    "normal_drain_deadline_exceeded", "server_transactions_settled", "server_settlement_available",
+    "server_settlement_error_category", "server_settlement_wait_ms", "server_requests_started",
+    "server_requests_completed", "server_requests_active", "server_failure_categories",
 )
 BENCH_SUMMARY_KEYS = ("count", "p50", "p95", "p99", "max")
 LANE_KEYS = ("generated", "attempted", "acknowledged", "inserted_acknowledgements",
     "idempotent_duplicate_acks", "rejected", "unresolved_http_errors", "retry_count",
     "failed_attempt_count", "throughput_generated_per_second", "throughput_acknowledged_per_second",
-    "api_ack_ms", "request_response_ms", "batch_completion_ms", "retry_scheduling_delay_ms", "database_metrics")
-DB_METRIC_KEYS = ("sql_statements_per_batch", "server_persistence_ms", "database_execute_ms",
-    "database_transaction_ms", "database_pool_acquisition_ms", "authentication_ms",
-    "transaction_execution_ms", "commit_ms", "advisory_lock_wait_ms", "snapshot_lock_wait_ms")
+    "api_ack_ms", "request_response_ms", "batch_completion_ms", "retry_scheduling_delay_ms", "database_metrics",
+    "queue_wait_ms", "generation_schedule_delay_ms", "source_to_api_ack_ms", "server_failure_categories",
+    "generation_window_seconds", "delivery_window_seconds", "queue_capacity_batches", "queue_peak_batches",
+    "queue_depth_at_window_end", "queue_ending_batches", "in_flight_at_window_end",
+    "producer_backpressure_ticks", "queue_full_events", "unattempted_batch_count", "final_drain_seconds",
+    "drain_deadline_exceeded")
+DB_METRIC_KEYS = ("sql_statements_per_batch", "authentication_sql_statements", "ingestion_sql_statements",
+    "server_persistence_ms", "database_execute_ms", "database_transaction_ms",
+    "database_pool_acquisition_ms", "authentication_ms",
+    "transaction_execution_ms", "commit_ms", "advisory_lock_wait_ms", "advisory_lock_query_ms",
+    "advisory_lock_round_trip_ms", "snapshot_lock_wait_ms")
 SAFE_EXCEPTION_NAMES = {"ReadError", "ReadTimeout", "WriteError", "WriteTimeout", "ConnectError",
     "ConnectTimeout", "PoolTimeout", "RemoteProtocolError", "ProtocolError", "TimeoutException",
     "IntegrityError", "OperationalError", "ProgrammingError", "DatabaseError", "HTTPStatusError",
     "ValueError", "RuntimeError", "ReadError", "worker_result_missing", "worker_exception",
-    "missing_ack", "application_rejected"}
+    "missing_ack", "application_rejected", "server_settlement_timeout", "settlement_endpoint_unavailable",
+    "server_transactions_unsettled", "client_responses_complete"}
 AUTH_KEYS = ("test", "project_ref", "duration_seconds", "login", "tenant_isolation", "http_statuses", "passed", "failure")
 BROWSER_KEYS = ("test", "project_ref", "duration_seconds", "stage", "error_category", "browser_started", "auth_form_rendered", "login_succeeded", "dashboard_rendered", "passed", "secrets_written")
 SHUTDOWN_STAGE_KEYS = (
@@ -85,7 +99,11 @@ def sanitize_category_counts(raw, status_codes=False):
                 "database_retry", "idempotency_conflict", "identity_mismatch", "source_not_allowed",
                 "invalid_payload", "validation_rejected", "http_400", "http_401", "http_403",
                 "http_404", "http_408", "http_409", "http_413", "http_425", "http_429",
-                "http_422", "http_500", "http_502", "http_503", "http_504", "http_505"}:
+                "http_422", "http_500", "http_502", "http_503", "http_504", "http_505",
+                "deadlock", "serialization_failure", "lock_timeout", "integrity_violation",
+                "connection_failure", "statement_timeout", "unexpected_application_error",
+                "pool_timeout", "database_timeout", "settlement_endpoint_unavailable",
+                "server_settlement_timeout", "server_transactions_unsettled", "client_responses_complete"}:
             key = str(name)
         else:
             key = "other"
@@ -103,13 +121,19 @@ def sanitize_retry_delays(raw):
 
 def sanitize_lane(raw):
     raw = raw if isinstance(raw, dict) else {}
-    lane = {key: _safe_number(raw.get(key)) for key in LANE_KEYS
-            if key not in {"api_ack_ms", "request_response_ms", "batch_completion_ms",
-                           "retry_scheduling_delay_ms", "database_metrics"}}
+    nested = {"api_ack_ms", "request_response_ms", "batch_completion_ms", "retry_scheduling_delay_ms",
+        "database_metrics", "queue_wait_ms", "generation_schedule_delay_ms", "source_to_api_ack_ms",
+        "server_failure_categories", "drain_deadline_exceeded"}
+    lane = {key: _safe_number(raw.get(key)) for key in LANE_KEYS if key not in nested}
+    lane["drain_deadline_exceeded"] = raw.get("drain_deadline_exceeded") is True
     lane.update({"api_ack_ms": sanitize_metric_summary(raw.get("api_ack_ms")),
         "request_response_ms": sanitize_metric_summary(raw.get("request_response_ms")),
         "batch_completion_ms": sanitize_metric_summary(raw.get("batch_completion_ms")),
-        "retry_scheduling_delay_ms": sanitize_retry_delays(raw.get("retry_scheduling_delay_ms"))})
+        "retry_scheduling_delay_ms": sanitize_retry_delays(raw.get("retry_scheduling_delay_ms")),
+        "queue_wait_ms": sanitize_metric_summary(raw.get("queue_wait_ms")),
+        "generation_schedule_delay_ms": sanitize_metric_summary(raw.get("generation_schedule_delay_ms")),
+        "source_to_api_ack_ms": sanitize_metric_summary(raw.get("source_to_api_ack_ms")),
+        "server_failure_categories": sanitize_category_counts(raw.get("server_failure_categories"))})
     raw_db = raw.get("database_metrics") if isinstance(raw.get("database_metrics"), dict) else {}
     lane["database_metrics"] = {key: sanitize_metric_summary(raw_db.get(key)) for key in DB_METRIC_KEYS}
     return lane
@@ -125,6 +149,7 @@ def sanitize_benchmark(raw):
         "transaction_execution_ms", "burst_transaction_execution_ms", "commit_ms", "burst_commit_ms",
         "batch_response_ms", "burst_batch_response_ms", "retry_scheduling_delay_ms",
         "normal_sample_delay_ms", "normal_sample_interval_ms", "transport_error_categories",
+        "server_failure_categories",
         "http_status_error_attempts", "failure_categories", "database_reconciliation_error_category",
         "cleanup_error_category", "run_error", "gateway_sqlite_queue", "note",
         "history_backlog_test", "browser_render_latency"}
@@ -140,8 +165,14 @@ def sanitize_benchmark(raw):
         "acknowledged_ids_count", "persisted_telemetry_ids_count", "persisted_receipt_ids_count",
         "persisted_but_ack_missing_ids_count", "acknowledged_but_not_persisted_ids_count", "unsent_ids_count",
         "confirmed_missing_ids_count", "unknown_unverified_ids_count", "batches_submitted",
-        "batches_successfully_acknowledged", "burst_batches_submitted", "burst_batch_size", "burst_workers"}
-    bool_keys = {"database_reconciliation_available", "message_id_integrity", "cleanup_succeeded"}
+        "batches_successfully_acknowledged", "burst_batches_submitted", "burst_batch_size", "burst_workers",
+        "normal_queue_capacity_batches", "normal_queue_peak_batches", "normal_queue_depth_at_window_end",
+        "normal_ending_queue_batches", "normal_in_flight_at_window_end", "normal_producer_backpressure_ticks",
+        "normal_queue_full_events", "normal_unattempted_batch_count", "server_settlement_wait_ms",
+        "server_requests_started", "server_requests_completed", "server_requests_active",
+        "normal_delivery_window_seconds", "normal_final_drain_seconds"}
+    bool_keys = {"database_reconciliation_available", "message_id_integrity", "cleanup_succeeded",
+        "normal_drain_deadline_exceeded", "server_transactions_settled", "server_settlement_available"}
     clean = {}
     for key in BENCH_KEYS:
         if key not in raw or key in nested_keys:
@@ -164,6 +195,7 @@ def sanitize_benchmark(raw):
                 "burst_server_persistence_ms", "sql_statement_calls_per_batch",
                 "burst_sql_statement_calls_per_batch", "database_pool_acquisition_ms",
                 "burst_database_pool_acquisition_ms", "authentication_ms", "burst_authentication_ms",
+                "burst_source_to_api_ack_ms",
                 "transaction_execution_ms", "burst_transaction_execution_ms", "commit_ms",
                 "burst_commit_ms", "batch_response_ms", "burst_batch_response_ms",
                 "normal_sample_delay_ms", "normal_sample_interval_ms"):
@@ -172,6 +204,8 @@ def sanitize_benchmark(raw):
         clean["retry_scheduling_delay_ms"] = sanitize_retry_delays(raw.get("retry_scheduling_delay_ms"))
     if "transport_error_categories" in raw:
         clean["transport_error_categories"] = sanitize_category_counts(raw.get("transport_error_categories"))
+    if "server_failure_categories" in raw:
+        clean["server_failure_categories"] = sanitize_category_counts(raw.get("server_failure_categories"))
     if "http_status_error_attempts" in raw:
         clean["http_status_error_attempts"] = sanitize_category_counts(raw.get("http_status_error_attempts"), True)
     if "failure_categories" in raw:
@@ -180,7 +214,8 @@ def sanitize_benchmark(raw):
         queue = raw.get("gateway_sqlite_queue") if isinstance(raw.get("gateway_sqlite_queue"), dict) else {}
         clean["gateway_sqlite_queue"] = {"before": _safe_number(queue.get("before")),
             "after": _safe_number(queue.get("after")), "touched": queue.get("touched") is True}
-    for key in ("database_reconciliation_error_category", "cleanup_error_category", "run_error"):
+    for key in ("database_reconciliation_error_category", "cleanup_error_category", "run_error",
+                "server_settlement_error_category"):
         if key in raw:
             value = raw.get(key)
             clean[key] = value if isinstance(value, str) and value in SAFE_EXCEPTION_NAMES else ("other" if value else None)
@@ -214,7 +249,11 @@ def load(path):
 def benchmark_acceptance_passed(data):
     if not isinstance(data, dict):
         return False
-    return (data.get("message_id_integrity") is True and data.get("cleanup_succeeded") is True
+    return (data.get("diagnostic_only") is not True
+        and data.get("server_transactions_settled") is True
+        and data.get("normal_drain_deadline_exceeded") is False
+        and data.get("normal_ending_queue_batches") == 0
+        and data.get("message_id_integrity") is True and data.get("cleanup_succeeded") is True
         and data.get("database_reconciliation_available") is True
         and data.get("normal_window_duration_seconds", 0) >= 600
         and data.get("normal_sampling_seconds") == 2
@@ -347,11 +386,34 @@ def main():
         "burst_commit_ms_p95": benchmark_report.get("burst_commit_ms", {}).get("p95") if run_tested else None,
         "normal_sampling_delay_ms_p95": benchmark_report.get("normal_sample_delay_ms", {}).get("p95") if run_tested else None,
         "normal_delayed_sample_count": benchmark_report.get("missed_or_delayed_sample_count") if run_tested else None,
+        "normal_generation_window_seconds": benchmark_report.get("normal_window_duration_seconds") if run_tested else None,
+        "normal_delivery_window_seconds": benchmark_report.get("normal_delivery_window_seconds") if run_tested else None,
+        "normal_queue_peak_batches": benchmark_report.get("normal_queue_peak_batches") if run_tested else None,
+        "normal_queue_depth_at_window_end": benchmark_report.get("normal_queue_depth_at_window_end") if run_tested else None,
+        "normal_ending_queue_batches": benchmark_report.get("normal_ending_queue_batches") if run_tested else None,
+        "normal_backpressure_ticks": benchmark_report.get("normal_producer_backpressure_ticks") if run_tested else None,
+        "normal_unattempted_batch_count": benchmark_report.get("normal_unattempted_batch_count") if run_tested else None,
+        "normal_final_drain_seconds": benchmark_report.get("normal_final_drain_seconds") if run_tested else None,
+        "normal_source_to_ack_ms_p95": benchmark_report.get("source_to_api_ack_ms", {}).get("p95") if run_tested else None,
+        "burst_source_to_ack_ms_p95": benchmark_report.get("burst_source_to_api_ack_ms", {}).get("p95") if run_tested else None,
+        "server_transactions_settled": benchmark_report.get("server_transactions_settled") if run_tested else None,
+        "server_settlement_wait_ms": benchmark_report.get("server_settlement_wait_ms") if run_tested else None,
+        "server_failure_categories": benchmark_report.get("server_failure_categories") if run_tested else None,
         "opcua_to_db_persist_latency_ms_p50": e2e_ack.get("opcua_to_db_persist_ms_p50") if e2e_tested else None,
         "opcua_to_db_persist_latency_ms_p95": e2e_ack.get("opcua_to_db_persist_ms_p95") if e2e_tested else None,
         "estimated_lost_message_count": (
-            benchmark_report.get("confirmed_missing_ids_count") if run_tested and benchmark_report.get("database_reconciliation_available") is True
+            benchmark_report.get("confirmed_missing_ids_count")
+            if run_tested and benchmark_report.get("database_reconciliation_available") is True
+            and benchmark_report.get("unknown_unverified_ids_count") == 0
+            and benchmark_report.get("unsent_ids_count") == 0
+            and benchmark_report.get("server_transactions_settled") is True
             else (None if run_tested else (e2e_ack.get("lost_unaccounted_messages") if e2e_tested else None))),
+        "overall_loss_count": (
+            benchmark_report.get("confirmed_missing_ids_count")
+            if run_tested and benchmark_report.get("database_reconciliation_available") is True
+            and benchmark_report.get("unknown_unverified_ids_count") == 0
+            and benchmark_report.get("unsent_ids_count") == 0
+            and benchmark_report.get("server_transactions_settled") is True else None),
         "confirmed_missing_id_count": benchmark_report.get("confirmed_missing_ids_count") if run_tested else None,
         "unsent_id_count": benchmark_report.get("unsent_ids_count") if run_tested else None,
         "unknown_unverified_id_count": benchmark_report.get("unknown_unverified_ids_count") if run_tested else None,
@@ -416,20 +478,30 @@ def main():
     if run_tested:
         rows += [
             f"- Duration: {b.get('duration_seconds', 'n/a')} s",
+            "- Acceptance gates (unchanged): normal 600 s at 2 s intervals across 3 machines = 900 IDs; separate burst 600 IDs = 12 × 50 with 6 workers; all 1,500 ACKed and reconciled in telemetry + receipts; zero unsent, unresolved, confirmed-missing, unknown, retry, rejection, HTTP error, or duplicate DB rows; settled server work, completed drain, valid IDs, scoped cleanup.",
             f"- Generated: {b.get('total_generated_including_burst', 'n/a')} (normal window {b.get('normal_generated', 'n/a')})",
             f"- Accepted / inserted: {b.get('accepted', 'n/a')} / {b.get('inserted', 'n/a')}",
             f"- Burst profile: {b.get('burst_batches_submitted', 'n/a')} batches × {b.get('burst_batch_size', 'n/a')} messages, {b.get('burst_workers', 'n/a')} workers",
             f"- Start/end Gateway queue: **not measured** (direct HTTP bypass)",
             f"- Normal generated / acknowledged rate and acknowledged burst rate: {b.get('normal_message_rate', 'n/a')} / {b.get('normal_acknowledged_rate', 'n/a')} / {b.get('capacity_burst_messages_per_second', 'n/a')} msg/s",
             f"- Normal sample start delay p95 / delayed samples: {b.get('normal_sample_delay_ms', {}).get('p95', 'n/a')} ms / {b.get('missed_or_delayed_sample_count', 'n/a')}",
+            f"- Normal generation / delivery window seconds: {b.get('normal_window_duration_seconds', 'n/a')} / {b.get('normal_delivery_window_seconds', 'n/a')}",
+            f"- Normal queue peak/capacity / queue depth at window end / final queue / in-flight at end: {b.get('normal_queue_peak_batches', 'n/a')} / {b.get('normal_queue_capacity_batches', 'n/a')} / {b.get('normal_queue_depth_at_window_end', 'n/a')} / {b.get('normal_ending_queue_batches', 'n/a')} / {b.get('normal_in_flight_at_window_end', 'n/a')}",
+            f"- Normal backpressure ticks / queue-full events / unsent batches / final drain seconds / drain deadline exceeded: {b.get('normal_producer_backpressure_ticks', 'n/a')} / {b.get('normal_queue_full_events', 'n/a')} / {b.get('normal_unattempted_batch_count', 'n/a')} / {b.get('normal_final_drain_seconds', 'n/a')} / {b.get('normal_drain_deadline_exceeded', 'n/a')}",
+            f"- Server requests started / completed / active / settled: {b.get('server_requests_started', 'n/a')} / {b.get('server_requests_completed', 'n/a')} / {b.get('server_requests_active', 'n/a')} / {b.get('server_transactions_settled', 'n/a')}",
+            f"- Overall loss conclusion: {summary_metrics.get('overall_loss_count') if summary_metrics.get('overall_loss_count') is not None else 'unknown (reconciliation incomplete or IDs unresolved)'}",
             f"- Normal API ACK p50/p95/p99/max: {b.get('api_ack_ms', {}).get('p50', 'n/a')} / {b.get('api_ack_ms', {}).get('p95', 'n/a')} / {b.get('api_ack_ms', {}).get('p99', 'n/a')} / {b.get('api_ack_ms', {}).get('max', 'n/a')} ms",
             f"- Burst API ACK p50/p95/p99/max: {b.get('burst_api_ack_ms', {}).get('p50', 'n/a')} / {b.get('burst_api_ack_ms', {}).get('p95', 'n/a')} / {b.get('burst_api_ack_ms', {}).get('p99', 'n/a')} / {b.get('burst_api_ack_ms', {}).get('max', 'n/a')} ms",
             f"- Source-to-API ACK p50/p95/p99/max: {b.get('source_to_api_ack_ms', {}).get('p50', 'n/a')} / {b.get('source_to_api_ack_ms', {}).get('p95', 'n/a')} / {b.get('source_to_api_ack_ms', {}).get('p99', 'n/a')} / {b.get('source_to_api_ack_ms', {}).get('max', 'n/a')} ms",
+            f"- Auth / ingestion SQL round-trips per batch p50/p95, normal: {b.get('normal', {}).get('database_metrics', {}).get('authentication_sql_statements', {}).get('p50', 'n/a')} / {b.get('normal', {}).get('database_metrics', {}).get('authentication_sql_statements', {}).get('p95', 'n/a')} ; {b.get('normal', {}).get('database_metrics', {}).get('ingestion_sql_statements', {}).get('p50', 'n/a')} / {b.get('normal', {}).get('database_metrics', {}).get('ingestion_sql_statements', {}).get('p95', 'n/a')}",
+            f"- Auth / ingestion SQL round-trips per batch p50/p95, burst: {b.get('burst', {}).get('database_metrics', {}).get('authentication_sql_statements', {}).get('p50', 'n/a')} / {b.get('burst', {}).get('database_metrics', {}).get('authentication_sql_statements', {}).get('p95', 'n/a')} ; {b.get('burst', {}).get('database_metrics', {}).get('ingestion_sql_statements', {}).get('p50', 'n/a')} / {b.get('burst', {}).get('database_metrics', {}).get('ingestion_sql_statements', {}).get('p95', 'n/a')}",
             f"- Burst SQL statements per batch p50/p95/p99/max: {b.get('burst_sql_statement_calls_per_batch', {}).get('p50', 'n/a')} / {b.get('burst_sql_statement_calls_per_batch', {}).get('p95', 'n/a')} / {b.get('burst_sql_statement_calls_per_batch', {}).get('p99', 'n/a')} / {b.get('burst_sql_statement_calls_per_batch', {}).get('max', 'n/a')}",
             f"- Normal / burst HTTP response p95 ms: {b.get('batch_response_ms', {}).get('p95', 'n/a')} / {b.get('burst_batch_response_ms', {}).get('p95', 'n/a')}",
             f"- Normal DB pool / auth / transaction / commit p95 ms: {b.get('database_pool_acquisition_ms', {}).get('p95', 'n/a')} / {b.get('authentication_ms', {}).get('p95', 'n/a')} / {b.get('transaction_execution_ms', {}).get('p95', 'n/a')} / {b.get('commit_ms', {}).get('p95', 'n/a')}",
             f"- Burst DB pool / auth / transaction / commit p95 ms: {b.get('burst_database_pool_acquisition_ms', {}).get('p95', 'n/a')} / {b.get('burst_authentication_ms', {}).get('p95', 'n/a')} / {b.get('burst_transaction_execution_ms', {}).get('p95', 'n/a')} / {b.get('burst_commit_ms', {}).get('p95', 'n/a')}",
-            f"- Normal / burst advisory lock and snapshot lock p95 ms: {b.get('normal', {}).get('database_metrics', {}).get('advisory_lock_wait_ms', {}).get('p95', 'n/a')} / {b.get('burst', {}).get('database_metrics', {}).get('advisory_lock_wait_ms', {}).get('p95', 'n/a')} ; {b.get('normal', {}).get('database_metrics', {}).get('snapshot_lock_wait_ms', {}).get('p95', 'n/a')} / {b.get('burst', {}).get('database_metrics', {}).get('snapshot_lock_wait_ms', {}).get('p95', 'n/a')}",
+            f"- DB advisory-lock elapsed p95 ms (server-side, excludes network): {b.get('normal', {}).get('database_metrics', {}).get('advisory_lock_wait_ms', {}).get('p95', 'n/a')} / {b.get('burst', {}).get('database_metrics', {}).get('advisory_lock_wait_ms', {}).get('p95', 'n/a')}",
+            f"- Advisory-lock client query / estimated network+driver overhead p95 ms, normal / burst: {b.get('normal', {}).get('database_metrics', {}).get('advisory_lock_query_ms', {}).get('p95', 'n/a')} / {b.get('normal', {}).get('database_metrics', {}).get('advisory_lock_round_trip_ms', {}).get('p95', 'n/a')} ; {b.get('burst', {}).get('database_metrics', {}).get('advisory_lock_query_ms', {}).get('p95', 'n/a')} / {b.get('burst', {}).get('database_metrics', {}).get('advisory_lock_round_trip_ms', {}).get('p95', 'n/a')}",
+            f"- Snapshot lock p95 ms normal / burst: {b.get('normal', {}).get('database_metrics', {}).get('snapshot_lock_wait_ms', {}).get('p95', 'n/a')} / {b.get('burst', {}).get('database_metrics', {}).get('snapshot_lock_wait_ms', {}).get('p95', 'n/a')}",
             f"- Retries / failed attempts / total retry scheduling delay / per-batch delay p95: {b.get('retry', 'n/a')} / {b.get('failed_attempt_count', 'n/a')} / {b.get('retry_scheduling_delay_ms', {}).get('total', 'n/a')} / {b.get('retry_scheduling_delay_ms', {}).get('per_batch', {}).get('p95', 'n/a')} ms",
             f"- Attempted / acknowledged / persisted telemetry / persisted receipts: {b.get('attempted_ids_count', 'n/a')} / {b.get('acknowledged_ids_count', 'n/a')} / {b.get('persisted_telemetry_ids_count', 'n/a')} / {b.get('persisted_receipt_ids_count', 'n/a')}",
             f"- Persisted but ACK missing / unsent / confirmed missing / unknown: {b.get('persisted_but_ack_missing_ids_count', 'n/a')} / {b.get('unsent_ids_count', 'n/a')} / {b.get('confirmed_missing_ids_count', 'n/a')} / {b.get('unknown_unverified_ids_count', 'n/a')}",

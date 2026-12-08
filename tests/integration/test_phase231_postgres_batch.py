@@ -1,6 +1,6 @@
 """Opt-in PostgreSQL integration tests; CI uses a disposable PostgreSQL 17 service."""
 from __future__ import annotations
-import json, os, time, uuid
+import json, os, time, uuid, threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -360,6 +360,83 @@ def test_postgresql_600_message_burst_collects_every_batch(pg_schema):
         "persisted_telemetry":len(telemetry),"persisted_receipts":len(receipts),"duplicate_db_records":0})
 
 
+def test_postgresql_http_producer_preserves_schedule_and_measures_auth_roundtrips(pg_schema):
+    import importlib.util
+    from fastapi.testclient import TestClient
+    from scripts.phase231_benchmark_runner import run_bounded_normal_producer, send_batch_with_retry
+    main=pg_schema["main"]
+    original_env=main.APP_ENV;original_persist=main.persist_batch_sync
+    main.APP_ENV="cloud_test"
+    def deliberately_slow_persist(messages):
+        time.sleep(.08)  # slower than the .03s test sample interval
+        return original_persist(messages)
+    main.persist_batch_sync=deliberately_slow_persist
+    run_id=uuid.uuid4().hex[:12]
+    base=datetime.now(timezone.utc)+timedelta(hours=9)
+    generated=[]
+    headers={"X-Gateway-Token":"demo-gateway-token","X-Benchmark-Run-ID":run_id}
+    class ApiClient:
+        def post(self,_url,json,headers):
+            return api.post("/api/telemetry/ingest/batch",json=json,headers=headers)
+    try:
+        with TestClient(main.app) as api:
+            def factory(tick,scheduled,actual):
+                stamp=base+timedelta(seconds=tick*.03)
+                return [payload(str(uuid.uuid4()),machine,stamp,False,700+tick) for machine in
+                    ("furnace-melt-01","furnace-hold-01","furnace-homo-01")]
+            def send(index,rows):
+                result=send_batch_with_retry(ApiClient(),"/batch",rows,headers,batch_index=index,
+                    sleep_fn=lambda _delay: None,random_fn=lambda _a,_b:0.0)
+                return result
+            result=run_bounded_normal_producer(factory,send,duration_seconds=.12,interval_seconds=.03,
+                max_workers=2,queue_capacity=4,drain_timeout_seconds=2,
+                on_generated=lambda _i,rows,_scheduled,_actual:generated.extend(r["message_id"] for r in rows))
+            assert result["generated_ticks"]==4 and len(generated)==12
+            assert .11<=result["generation_window_seconds"]<.3
+            assert result["delivery_window_seconds"]>result["generation_window_seconds"]
+            assert not result["unsent_ids"]
+            assert all(item["acknowledged_ids"]=={r["message_id"] for r in chunk}
+                for item,chunk in zip(result["results"],result["generated_batches"]))
+            assert all(item["server_metrics"]["authentication_sql_statements"]==[1.0]
+                for item in result["results"])
+            assert all(item["server_metrics"]["ingestion_sql_statements"]
+                for item in result["results"])
+            settlement=api.get("/api/telemetry/ingest/benchmark-settlement",
+                params={"run_id":run_id,"expected_requests":4},headers={**headers,
+                "Tenant-Id":"demo-tenant","Factory-Id":"demo-factory","Gateway-Id":"demo-gateway"})
+            assert settlement.status_code==200
+            assert settlement.json()["settled"] is True
+            assert settlement.json()["started"]==settlement.json()["completed"]==4
+            with pg_schema["session"]() as db:
+                stored=set(db.scalars(select(main.Telemetry.message_id).where(
+                    main.Telemetry.message_id.in_(generated))).all())
+                receipts=set(db.scalars(select(main.TelemetryIngestionReceipt.message_id).where(
+                    main.TelemetryIngestionReceipt.message_id.in_(generated))).all())
+            assert stored==receipts==set(generated)
+    finally:
+        main.APP_ENV=original_env;main.persist_batch_sync=original_persist
+
+
+def test_postgresql_session_rollback_and_pooled_connection_reuse(pg_schema):
+    from sqlalchemy.exc import DBAPIError
+    engine=create_engine(os.environ["ERPSON_PG_TEST_URL"],
+        connect_args={"options":f"-csearch_path={pg_schema['schema']}"},pool_size=1,max_overflow=0)
+    Session=sessionmaker(bind=engine,expire_on_commit=False)
+    try:
+        with Session() as db:
+            try:
+                db.execute(text("SELECT 1 / 0"))
+                raise AssertionError("expected PostgreSQL statement failure")
+            except DBAPIError:
+                db.rollback()
+            assert db.scalar(text("SELECT 1"))==1
+            db.commit()
+        with Session() as reused:
+            assert reused.scalar(text("SELECT 1"))==1
+    finally:
+        engine.dispose()
+
+
 def test_postgresql_pool_acquisition_and_snapshot_lock_wait_are_measured(pg_schema):
     from concurrent.futures import ThreadPoolExecutor
     main=pg_schema["main"]
@@ -419,6 +496,69 @@ def test_postgresql_pool_acquisition_and_snapshot_lock_wait_are_measured(pg_sche
         event.remove(engine,"before_cursor_execute",main._measure_ingest_sql_start)
         event.remove(engine,"after_cursor_execute",main._measure_ingest_sql_end)
         engine.dispose()
+
+
+def test_postgresql_lock_timeout_returns_safe_http_diagnostic_and_rolls_back(pg_schema,caplog):
+    import logging
+    from fastapi.testclient import TestClient
+    main=pg_schema["main"]
+    url=os.environ["ERPSON_PG_TEST_URL"]
+    schema=pg_schema["schema"]
+    engine=create_engine(url,connect_args={"options":f"-csearch_path={schema} -c lock_timeout=100ms"})
+    Session=sessionmaker(bind=engine,expire_on_commit=False)
+    old_session=main.SessionLocal;main.SessionLocal=Session
+    held=pg_schema["engine"].connect();tx=held.begin()
+    lock_key="demo-tenant:furnace-melt-01"
+    held.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),{"key":lock_key})
+    caplog.set_level(logging.ERROR,logger="erp.telemetry.ingestion")
+    row=payload(str(uuid.uuid4()),"furnace-melt-01",datetime.now(timezone.utc)+timedelta(hours=10))
+    try:
+        with TestClient(main.app) as api:
+            response=api.post("/api/telemetry/ingest/batch",json={"messages":[row]},
+                headers={"X-Gateway-Token":"demo-gateway-token"})
+    finally:
+        tx.rollback();held.close();main.SessionLocal=old_session;engine.dispose()
+    assert response.status_code==500
+    assert response.json()["detail"]=={"message":"Telemetry ingestion failed",
+        "error_category":"lock_timeout","failure_stage":"advisory_lock","sqlstate":"55P03"}
+    rendered="\n".join(record.message for record in caplog.records)
+    assert "lock_timeout" in rendered and "55P03" in rendered
+    assert row["message_id"] not in rendered and "temperature_actual" not in rendered
+
+
+def test_postgresql_deadlock_is_reported_safely_over_http(pg_schema,caplog,monkeypatch):
+    import logging
+    from fastapi.testclient import TestClient
+    main=pg_schema["main"]
+    Session=pg_schema["session"]
+    rendezvous=threading.Barrier(2,timeout=5)
+    keys=("phase231-deadlock-a","phase231-deadlock-b")
+    def deadlocking_persist(payloads):
+        machine=payloads[0].machine_id
+        index=0 if machine=="furnace-melt-01" else 1
+        first,second=(keys[index],keys[1-index])
+        with Session() as db:
+            db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),{"key":first})
+            rendezvous.wait()
+            db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),{"key":second})
+        return [{"message_id":str(payloads[0].message_id),"accepted":True,"duplicate":False,"status":"inserted"}]
+    monkeypatch.setattr(main,"persist_batch_sync",deadlocking_persist)
+    caplog.set_level(logging.ERROR,logger="erp.telemetry.ingestion")
+    base=datetime.now(timezone.utc)+timedelta(hours=11)
+    rows=[payload(str(uuid.uuid4()),machine,base+timedelta(seconds=i))
+        for i,machine in enumerate(("furnace-melt-01","furnace-hold-01"))]
+    with TestClient(main.app) as api:
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            responses=list(workers.map(lambda row:api.post("/api/telemetry/ingest/batch",
+                json={"messages":[row]},headers={"X-Gateway-Token":"demo-gateway-token"}),rows))
+    assert sorted(response.status_code for response in responses)==[200,500]
+    failure=next(response for response in responses if response.status_code==500)
+    assert failure.json()["detail"]["error_category"]=="deadlock"
+    assert failure.json()["detail"]["sqlstate"]=="40P01"
+    rendered="\n".join(record.message for record in caplog.records)
+    assert "deadlock" in rendered and "40P01" in rendered
+    assert all(row["message_id"] not in rendered for row in rows)
+    assert "temperature_actual" not in rendered
 
 
 def test_postgresql_10min_normal_load_and_10msg_per_second_capacity(pg_schema):
