@@ -729,7 +729,9 @@ def test_postgresql_http_burst_600_with_bounded_pool_and_worker_profiles(pg_sche
             settlement = api.get("/api/telemetry/ingest/benchmark-settlement",
                 params={"run_id": run_id, "expected_requests": 12}, headers={**headers,
                     "X-Tenant-Id": tenant_id, "X-Factory-Id": factory_id, "X-Gateway-Id": gateway_id})
-            assert settlement.status_code == 200 and settlement.json()["settled"] is True
+            if settlement.status_code != 200:
+                raise AssertionError(f"Settlement endpoint status={settlement.status_code}, detail={settlement.text[:500]}")
+            assert settlement.json()["settled"] is True
             assert settlement.json()["started"] == settlement.json()["completed"] == 12
             assert settlement.json()["active"] == 0
 
