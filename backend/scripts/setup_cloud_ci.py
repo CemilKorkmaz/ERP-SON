@@ -383,11 +383,15 @@ def safe_preflight_diagnostic(stdout: str, stderr: str, returncode: int) -> dict
                     "api_connections_included_in_pool_budget", "unverified_api_label_connections",
                     "additional_runtime_labeled_connections", "additional_runtime_owned_connections",
                     "additional_connections_in_pool_budget", "unverified_additional_runtime_connections",
-                    "preflight_pool_wait_ms"}
+                    "preflight_pool_wait_ms", "initial_external_session_count",
+                    "maximum_external_session_count_over_window", "initial_planned_connection_budget",
+                    "final_planned_connection_budget", "budget_observation_samples", "budget_observation_window_ms",
+                    "preflight_connection_checkouts", "preflight_physical_connections_created"}
                 clean_budget = {key: value for key, value in budget.items() if key in number_keys
                     and isinstance(value, (int, float)) and not isinstance(value, bool)}
                 for key in ("within_role_limit", "preflight_connection_excluded_from_observed_count",
-                            "preflight_client_engine_disposed", "write_performed"):
+                            "preflight_client_engine_disposed", "preflight_connection_reused",
+                            "budget_wait_resolved", "write_performed"):
                     if isinstance(budget.get(key), bool):
                         clean_budget[key] = budget[key]
                 session_counts = budget.get("runtime_sessions_by_process_label")
@@ -399,6 +403,17 @@ def safe_preflight_diagnostic(stdout: str, stderr: str, returncode: int) -> dict
                         label: {state: count for state, count in values.items() if state in states
                             and isinstance(count, int) and not isinstance(count, bool) and 0 <= count <= 100000}
                         for label, values in session_counts.items() if label in labels and isinstance(values, dict)}
+                counts_over_window = budget.get("external_session_counts_over_window")
+                if isinstance(counts_over_window, list) and len(counts_over_window) <= 5:
+                    clean_budget["external_session_counts_over_window"] = [count for count in counts_over_window
+                        if isinstance(count, int) and not isinstance(count, bool) and 0 <= count <= 100000]
+                age_buckets = budget.get("other_idle_session_age_buckets")
+                age_keys = {"under_5_seconds", "5_to_30_seconds", "30_to_120_seconds",
+                    "120_seconds_or_more", "unknown"}
+                if isinstance(age_buckets, dict):
+                    clean_budget["other_idle_session_age_buckets"] = {key: count for key, count in age_buckets.items()
+                        if key in age_keys and isinstance(count, int) and not isinstance(count, bool)
+                        and 0 <= count <= 100000}
                 result["connection_budget"] = clean_budget
             return result
     return {"stage": "preflight_cli", "category": "subprocess_failed",

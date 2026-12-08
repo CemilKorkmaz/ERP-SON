@@ -159,7 +159,12 @@ def test_connection_budget_report_sanitizes_numbers_and_postgres_limit_failure(t
         "api_labeled_runtime_connections": 1, "api_owned_runtime_connections": 1,
         "api_connections_included_in_pool_budget": 1, "unverified_api_label_connections": 0,
         "runtime_sessions_by_process_label": {"cloud_api": {"idle": 1}, "raw-private-label": {"active": 1}},
-        "backend_pid": 55321, "dsn": "postgresql://private:SECRET@host/db"})
+        "external_session_counts_over_window": [2, 1, 1], "initial_external_session_count": 2,
+        "maximum_external_session_count_over_window": 2, "budget_observation_samples": 3,
+        "budget_observation_window_ms": 510.2, "budget_wait_resolved": True,
+        "preflight_connection_reused": True, "preflight_client_engine_disposed": False,
+        "other_idle_session_age_buckets": {"5_to_30_seconds": 1, "private_bucket": 99},
+        "protocol_pid": 12345, "backend_pid": 55321, "dsn": "postgresql://private:SECRET@host/db"})
         + "\n", encoding="utf-8")
     clean = cloud_report.sanitize_connection_budget(path)
     assert clean["runtime_role_connection_limit"] == 4
@@ -167,6 +172,9 @@ def test_connection_budget_report_sanitizes_numbers_and_postgres_limit_failure(t
     assert clean["planned_connection_budget"] == 4 and clean["within_role_limit"] is True
     assert clean["api_connections_included_in_pool_budget"] == 1
     assert clean["runtime_sessions_by_process_label"] == {"cloud_api": {"idle": 1}}
+    assert clean["external_session_counts_over_window"] == [2, 1, 1]
+    assert clean["other_idle_session_age_buckets"] == {"5_to_30_seconds": 1}
+    assert clean["preflight_connection_reused"] is True and clean["budget_wait_resolved"] is True
     assert "SECRET" not in json.dumps(clean) and "dsn" not in clean
     assert "raw-private-label" not in json.dumps(clean) and "55321" not in json.dumps(clean)
 

@@ -5,7 +5,9 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 from . import database_diagnostics as db_diagnostics
 from .runtime_connection_registry import (
-    record_pool_connection, validated_api_application_name, validated_opcua_application_name)
+    application_name_matches, observe_postgres_identity, record_pool_connection,
+    verified_server_backend_pid,
+    validated_api_application_name, validated_opcua_application_name)
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./industrial_erp.db")
 _is_sqlite = DATABASE_URL.startswith("sqlite")
@@ -88,14 +90,25 @@ def instrument_pool(target_engine, *, pool_size: int, max_overflow: int,
                 connect_timeout=connect_timeout)
 
     def on_connect(dbapi_connection, connection_record):
-        backend_pid = None
-        try:
-            backend_pid = int(dbapi_connection.info.backend_pid)
-        except (AttributeError, TypeError, ValueError):
-            pass
-        if backend_pid is not None:
-            connection_record.info["_erp_backend_pid"] = backend_pid
-            record_pool_connection("open", backend_pid, db_diagnostics.process_label())
+        process_label = db_diagnostics.process_label()
+        if getattr(target_engine.dialect, "name", "") == "postgresql" and process_label in {"cloud_api", "opcua_e2e"}:
+            identity = observe_postgres_identity(dbapi_connection)
+            protocol_pid = identity["protocol_pid"]
+            server_pid = identity["server_pid"]
+            actual_name = identity["application_name"]
+            expected_name = (os.getenv("ERPSON_DB_API_APPLICATION_NAME", "") if process_label == "cloud_api"
+                else os.getenv("ERPSON_DB_ADDITIONAL_RUNTIME_APPLICATION_NAME", ""))
+            app_matches = application_name_matches(actual_name, expected_name)
+            protocol_matches = protocol_pid is not None and protocol_pid == server_pid
+            db_diagnostics.record_connection_identity(
+                protocol_pid_matches_server=protocol_matches,
+                application_name_matches=app_matches,
+                supavisor_application_name=(isinstance(actual_name, str)
+                    and actual_name == f"Supavisor - {expected_name}"))
+            verified_pid = verified_server_backend_pid(identity, expected_name)
+            if verified_pid is not None:
+                connection_record.info["_erp_server_backend_pid"] = verified_pid
+                record_pool_connection("open", verified_pid, process_label)
         db_diagnostics.pool_event("connect", connection_record, pool_size=pool_size,
             max_overflow=max_overflow, pool_timeout=pool_timeout, connect_timeout=connect_timeout)
 
@@ -113,7 +126,7 @@ def instrument_pool(target_engine, *, pool_size: int, max_overflow: int,
             connect_timeout=connect_timeout)
 
     def on_close(dbapi_connection, connection_record):
-        backend_pid = connection_record.info.pop("_erp_backend_pid", None)
+        backend_pid = connection_record.info.pop("_erp_server_backend_pid", None)
         if backend_pid is not None:
             record_pool_connection("close", backend_pid, db_diagnostics.process_label())
         db_diagnostics.pool_event("close", connection_record, pool_size=pool_size,

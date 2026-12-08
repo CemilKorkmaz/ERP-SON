@@ -78,6 +78,77 @@ def test_runtime_session_ownership_avoids_only_verified_pool_double_counting():
     assert excess["other_concurrent_runtime_connections"] == 1
 
 
+def test_supavisor_protocol_pid_and_application_name_rewrite_require_sql_identity():
+    from backend.app.runtime_connection_registry import (
+        observe_postgres_identity, verified_server_backend_pid)
+
+    expected = "erp-son-ci-api-012345abcdef"
+
+    class Info:
+        # Supavisor sends its own cancellation key PID, not PostgreSQL's backend PID.
+        backend_pid = 123456
+
+    class Cursor:
+        def execute(self, query):
+            assert query == "SELECT pg_backend_pid(), current_setting('application_name')"
+        def fetchone(self):
+            return (654321, f"Supavisor - {expected}")
+        def close(self):
+            pass
+
+    class ProxyDBAPIConnection:
+        info = Info()
+        def cursor(self):
+            return Cursor()
+
+    identity = observe_postgres_identity(ProxyDBAPIConnection())
+    assert identity == {"protocol_pid": 123456, "server_pid": 654321,
+        "application_name": f"Supavisor - {expected}"}
+    assert verified_server_backend_pid(identity, expected) == 654321
+    # A proxy-rewritten name other than the exact supported session prefix is unverified.
+    rewritten = {**identity, "application_name": "Supavisor"}
+    assert verified_server_backend_pid(rewritten, expected) is None
+
+    # Attribution must use the SQL PID in the live registry, never the protocol PID.
+    owned = attribute_runtime_sessions([(654321, f"Supavisor - {expected}", "idle")],
+        api_application_name=expected, api_pool_budget=2, additional_application_name="",
+        additional_pool_budget=0, api_backend_pids={654321})
+    assert owned["api_owned_runtime_connections"] == 1
+    assert owned["other_concurrent_runtime_connections"] == 0
+    mismatch = attribute_runtime_sessions([(654321, "Supavisor", "idle")],
+        api_application_name=expected, api_pool_budget=2, additional_application_name="",
+        additional_pool_budget=0, api_backend_pids={654321})
+    assert mismatch["api_owned_runtime_connections"] == 0
+    assert mismatch["other_concurrent_runtime_connections"] == 1
+    protocol_pid_only = attribute_runtime_sessions([(654321, f"Supavisor - {expected}", "idle")],
+        api_application_name=expected, api_pool_budget=2, additional_application_name="",
+        additional_pool_budget=0, api_backend_pids={123456})
+    assert protocol_pid_only["other_concurrent_runtime_connections"] == 1
+
+
+def test_bounded_observation_requires_two_safe_tail_samples_and_reports_resolution():
+    from backend.scripts.cloud_preflight import _finalize_budget_observation
+
+    def snapshot(external, within, planned):
+        return {"other_concurrent_runtime_connections": external,
+            "within_role_limit": within, "planned_connection_budget": planned,
+            "runtime_role_connection_limit": 4}
+
+    resolved = _finalize_budget_observation([
+        snapshot(2, False, 5), snapshot(1, True, 4), snapshot(1, True, 4)], 510)
+    assert resolved["within_role_limit"] is True
+    assert resolved["budget_wait_resolved"] is True
+    assert resolved["external_session_counts_over_window"] == [2, 1, 1]
+    assert resolved["maximum_external_session_count_over_window"] == 2
+    assert resolved["initial_planned_connection_budget"] == 5
+    assert resolved["final_planned_connection_budget"] == 4
+
+    unstable = _finalize_budget_observation([
+        snapshot(1, True, 4), snapshot(1, True, 4), snapshot(2, False, 5)], 510)
+    assert unstable["within_role_limit"] is False
+    assert unstable["budget_wait_resolved"] is False
+
+
 def test_two_connection_pool_fits_one_external_idle_session_and_one_reserve():
     ownership = attribute_runtime_sessions([
         (201, "erp-son-ci-independent", "idle"),

@@ -76,24 +76,69 @@ def active_backend_pids(path: str | None, process_label: str) -> set[int]:
         return set()
 
 
-def attach_runtime_engine_registry(engine, process_label: str) -> None:
-    """Track API/OPC UA engine backend PIDs without logging identifiers to reports."""
+def observe_postgres_identity(dbapi_connection) -> dict[str, int | str | None]:
+    """Observe the server identity with SQL; protocol BackendKeyData may be proxy-local."""
+    protocol_pid = None
+    try:
+        protocol_pid = _valid_pid(int(dbapi_connection.info.backend_pid))
+    except (AttributeError, TypeError, ValueError):
+        pass
+    server_pid = None
+    application_name = None
+    cursor = None
+    try:
+        cursor = dbapi_connection.cursor()
+        cursor.execute("SELECT pg_backend_pid(), current_setting('application_name')")
+        row = cursor.fetchone()
+        if row:
+            server_pid = _valid_pid(int(row[0]))
+            application_name = row[1] if isinstance(row[1], str) and len(row[1]) <= 256 else None
+    except Exception:
+        # Identity is unverified: callers must not register/credit this connection.
+        pass
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+    return {"protocol_pid": protocol_pid, "server_pid": server_pid,
+        "application_name": application_name}
+
+
+def application_name_matches(actual: str | None, expected: str | None) -> bool:
+    """Accept exact startup labels or Supavisor's documented session-mode prefix only."""
+    if not isinstance(expected, str) or not expected or not isinstance(actual, str):
+        return False
+    return actual == expected or actual == f"Supavisor - {expected}"
+
+
+def verified_server_backend_pid(identity: dict, expected_application_name: str | None) -> int | None:
+    """Return only the SQL-observed PID after the session label independently verifies."""
+    pid = _valid_pid(identity.get("server_pid")) if isinstance(identity, dict) else None
+    actual = identity.get("application_name") if isinstance(identity, dict) else None
+    return pid if pid is not None and application_name_matches(actual, expected_application_name) else None
+
+
+def attach_runtime_engine_registry(engine, process_label: str,
+        expected_application_name: str | None = None) -> None:
+    """Track SQL-observed backend PIDs only after verifying the run-specific app label."""
     if process_label not in _ALLOWED_LABELS or getattr(engine, "_erp_runtime_registry_attached", False):
         return
     from sqlalchemy import event
     setattr(engine, "_erp_runtime_registry_attached", True)
 
     def connected(dbapi_connection, connection_record):
-        try:
-            pid = _valid_pid(int(dbapi_connection.info.backend_pid))
-        except (AttributeError, TypeError, ValueError):
-            pid = None
+        if getattr(engine.dialect, "name", "") != "postgresql":
+            return
+        identity = observe_postgres_identity(dbapi_connection)
+        pid = verified_server_backend_pid(identity, expected_application_name)
         if pid is not None:
-            connection_record.info["_erp_backend_pid"] = pid
+            connection_record.info["_erp_server_backend_pid"] = pid
             record_pool_connection("open", pid, process_label)
 
     def closed(_dbapi_connection, connection_record):
-        pid = _valid_pid(connection_record.info.pop("_erp_backend_pid", None))
+        pid = _valid_pid(connection_record.info.pop("_erp_server_backend_pid", None))
         if pid is not None:
             record_pool_connection("close", pid, process_label)
 

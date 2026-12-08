@@ -131,24 +131,30 @@ jobs:
           if [[ "$RUN_OPCUA_E2E" == "true" ]]; then args+=(--require-opcua-e2e); fi
           python scripts/prepare_cloud_ci_env.py "${args[@]}"
       - name: Verify project, TLS, runtime role and application schema (read-only)
+        if: ${{ !inputs.run_auth_tenant_smoke && !inputs.run_600s_http_benchmark && !inputs.run_http_burst_diagnostic && !inputs.run_playwright_browser_smoke && !inputs.run_opcua_gateway_supabase_e2e }}
         shell: bash
         run: |
           source "$RUNNER_TEMP/phase231-cloud-env.sh"
           python backend/scripts/cloud_preflight.py
           touch "$RUNNER_TEMP/cloud-preflight-passed"
-      - name: Start local API bound to loopback
+      - name: Verify read-only and start API with the same bounded connection pool
         if: ${{ inputs.run_auth_tenant_smoke || inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_playwright_browser_smoke || inputs.run_opcua_gateway_supabase_e2e }}
         shell: bash
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
           source "$RUNNER_TEMP/phase231-cloud-env.sh"
-          # The immediately preceding read-only preflight disposes its temporary engine.
-          # Do not open a second runtime-role preflight client before starting the bounded API pool.
+          # One process performs read-only verification first, then serves using the same QueuePool.
+          # No workload request is accepted until its startup preflight and budget gate pass.
           export ERPSON_CLOUD_DIAGNOSTICS_FILE="$RUNNER_TEMP/api-database-diagnostics.jsonl"
           install -m 600 /dev/null "$ERPSON_CLOUD_DIAGNOSTICS_FILE"
           nohup env -i PATH="$PATH" PYTHONPATH="$GITHUB_WORKSPACE" \
             DATABASE_URL="$DATABASE_URL" APP_ENV=cloud_test PYTHONUNBUFFERED=1 \
+            ERPSON_CLOUD_STARTUP_PREFLIGHT=1 ERPSON_CLOUD_TEST_ENABLE=1 \
+            ERPSON_SUPABASE_PROJECT_REF="$ERPSON_SUPABASE_PROJECT_REF" \
+            ERPSON_EXPECTED_DB_HOST="$ERPSON_EXPECTED_DB_HOST" \
+            ERPSON_EXPECTED_RUNTIME_ROLE="$ERPSON_EXPECTED_RUNTIME_ROLE" \
+            ERPSON_CLOUD_CI_CA_PATH="$ERPSON_CLOUD_CI_CA_PATH" \
             ERPSON_DB_POOL_SIZE="$ERPSON_DB_POOL_SIZE" \
             ERPSON_DB_MAX_OVERFLOW="$ERPSON_DB_MAX_OVERFLOW" \
             ERPSON_DB_POOL_TIMEOUT_SECONDS="$ERPSON_DB_POOL_TIMEOUT_SECONDS" \
@@ -165,15 +171,19 @@ jobs:
             ERPSON_CLOUD_DIAGNOSTICS_FILE="$ERPSON_CLOUD_DIAGNOSTICS_FILE" \
             SUPABASE_URL="$SUPABASE_URL" SUPABASE_JWT_ISSUER="$SUPABASE_JWT_ISSUER" \
             SUPABASE_JWT_AUDIENCE="$SUPABASE_JWT_AUDIENCE" \
-            uvicorn backend.app.main:app --host 127.0.0.1 --port 8000 >/dev/null 2>&1 &
+            python backend/scripts/cloud_api_preflight.py >/dev/null 2>&1 &
           echo "$!" > "$RUNNER_TEMP/erp-api.pid"
           python - <<'PY'
-          import time, urllib.request
+          import os, time, urllib.request
+          from pathlib import Path
           deadline=time.monotonic()+90
           while time.monotonic()<deadline:
               try:
                   with urllib.request.urlopen('http://127.0.0.1:8000/ready',timeout=2) as response:
-                      if response.status==200: print('Local API is ready.'); break
+                      if response.status==200:
+                          print('Read-only preflight passed; API reused the verified pool.')
+                          Path(os.environ['RUNNER_TEMP'], 'cloud-preflight-passed').touch()
+                          break
               except Exception: time.sleep(.5)
           else: raise SystemExit('Local API readiness failed; service logs are intentionally suppressed.')
           PY

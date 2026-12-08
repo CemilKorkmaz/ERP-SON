@@ -306,6 +306,8 @@ API_POOL_NUMBER_KEYS = {
     "pool_size", "pool_checked_out", "pool_overflow", "peak_checked_out_connections", "peak_overflow",
     "new_connection_count", "connection_attempt_count", "invalidated_connection_count",
     "failed_connection_count", "checkout_count", "checkin_count", "physical_close_count", "event_dropped_count",
+    "connection_identity_checks", "protocol_pid_matches_server_count",
+    "application_name_matches_expected_count", "supavisor_prefixed_application_name_count",
 }
 API_TIMINGS = {"checkout_wait_ms", "connection_establishment_ms", "auth_query_ms", "auth_rollback_ms", "auth_return_ms"}
 API_STAGES = {"gateway_authorization", "auth_pool_checkout", "auth_connection_open", "auth_pre_ping",
@@ -417,7 +419,10 @@ CONNECTION_BUDGET_NUMBERS = {
     "api_connections_included_in_pool_budget", "unverified_api_label_connections",
     "additional_runtime_labeled_connections", "additional_runtime_owned_connections",
     "additional_connections_in_pool_budget", "unverified_additional_runtime_connections",
-    "preflight_pool_wait_ms",
+    "preflight_pool_wait_ms", "initial_external_session_count",
+    "maximum_external_session_count_over_window", "initial_planned_connection_budget",
+    "final_planned_connection_budget", "budget_observation_samples", "budget_observation_window_ms",
+    "preflight_connection_checkouts", "preflight_physical_connections_created",
 }
 
 
@@ -438,7 +443,8 @@ def sanitize_connection_budget(path):
         if value is not None:
             clean[key] = value
     for key in ("within_role_limit", "preflight_connection_excluded_from_observed_count",
-                "preflight_client_engine_disposed", "write_performed"):
+                "preflight_client_engine_disposed", "preflight_connection_reused",
+                "budget_wait_resolved", "write_performed"):
         if isinstance(raw.get(key), bool):
             clean[key] = raw[key]
     session_counts = raw.get("runtime_sessions_by_process_label")
@@ -451,6 +457,17 @@ def sanitize_connection_budget(path):
                 if state in safe_states and isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 100000}
             for label, states in session_counts.items() if label in safe_labels and isinstance(states, dict)
         }
+    counts_over_window = raw.get("external_session_counts_over_window")
+    if isinstance(counts_over_window, list) and len(counts_over_window) <= 5:
+        clean["external_session_counts_over_window"] = [int(value) for value in counts_over_window
+            if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 100000]
+    age_buckets = raw.get("other_idle_session_age_buckets")
+    safe_age_buckets = {"under_5_seconds", "5_to_30_seconds", "30_to_120_seconds",
+        "120_seconds_or_more", "unknown"}
+    if isinstance(age_buckets, dict):
+        clean["other_idle_session_age_buckets"] = {key: int(value) for key, value in age_buckets.items()
+            if key in safe_age_buckets and isinstance(value, int) and not isinstance(value, bool)
+            and 0 <= value <= 100000}
     return clean
 
 
@@ -822,6 +839,7 @@ def main():
             f"- Peak checked-out / peak overflow / new connections / invalidated / failed connections / invalidated boolean: {pool.get('peak_checked_out_connections', 'n/a')} / {pool.get('peak_overflow', 'n/a')} / {pool.get('new_connection_count', 'n/a')} / {pool.get('invalidated_connection_count', 'n/a')} / {pool.get('failed_connection_count', 'n/a')} / {pool.get('connection_invalidated', 'n/a')}",
             f"- Pool checkout / checkin / physical close event counts: {pool.get('checkout_count', 'n/a')} / {pool.get('checkin_count', 'n/a')} / {pool.get('physical_close_count', 'n/a')}",
             f"- Checkout wait p95/max ms / connection establishment p95/max ms: {pool.get('checkout_wait_ms', {}).get('p95', 'n/a')} / {pool.get('checkout_wait_ms', {}).get('max', 'n/a')} / {pool.get('connection_establishment_ms', {}).get('p95', 'n/a')} / {pool.get('connection_establishment_ms', {}).get('max', 'n/a')}",
+            f"- Server identity verification counts (checks / protocol PID equals SQL PID / expected app name preserved / Supavisor-prefixed): {pool.get('connection_identity_checks', 'n/a')} / {pool.get('protocol_pid_matches_server_count', 'n/a')} / {pool.get('application_name_matches_expected_count', 'n/a')} / {pool.get('supavisor_prefixed_application_name_count', 'n/a')}",
             f"- Authorization outcomes: {json.dumps(api_database_diagnostics.get('authorization_outcomes', {}), sort_keys=True)}",
             f"- Safe connection failures: {json.dumps(api_database_diagnostics.get('connection_failures', []), sort_keys=True)}",
             f"- Pool invalidations / pre-ping recovery clues: {json.dumps(api_database_diagnostics.get('invalidations', []), sort_keys=True)}",
@@ -835,8 +853,11 @@ def main():
             f"- Additional runtime pool budget / other sessions observed / API-owned sessions included in API pool / unverified same-label sessions / genuinely external sessions / reserved: {connection_budget.get('other_runtime_pool_budget', 'n/a')} / {connection_budget.get('observed_other_runtime_connections', 'n/a')} / {connection_budget.get('api_connections_included_in_pool_budget', 'n/a')} / {connection_budget.get('unverified_api_label_connections', 'n/a')} / {connection_budget.get('other_concurrent_runtime_connections', 'n/a')} / {connection_budget.get('reserved_connection_budget', 'n/a')}",
             f"- Additional-runtime sessions included in separate pool budget: {connection_budget.get('additional_connections_in_pool_budget', 'n/a')}; ownership counts by safe process/state label: {json.dumps(connection_budget.get('runtime_sessions_by_process_label', {}), sort_keys=True)}",
             f"- Planned total / remaining capacity / within actual role limit: {connection_budget.get('planned_connection_budget', 'n/a')} / {connection_budget.get('remaining_connection_budget', 'n/a')} / {connection_budget.get('within_role_limit', 'n/a')}",
-            f"- Pool timeout / PostgreSQL connect timeout / preflight pool wait: {connection_budget.get('configured_pool_timeout_seconds', 'n/a')} s / {connection_budget.get('configured_connect_timeout_seconds', 'n/a')} s / {connection_budget.get('preflight_pool_wait_ms', 'n/a')} ms",
-            "- Every visible runtime-role session, including `idle`/retained Supavisor sessions, is counted. A per-run application label alone is insufficient: a session is credited to the API/OPC UA pool only when its current PostgreSQL backend PID also matches the private live-DBAPI-pool registry and it is within that pool's cap. Unregistered or retained same-label sessions, unlabeled sessions, preflight clients, and unrelated clients remain external budget. Registry PIDs stay in a mode-0600 runner-temp file and are not uploaded. Temporary preflight engines are disposed before continuing. The actual role limit remains authoritative.",
+            f"- External sessions initial / samples / maximum / final; wait resolved: {connection_budget.get('initial_external_session_count', 'n/a')} / {json.dumps(connection_budget.get('external_session_counts_over_window', []))} / {connection_budget.get('maximum_external_session_count_over_window', 'n/a')} / {connection_budget.get('other_concurrent_runtime_connections', 'n/a')}; {connection_budget.get('budget_wait_resolved', 'n/a')}",
+            f"- Other idle-session age buckets: {json.dumps(connection_budget.get('other_idle_session_age_buckets', {}), sort_keys=True)}",
+            f"- Preflight engine reused / disposed / connection checkouts / new physical connections: {connection_budget.get('preflight_connection_reused', 'n/a')} / {connection_budget.get('preflight_client_engine_disposed', 'n/a')} / {connection_budget.get('preflight_connection_checkouts', 'n/a')} / {connection_budget.get('preflight_physical_connections_created', 'n/a')}",
+            f"- Bounded observation samples / window ms / initial-to-final planned budget: {connection_budget.get('budget_observation_samples', 'n/a')} / {connection_budget.get('budget_observation_window_ms', 'n/a')} / {connection_budget.get('initial_planned_connection_budget', 'n/a')} to {connection_budget.get('final_planned_connection_budget', 'n/a')}",
+            "- Every visible runtime-role session, including idle/retained sessions, remains in the budget unless exact run-specific application identity and the SQL-observed PostgreSQL backend PID both match the private live-pool registry and fit within that pool's cap. SQL's pg_backend_pid() is authoritative; the protocol BackendKeyData PID is recorded only as a safe equality count. A narrowly recognized `Supavisor - <run label>` session-mode app-name prefix is accepted only with a live SQL-PID registry match. Unknown/re-written labels and unverified sessions stay external. Raw PIDs and app names are never uploaded. In cloud workload runs the same process performs read-only preflight and then reuses its bounded API engine; standalone preflight still disposes its engine.",
             "- OPC UA E2E, when selected, is budgeted as a separate one-connection runtime process and reduces the API pool to two; cleanup/reconciliation uses the separately capped cleanup role."]
     elif args.connection_budget:
         rows += ["", "## Runtime role connection budget", "- Read-only connection budget report is missing or invalid."]

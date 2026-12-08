@@ -17,11 +17,6 @@ if str(ROOT) not in sys.path:
 
 EXPECTED_REF = "dycumykhciwzplyiqftz"
 EXPECTED_REVISION = "91485b87d171"
-# Every invocation is a temporary, separately identifiable runtime-role client.
-os.environ["ERPSON_DB_APPLICATION_NAME"] = "erp-son-cloud-preflight"
-os.environ["ERPSON_DB_PROCESS_LABEL"] = "cloud_preflight"
-
-
 def write_connection_budget_report(report: dict) -> None:
     """Write only bounded numeric connection-budget fields to a protected runner-temp file."""
     import stat
@@ -54,6 +49,96 @@ def fail(message: str, code: int = 2, *, stage: str = "configuration", category:
             pass
     print(json.dumps(payload, indent=2), file=sys.stderr)
     return code
+
+
+def _read_runtime_sessions(conn) -> list[tuple[int, str | None, str | None, float | None]]:
+    """Read private server PID/app/state data; callers publish only safe aggregates."""
+    from sqlalchemy import text
+    rows = conn.execute(text("""
+        SELECT pid, application_name, state,
+               CASE WHEN state = 'idle' AND state_change IS NOT NULL
+                    THEN GREATEST(0, EXTRACT(EPOCH FROM (clock_timestamp() - state_change)))
+                    ELSE NULL END AS idle_age_seconds
+        FROM pg_stat_activity
+        WHERE usename = current_user AND pid <> pg_backend_pid()
+        ORDER BY pid
+    """)).all()
+    return [(int(row[0]), row[1], row[2], float(row[3]) if row[3] is not None else None)
+        for row in rows]
+
+
+def _age_buckets_for_external_sessions(rows, *, api_application_name, additional_application_name,
+        api_backend_pids, additional_backend_pids, api_pool_capacity, additional_pool_budget):
+    from backend.app.runtime_connection_registry import application_name_matches
+    verified_api = sorted(pid for pid, app, _state, _age in rows
+        if pid in api_backend_pids and application_name_matches(app, api_application_name))
+    verified_additional = sorted(pid for pid, app, _state, _age in rows
+        if pid in additional_backend_pids and application_name_matches(app, additional_application_name))
+    credited = set(verified_api[:api_pool_capacity]) | set(verified_additional[:additional_pool_budget])
+    buckets = {"under_5_seconds": 0, "5_to_30_seconds": 0,
+        "30_to_120_seconds": 0, "120_seconds_or_more": 0, "unknown": 0}
+    for pid, _app, state, age in rows:
+        if pid in credited or state != "idle":
+            continue
+        if age is None:
+            key = "unknown"
+        elif age < 5:
+            key = "under_5_seconds"
+        elif age < 30:
+            key = "5_to_30_seconds"
+        elif age < 120:
+            key = "30_to_120_seconds"
+        else:
+            key = "120_seconds_or_more"
+        buckets[key] += 1
+    return buckets
+
+
+def _build_budget_snapshot(rows, *, role_connection_limit, pool_size, max_overflow,
+        api_process_count, reserved_connections, additional_pool_budget,
+        api_application_name, additional_application_name, api_backend_pids, additional_backend_pids):
+    from backend.app.connection_budget import attribute_runtime_sessions, calculate_connection_budget
+    api_pool_capacity = api_process_count * (pool_size + max_overflow)
+    ownership = attribute_runtime_sessions(
+        [(pid, app, state) for pid, app, state, _age in rows],
+        api_application_name=api_application_name, api_pool_budget=api_pool_capacity,
+        additional_application_name=additional_application_name,
+        additional_pool_budget=additional_pool_budget,
+        api_backend_pids=api_backend_pids, additional_backend_pids=additional_backend_pids)
+    budget = calculate_connection_budget(role_connection_limit=role_connection_limit,
+        pool_size=pool_size, max_overflow=max_overflow, api_process_count=api_process_count,
+        reserved_connections=reserved_connections, other_runtime_pool_budget=additional_pool_budget,
+        other_runtime_connections=ownership["other_concurrent_runtime_connections"])
+    budget.update(ownership)
+    budget["other_idle_session_age_buckets"] = _age_buckets_for_external_sessions(
+        rows, api_application_name=api_application_name,
+        additional_application_name=additional_application_name,
+        api_backend_pids=api_backend_pids, additional_backend_pids=additional_backend_pids,
+        api_pool_capacity=api_pool_capacity, additional_pool_budget=additional_pool_budget)
+    return budget
+
+
+def _finalize_budget_observation(snapshots: list[dict], window_ms: float) -> dict:
+    """Use two consecutive safe tail samples; keep initial/max counts for auditability."""
+    if len(snapshots) < 2:
+        raise ValueError("budget observation requires at least two samples")
+    initial, final = snapshots[0], snapshots[-1]
+    stable_after_initial = all(item.get("within_role_limit") is True for item in snapshots[1:])
+    result = dict(final)
+    result["within_role_limit"] = stable_after_initial
+    result.update({
+        "initial_external_session_count": initial["other_concurrent_runtime_connections"],
+        "external_session_counts_over_window": [item["other_concurrent_runtime_connections"]
+            for item in snapshots],
+        "maximum_external_session_count_over_window": max(
+            item["other_concurrent_runtime_connections"] for item in snapshots),
+        "initial_planned_connection_budget": initial["planned_connection_budget"],
+        "final_planned_connection_budget": final["planned_connection_budget"],
+        "budget_wait_resolved": (initial.get("within_role_limit") is False and stable_after_initial),
+        "budget_observation_samples": len(snapshots),
+        "budget_observation_window_ms": round(max(0.0, window_ms), 3),
+    })
+    return result
 
 
 def verify_ci_runtime_scope(conn) -> dict[str, str] | None:
@@ -171,9 +256,15 @@ def _local_role_test_tls_override(url, expected_role: str) -> bool:
             and admin_url.database == "erp_phase231" and admin_url.username == "postgres")
 
 
-def main() -> int:
+def main(*, dispose_engine: bool = True, preserve_api_identity: bool = False) -> int:
+    """Run read-only checks; optionally leave the shared API engine warm for serving."""
     from backend.scripts.local_env import load_cloud_local_env
     load_cloud_local_env(ROOT)
+    if not preserve_api_identity:
+        # Standalone CLI preflight labels its own connection. The integrated API
+        # launcher preserves the API label and uses this same engine for serving.
+        os.environ["ERPSON_DB_APPLICATION_NAME"] = "erp-son-cloud-preflight"
+        os.environ["ERPSON_DB_PROCESS_LABEL"] = "cloud_preflight"
     if os.getenv("ERPSON_CLOUD_TEST_ENABLE") != "1":
         return fail("Set ERPSON_CLOUD_TEST_ENABLE=1 to opt in; no database access attempted.")
     if os.getenv("ERPSON_SUPABASE_PROJECT_REF") != EXPECTED_REF:
@@ -217,8 +308,13 @@ def main() -> int:
     expected_tables = set(Base.metadata.tables)
     required_tables = expected_tables | {"alembic_version"}
     stage = "postgresql_connection"
+    from backend.app.database_diagnostics import pool_snapshot
+    pool_metrics_before = pool_snapshot(engine.pool, POOL_SIZE, MAX_OVERFLOW,
+        POOL_TIMEOUT_SECONDS, CONNECT_TIMEOUT_SECONDS)
     try:
+        pool_wait_started = time.perf_counter()
         with engine.connect() as conn:
+            preflight_pool_wait_ms = round((time.perf_counter() - pool_wait_started) * 1000, 3)
             version, role, superuser, bypass_rls, role_connection_limit = conn.execute(text("""
                 SELECT current_setting('server_version'), current_user,
                        r.rolsuper, r.rolbypassrls, r.rolconnlimit
@@ -234,48 +330,53 @@ def main() -> int:
             stage = "connection_budget_preflight"
             connection_budget = None
             if role == "erp_cloud_ci_runtime":
-                from backend.app.connection_budget import (
-                    calculate_connection_budget, attribute_runtime_sessions, ConnectionBudgetError)
-                session_rows = conn.execute(text("""
-                    SELECT pid, application_name, state
-                    FROM pg_stat_activity
-                    WHERE usename = current_user AND pid <> pg_backend_pid()
-                    ORDER BY pid
-                """)).all()
+                from backend.app.connection_budget import ConnectionBudgetError
+                from backend.app.database_diagnostics import pool_snapshot
+                from backend.app.runtime_connection_registry import active_backend_pids
                 api_process_count = int(os.getenv("ERPSON_DB_API_PROCESS_COUNT", "1"))
                 additional_pool_budget = int(os.getenv("ERPSON_DB_ADDITIONAL_RUNTIME_POOL_BUDGET", "0"))
-                api_pool_capacity = api_process_count * (int(POOL_SIZE) + int(MAX_OVERFLOW))
-                from backend.app.runtime_connection_registry import active_backend_pids
+                reserved_connections = int(os.getenv("ERPSON_DB_RESERVED_CONNECTIONS", "1"))
+                api_application_name = os.getenv("ERPSON_DB_API_APPLICATION_NAME", "")
+                additional_application_name = os.getenv("ERPSON_DB_ADDITIONAL_RUNTIME_APPLICATION_NAME", "")
                 registry_path = os.getenv("ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE", "")
                 api_backend_pids = active_backend_pids(registry_path, "cloud_api")
                 additional_backend_pids = active_backend_pids(registry_path, "opcua_e2e")
                 try:
-                    ownership = attribute_runtime_sessions(
-                        [(int(row[0]), row[1], row[2]) for row in session_rows],
-                        api_application_name=os.getenv("ERPSON_DB_API_APPLICATION_NAME", ""),
-                        api_pool_budget=api_pool_capacity,
-                        additional_application_name=os.getenv("ERPSON_DB_ADDITIONAL_RUNTIME_APPLICATION_NAME", ""),
-                        additional_pool_budget=additional_pool_budget,
-                        api_backend_pids=api_backend_pids,
-                        additional_backend_pids=additional_backend_pids)
-                    connection_budget = calculate_connection_budget(
+                    observation_started = time.monotonic()
+                    sampled_rows = [_read_runtime_sessions(conn)]
+                    # One warm engine connection serves all checks and the bounded,
+                    # read-only observation window; no temporary pooler client is opened.
+                    for _ in range(2):
+                        time.sleep(0.25)
+                        sampled_rows.append(_read_runtime_sessions(conn))
+                    snapshots = [_build_budget_snapshot(rows,
                         role_connection_limit=int(role_connection_limit), pool_size=int(POOL_SIZE),
                         max_overflow=int(MAX_OVERFLOW), api_process_count=api_process_count,
-                        reserved_connections=int(os.getenv("ERPSON_DB_RESERVED_CONNECTIONS", "1")),
-                        other_runtime_pool_budget=additional_pool_budget,
-                        other_runtime_connections=ownership["other_concurrent_runtime_connections"])
+                        reserved_connections=reserved_connections, additional_pool_budget=additional_pool_budget,
+                        api_application_name=api_application_name,
+                        additional_application_name=additional_application_name,
+                        api_backend_pids=api_backend_pids, additional_backend_pids=additional_backend_pids)
+                        for rows in sampled_rows]
+                    connection_budget = _finalize_budget_observation(
+                        snapshots, (time.monotonic() - observation_started) * 1000)
+                    connection_budget.update({
+                        "configured_pool_timeout_seconds": float(POOL_TIMEOUT_SECONDS),
+                        "configured_connect_timeout_seconds": int(CONNECT_TIMEOUT_SECONDS),
+                        "preflight_connection_excluded_from_observed_count": True,
+                        "preflight_connection_reused": not dispose_engine,
+                        "preflight_client_engine_disposed": bool(dispose_engine),
+                        "preflight_connection_checkouts": 1,
+                        "preflight_physical_connections_created": max(0,
+                            int(pool_snapshot(engine.pool, POOL_SIZE, MAX_OVERFLOW,
+                                POOL_TIMEOUT_SECONDS, CONNECT_TIMEOUT_SECONDS)["new_connection_count"])
+                            - int(pool_metrics_before["new_connection_count"])),
+                        "write_performed": False,
+                    })
                 except (ValueError, TypeError, ConnectionBudgetError):
                     return fail("Runtime connection budget configuration is invalid or the CI role has no finite connection limit.",
                         stage=stage, category="connection_budget_invalid")
-                connection_budget.update(ownership)
-                connection_budget.update({
-                    "configured_pool_timeout_seconds": float(POOL_TIMEOUT_SECONDS),
-                    "configured_connect_timeout_seconds": int(CONNECT_TIMEOUT_SECONDS),
-                    "preflight_connection_excluded_from_observed_count": True,
-                    "preflight_client_engine_disposed": True,
-                    "write_performed": False,
-                })
                 if not connection_budget["within_role_limit"]:
+                    connection_budget["block_reason"] = "connection_budget_exceeded"
                     try:
                         write_connection_budget_report(connection_budget)
                     except OSError:
@@ -310,13 +411,14 @@ def main() -> int:
             stage = "read_only_permission_probe"
             conn.execute(text("SELECT 1 FROM public.tenants LIMIT 0")).all()
             table_read_probe = True
-        stage = "connection_pool_probe"
-        pool_wait_started = time.perf_counter()
-        with engine.connect() as pooled:
-            pool_probe = pooled.execute(text("SELECT 1")).scalar_one()
-        preflight_pool_wait_ms = round((time.perf_counter() - pool_wait_started) * 1000, 3)
+            pool_probe = conn.execute(text("SELECT 1")).scalar_one()
         if connection_budget is not None:
+            pool_metrics_after = pool_snapshot(engine.pool, POOL_SIZE, MAX_OVERFLOW,
+                POOL_TIMEOUT_SECONDS, CONNECT_TIMEOUT_SECONDS)
             connection_budget["preflight_pool_wait_ms"] = preflight_pool_wait_ms
+            connection_budget["preflight_physical_connections_created"] = max(0,
+                int(pool_metrics_after["new_connection_count"]) - int(pool_metrics_before["new_connection_count"]))
+            connection_budget["preflight_connection_checkouts"] = 1
             write_connection_budget_report(connection_budget)
         print(json.dumps({
             "ok": True,
@@ -342,7 +444,8 @@ def main() -> int:
         return fail(f"PostgreSQL preflight failed during {stage} ({type(exc).__name__}); connection details suppressed.",
                     3, stage=stage, category="postgresql_check_failed")
     finally:
-        engine.dispose()
+        if dispose_engine:
+            engine.dispose()
 
 
 if __name__ == "__main__":

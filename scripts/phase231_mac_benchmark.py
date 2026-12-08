@@ -347,9 +347,10 @@ def main():
         parser.error("API URL must be a clean http(s) base URL without credentials/query/fragment.")
     if parsed.hostname not in {"localhost","127.0.0.1","::1"}:
         parser.error("Benchmark sends through the local authorized API only; direct remote URLs are refused.")
-    preflight=subprocess.run([sys.executable,str(ROOT/"backend/scripts/cloud_preflight.py")],cwd=ROOT,
-        env=os.environ.copy(),capture_output=True,text=True,check=False)
-    if preflight.returncode:parser.error("Read-only exact-project/TLS preflight failed; no benchmark request was sent.")
+    if os.getenv("ERPSON_CLOUD_STARTUP_PREFLIGHT") != "1":
+        preflight=subprocess.run([sys.executable,str(ROOT/"backend/scripts/cloud_preflight.py")],cwd=ROOT,
+            env=os.environ.copy(),capture_output=True,text=True,check=False)
+        if preflight.returncode:parser.error("Read-only exact-project/TLS preflight failed; no benchmark request was sent.")
     try:guard=FixtureCleanup(config,token,args.fixture_profile)
     except Exception as exc:parser.error(f"Synthetic fixture/cleanup preflight failed ({type(exc).__name__}); no request sent.")
     run_id=uuid.uuid4().hex[:12]
