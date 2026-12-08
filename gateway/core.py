@@ -35,14 +35,29 @@ class StoreAndForward:
                 event_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 event TEXT NOT NULL,
                 message_id TEXT NOT NULL,
-                recorded_at REAL NOT NULL
+                recorded_at REAL NOT NULL,
+                monotonic_ns INTEGER
             )""")
+            audit_columns = {row[1] for row in self.db.execute("PRAGMA table_info(gateway_audit)")}
+            if "monotonic_ns" not in audit_columns:
+                self.db.execute("ALTER TABLE gateway_audit ADD COLUMN monotonic_ns INTEGER")
         self.db.commit()
 
-    def _audit_locked(self, event: str, message_id: str) -> None:
+    def _audit_locked(self, event: str, message_id: str, monotonic_ns: int | None = None) -> None:
         if self.audit_enabled:
-            self.db.execute("INSERT INTO gateway_audit(event,message_id,recorded_at) VALUES(?,?,?)",
-                            (event, message_id, time.time()))
+            self.db.execute("INSERT INTO gateway_audit(event,message_id,recorded_at,monotonic_ns) VALUES(?,?,?,?)",
+                            (event, message_id, time.time(), monotonic_ns if monotonic_ns is not None else time.monotonic_ns()))
+
+    def source_read(self, payload: dict[str, Any]) -> None:
+        """Persist a source-read witness before the outbound queue insert for audit-enabled tests."""
+        if not self.audit_enabled:
+            return
+        message_id = str(payload.get("message_id") or "")
+        if not message_id:
+            raise ValueError("source-read witness requires a message ID")
+        with self.lock:
+            self._audit_locked("source_read", message_id)
+            self.db.commit()
 
     def audit_summary(self) -> dict[str, Any]:
         if not self.audit_enabled:
@@ -99,13 +114,16 @@ class StoreAndForward:
                     if old_payload.get("machine_id") != machine_id: continue
                     old_stamp = self._parse_stamp(old_payload)
                     if old_stamp is None or stamp >= old_stamp:
-                        self.db.execute("UPDATE outbound SET lane='history' WHERE message_id=?", (old_id,))
+                        cursor = self.db.execute("UPDATE outbound SET lane='history' WHERE message_id=? AND lane='live'", (old_id,))
+                        if cursor.rowcount == 1:
+                            self._audit_locked("lane_transition_superseded_to_history", old_id)
                     else:
                         lane = "history"
             self.db.execute("INSERT OR IGNORE INTO outbound(message_id,payload,created_at,lane) VALUES(?,?,?,?)",
                 (message_id,json.dumps(payload,allow_nan=False),now.isoformat(),lane))
             if self.db.execute("SELECT changes()").fetchone()[0] == 1:
                 self._audit_locked("generated", message_id)
+                self._audit_locked("lane_assigned_live" if lane == "live" else "lane_assigned_history", message_id)
             self.db.commit()
         return message_id
 
@@ -119,7 +137,10 @@ class StoreAndForward:
                 except (ValueError,TypeError): stamp=None
                 if stamp is None or stamp.timestamp() < cutoff: stale.append(mid)
             if stale:
-                self.db.executemany("UPDATE outbound SET lane='history' WHERE message_id=?", [(mid,) for mid in stale])
+                for mid in stale:
+                    cursor = self.db.execute("UPDATE outbound SET lane='history' WHERE message_id=? AND lane='live'", (mid,))
+                    if cursor.rowcount == 1:
+                        self._audit_locked("lane_transition_window_expired_to_history", mid)
                 self.db.commit()
 
     def pending(self, limit: int = 100) -> list[tuple[str, dict[str, Any]]]:
@@ -157,6 +178,7 @@ class StoreAndForward:
                     if cur.rowcount==1:
                         claimed.append((mid,json.loads(raw)))
                         self._audit_locked("claimed", mid)
+                        self._audit_locked(f"lane_claimed_{lane}", mid)
                 self.db.commit(); return claimed
             except Exception:
                 self.db.rollback(); raise
@@ -168,8 +190,13 @@ class StoreAndForward:
             else:
                 cursor=self.db.execute("DELETE FROM outbound WHERE message_id=?",(message_id,))
             if cursor.rowcount == 1:
+                self._audit_locked("valid_ack_received", message_id)
                 self._audit_locked("duplicate_ack" if duplicate else "acknowledged", message_id)
-            self.db.commit();return cursor.rowcount==1
+            self.db.commit()
+            if cursor.rowcount == 1 and self.audit_enabled:
+                self._audit_locked("sqlite_ack_commit_complete", message_id)
+                self.db.commit()
+            return cursor.rowcount==1
 
     def failed(self, message_id: str, error: str, permanent: bool = False, worker_id: str | None = None, **_legacy) -> None:
         """Retry transient failures forever with capped backoff; permanent rejects remain in SQLite and are manually reprocessable."""
@@ -386,6 +413,11 @@ class HttpDelivery:
         batch=self.store.claim(lane,self.batch_size,owner,self.lease_seconds)
         if not batch:return 0
         request_start=time.perf_counter();self.metrics.increment("http_request")
+        if self.store.audit_enabled:
+            with self.store.lock:
+                for message_id, _payload in batch:
+                    self.store._audit_locked("http_request_started", message_id)
+                self.store.db.commit()
         try:
             headers={"X-Gateway-Token":self.token}
             if self.run_id:
@@ -393,6 +425,11 @@ class HttpDelivery:
             response=self.client.post(self.api_url+"/api/telemetry/ingest/batch",
                 json={"messages":[payload for _,payload in batch]},headers=headers)
             elapsed=(time.perf_counter()-request_start)*1000;self.metrics.observe("http_ms",elapsed)
+            if self.store.audit_enabled:
+                with self.store.lock:
+                    for message_id, _payload in batch:
+                        self.store._audit_locked("http_response_received", message_id)
+                    self.store.db.commit()
             if response.status_code>=400:
                 self.metrics.increment("http_error")
                 permanent=response.status_code in (400,401,403,404,413,422)
@@ -504,12 +541,14 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
                     if values:
                         if values.get("sensor_quality") == "BAD": quality = "BAD"
                         elif values.get("sensor_quality") == "UNCERTAIN" and quality == "GOOD": quality = "UNCERTAIN"
-                        store.enqueue({"schema_version": 1, "message_id": str(uuid.uuid4()),
+                        sample = {"schema_version": 1, "message_id": str(uuid.uuid4()),
                             "tenant_id": tenant_id, "factory_id": factory_id, "gateway_id": gateway_id,
                             "machine_id": machine["machine_id"], "timestamp": (source_ts or datetime.now(timezone.utc)).isoformat(),
                             "gateway_received_at": datetime.now(timezone.utc).isoformat(),
                             "source": "simulation" if config.get("source") == "simulation" else "opcua",
-                            "values": values, "quality": quality})
+                            "values": values, "quality": quality}
+                        store.source_read(sample)
+                        store.enqueue(sample)
                         if metrics: metrics.increment("new"); metrics.mark_read()
                 if metrics: metrics.observe("poll_ms", (time.perf_counter()-poll_started)*1000)
                 if stopping(): break
