@@ -83,6 +83,7 @@ def test_runner_local_proxy_fails_transport_and_withholds_committed_ack():
                     await client.post(proxy.url + "/api/telemetry/ingest/batch",
                                       json={"messages": [{"message_id": "lost-ack-id"}]})
                 assert proxy.dropped_ack_ids == ["lost-ack-id"]
+                assert proxy.dropped_ack_statuses == [200]
                 assert proxy.blocked_request_count == 1 and proxy.dropped_ack_count == 1
                 assert proxy.upstream_transport_error_count == 0 and proxy.upstream_http_error_count == 0
         finally:

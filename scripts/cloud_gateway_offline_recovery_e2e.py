@@ -436,6 +436,7 @@ async def _scenario_b(temp: Path, proxy: GatewayFaultProxy, token: str, cleanup)
         proxy.drop_next_ack = True
         blocked_before = proxy.blocked_request_count
         dropped_before = proxy.dropped_ack_count
+        dropped_status_count_before = len(proxy.dropped_ack_statuses)
         upstream_transport_before = proxy.upstream_transport_error_count
         upstream_http_before = proxy.upstream_http_error_count
         await gateway.start()
@@ -451,6 +452,9 @@ async def _scenario_b(temp: Path, proxy: GatewayFaultProxy, token: str, cleanup)
             await asyncio.sleep(.1)
         if not committed_inflight:
             raise RuntimeError("abrupt_scenario_no_committed_inflight_row")
+        dropped_statuses = proxy.dropped_ack_statuses[dropped_status_count_before:]
+        if not dropped_statuses or any(status != 200 for status in dropped_statuses):
+            raise RuntimeError("lost_ack_server_commit_status_not_success")
         before = queue_snapshot(sqlite_path)
         ids |= set(before.get("generated_ids", set())) | set(before.get("live_source_manifest_ids", set()))
         kill_started = time.monotonic()
@@ -514,6 +518,8 @@ async def _scenario_b(temp: Path, proxy: GatewayFaultProxy, token: str, cleanup)
             "source_witness_mismatch_count": len(_source_manifest_ids(sqlite_path) - set(final.get("generated_ids", set()))),
             "retry_count": sum(1 for event, _, _ in final.get("audit", []) if event == "retry"),
             "committed_inflight_at_kill": len(committed_inflight),
+            "server_commit_confirmed": bool(dropped_statuses) and all(status == 200 for status in dropped_statuses),
+            "committed_response_status": 200 if dropped_statuses else None,
             "recovered_lease_count": len(committed_inflight & set(final.get("acknowledged_ids", set()))),
             "expected_transport_failure_count": (proxy.blocked_request_count - blocked_before
                 + proxy.dropped_ack_count - dropped_before),
@@ -554,6 +560,7 @@ async def _scenario_c(temp: Path, proxy: GatewayFaultProxy, token: str, cleanup)
         proxy.drop_next_ack = True
         dropped_before = proxy.dropped_ack_count
         dropped_ids_before = len(proxy.dropped_ack_ids)
+        dropped_status_count_before = len(proxy.dropped_ack_statuses)
         await gateway.start()
         deadline = time.monotonic() + 60
         target_ids: set[str] = set()
@@ -565,6 +572,9 @@ async def _scenario_c(temp: Path, proxy: GatewayFaultProxy, token: str, cleanup)
             await asyncio.sleep(.1)
         if not target_ids:
             raise RuntimeError("lost_ack_fault_not_observed")
+        dropped_statuses = proxy.dropped_ack_statuses[dropped_status_count_before:]
+        if not dropped_statuses or any(status != 200 for status in dropped_statuses):
+            raise RuntimeError("lost_ack_server_commit_status_not_success")
         after_lost_ack = queue_snapshot(sqlite_path)
         retained_ids = target_ids & set(after_lost_ack.get("outbound_ids", set()))
         deadline = time.monotonic() + 120
@@ -592,6 +602,8 @@ async def _scenario_c(temp: Path, proxy: GatewayFaultProxy, token: str, cleanup)
             "read_witness_not_committed_count": len(_source_manifest_ids(sqlite_path) - set(final.get("generated_ids", set()))),
             "retry_count": sum(1 for event, _, _ in final.get("audit", []) if event == "retry"),
             "committed_ack_lost_count": proxy.dropped_ack_count - dropped_before,
+            "server_commit_confirmed": bool(dropped_statuses) and all(status == 200 for status in dropped_statuses),
+            "committed_response_status": 200 if dropped_statuses else None,
             "lost_ack_ids_retained_before_retry": len(retained_ids),
             "same_ids_retried": len(repeated), "retry_ids_match": repeated == target_ids,
             "queue_empty_after_stop": int(final.get("total") or -1) == 0,
@@ -814,7 +826,8 @@ def main() -> int:
         category = str(exc) if str(exc) in {"preflight_scope_blocked", "cloud_credentials_missing",
             "connection_budget_profile_mismatch", "server_settlement_unconfirmed",
             "abrupt_scenario_no_committed_inflight_row", "manifest_changed_while_gateway_stopped",
-            "restart_database_or_config_identity_changed", "lost_ack_fault_not_observed"} else type(exc).__name__
+            "restart_database_or_config_identity_changed", "lost_ack_fault_not_observed",
+            "lost_ack_server_commit_status_not_success"} else type(exc).__name__
         report["status"] = "blocked" if cleanup is None and report["status"] == "blocked" else "failed"
         report["failure_category"] = category
         report["failed_conditions"] = [category]

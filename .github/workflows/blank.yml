@@ -64,6 +64,59 @@ jobs:
               print(f"::error title=pytest failure::{safe}")
           PY
           fi
+          if [ "$result" -eq 0 ]; then
+            python - "$RUNNER_TEMP/pytest.log" <<'PY'
+          from pathlib import Path
+          import json, sys
+          log=Path(sys.argv[1]).read_text(errors="replace").splitlines()
+          scenarios={}
+          for name in ("A", "B", "C"):
+              marker=f"::notice title=Phase 2.4.1 Scenario {name}::"
+              matches=[line.split(marker,1)[1].strip() for line in log if marker in line]
+              if len(matches) != 1:
+                  print(f"::error title=Phase 2.4.1 integration evidence::{name}: expected one successful disposable PostgreSQL 17 scenario report, found {len(matches)}")
+                  raise SystemExit(1)
+              scenarios[name]=json.loads(matches[0])
+          a,b,c=scenarios["A"],scenarios["B"],scenarios["C"]
+          if (a.get("outage_seconds",0) < 120 or a.get("outage_generated_ids",0) <= 0
+                  or a.get("source_witness_mismatch") != 0 or a.get("queue_growth",0) <= 0
+                  or a.get("retry_count",0) <= 0 or a.get("expected_transport_failures",0) <= 0
+                  or a.get("live_claimed",0) <= 0 or a.get("history_claimed",0) <= 0
+                  or a.get("recovery_to_first_offline_ack_seconds") is None
+                  or a.get("offline_backlog_drain_seconds") is None
+                  or a.get("post_recovery_live_ack_latency_ms",{}).get("count",0) <= 0
+                  or a.get("final_queue") != 0 or a.get("error_queue") != 0
+                  or a.get("unexpected_transport_failures") != 0
+                  or not (a.get("durable_generated_ids") == a.get("acknowledged_ids")
+                          == a.get("telemetry_rows") == a.get("receipt_rows"))):
+              print("::error title=Phase 2.4.1 integration evidence::Scenario A PostgreSQL recovery acceptance summary did not reconcile")
+              raise SystemExit(1)
+          if (b.get("committed_pending_before_kill",0) <= 0
+                  or b.get("committed_inflight_at_kill",0) <= 0
+                  or b.get("committed_ids_survived_after_restart",0) != b.get("committed_pending_before_kill")
+                  or b.get("recovered_lease_count",0) <= 0 or b.get("final_queue") != 0
+                  or b.get("error_queue") != 0 or b.get("sqlite_integrity") != "ok"
+                  or b.get("unexpected_transport_failures") != 0
+                  or not (b.get("durable_generated_ids") == b.get("acknowledged_ids")
+                          == b.get("telemetry_rows") == b.get("receipt_rows"))):
+              print("::error title=Phase 2.4.1 integration evidence::Scenario B PostgreSQL recovery acceptance summary did not reconcile")
+              raise SystemExit(1)
+          if not all(c.get(key) is True for key in (
+                  "api_original_commit_confirmed", "original_valid_ack_withheld",
+                  "queue_retained_before_retry", "same_message_id_retried",
+                  "idempotent_valid_ack_received", "queue_removed_after_valid_ack")):
+              print("::error title=Phase 2.4.1 integration evidence::Scenario C PostgreSQL lost-ACK/idempotency evidence was incomplete")
+              raise SystemExit(1)
+          if c.get("telemetry_rows_after_retry") != 1 or c.get("receipt_rows_after_retry") != 1:
+              print("::error title=Phase 2.4.1 integration evidence::Scenario C expected exactly one telemetry and one receipt row")
+              raise SystemExit(1)
+          for name, data in scenarios.items():
+              payload=json.dumps(data,sort_keys=True,separators=(",",":"))
+              print(f"::notice title=Phase 2.4.1 PostgreSQL Scenario {name}::{payload}")
+          PY
+            summary_result=$?
+            if [ "$summary_result" -ne 0 ]; then result="$summary_result"; fi
+          fi
           exit "$result"
       - name: Reproduce successful slow responses with exact Gateway backlog and live workload
         shell: bash

@@ -667,8 +667,12 @@ def test_production_gateway_120s_offline_and_abrupt_same_file_restart(real_api_p
                 assert snapshots[machine_id].message_id == newest.message_id
             print("::notice title=Phase 2.4.1 Scenario A::" + json.dumps({
                 "outage_seconds": round(fault_stop - fault_start, 3),
-                "source_read_ids": len(a_source_ids), "outage_generated_ids": len(offline_live_ids),
+                "source_read_ids": len(a_source_ids),
+                "source_witness_mismatch": len(a_source_ids - set(final_a["generated_ids"])),
+                "outage_generated_ids": len(offline_live_ids),
                 "durable_generated_ids": len(a_generated), "acknowledged_ids": len(a_acked),
+                "live_claimed": events.count("lane_claimed_live"),
+                "history_claimed": events.count("lane_claimed_history"),
                 "telemetry_rows": len(a_rows), "receipt_rows": len(a_receipt_rows),
                 "queue_initial": int(before["total"]), "queue_peak": peak,
                 "queue_growth": max(0, peak - int(before["total"])),

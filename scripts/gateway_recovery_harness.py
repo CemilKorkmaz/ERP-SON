@@ -41,6 +41,7 @@ class GatewayFaultProxy:
         self.upstream_http_error_count = 0
         self.observed_ids: list[list[str]] = []
         self.dropped_ack_ids: list[str] = []
+        self.dropped_ack_statuses: list[int] = []
         self._server: uvicorn.Server | None = None
         self._server_task: asyncio.Task | None = None
         self._port: int | None = None
@@ -121,6 +122,7 @@ class GatewayFaultProxy:
             self.drop_next_ack = False
             self.dropped_ack_count += 1
             self.dropped_ack_ids.extend(request_ids)
+            self.dropped_ack_statuses.extend([int(response.status_code)] * len(request_ids))
             await asyncio.sleep(self.lost_ack_delay_seconds)
             return
         response_headers = [(key.lower().encode("latin-1"), value.encode("latin-1"))
