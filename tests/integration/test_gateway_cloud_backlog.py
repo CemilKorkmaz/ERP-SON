@@ -566,8 +566,9 @@ def test_production_gateway_120s_offline_and_abrupt_same_file_restart(real_api_p
         try:
             # Scenario A: a real outbound interruption while all three OPC UA simulator machines
             # remain reachable. The injected history tests fairness but is not outage evidence.
-            a_path = tmp_path / "phase241-offline.sqlite3"
-            a_run = ProductionGatewayRun(workdir=tmp_path / "scenario-a", sqlite_path=a_path,
+            a_dir = tmp_path / "scenario-a"
+            a_path = a_dir / "phase241-offline.sqlite3"
+            a_run = ProductionGatewayRun(workdir=a_dir, sqlite_path=a_path,
                 proxy_url=proxy.url, token=ctx["token"], run_id=uuid4().hex[:12],
                 tenant_id=TENANT_A, factory_id=FACTORY, gateway_id=GATEWAY,
                 machine_ids=tuple(MACHINES), read_timeout_seconds=5, batch_size=25)
@@ -686,7 +687,8 @@ def test_production_gateway_120s_offline_and_abrupt_same_file_restart(real_api_p
             # Scenario B: hold a response after actual API commit, kill the Gateway abruptly with
             # committed leased rows, leave the simulator running, then restart the exact file/config.
             b_dir = tmp_path / "scenario-b"
-            b_path = tmp_path / "phase241-abrupt.sqlite3"
+            b_path = b_dir / "phase241-abrupt.sqlite3"
+            assert a_path.with_name("live-source-manifest.jsonl") != b_path.with_name("live-source-manifest.jsonl")
             b_run = ProductionGatewayRun(workdir=b_dir, sqlite_path=b_path, proxy_url=proxy.url,
                 token=ctx["token"], run_id=uuid4().hex[:12], tenant_id=TENANT_A,
                 factory_id=FACTORY, gateway_id=GATEWAY, machine_ids=tuple(MACHINES),
@@ -733,7 +735,9 @@ def test_production_gateway_120s_offline_and_abrupt_same_file_restart(real_api_p
             assert b_run.startup_duration_seconds is not None
             assert b_run.config_path.read_bytes() == config_before
             assert (b_path.resolve(), b_path.stat().st_ino) == file_identity
-            assert queue_snapshot(b_path)["outbound_ids"] >= committed_pending
+            after_restart = queue_snapshot(b_path)
+            survived_after_restart = set(after_restart["outbound_ids"])
+            assert survived_after_restart >= committed_pending
             leases_after_restart, _ = _lease_ids(b_path)
             assert leases_after_restart & dropped_ids, "restart must not prematurely reclaim a live lease"
             restart_epoch = time.monotonic()
@@ -781,7 +785,7 @@ def test_production_gateway_120s_offline_and_abrupt_same_file_restart(real_api_p
             print("::notice title=Phase 2.4.1 Scenario B::" + json.dumps({
                 "committed_pending_before_kill": len(committed_pending),
                 "committed_inflight_at_kill": len(active_leases & set(dropped_ids)),
-                "committed_ids_survived": len(committed_pending & set(queue_snapshot(b_path)["outbound_ids"])),
+                "committed_ids_survived_after_restart": len(committed_pending & survived_after_restart),
                 "gateway_process_downtime_seconds": round(restart_process_started - kill_finished, 3),
                 "restart_initialization_seconds": round(b_run.startup_duration_seconds or 0, 3),
                 "restart_ready_seconds": round(restart_started - restart_process_started, 3),
