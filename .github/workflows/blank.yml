@@ -66,7 +66,25 @@ jobs:
           fi
           exit "$result"
       - name: Reproduce successful slow responses with exact Gateway backlog and live workload
-        run: ERPSON_PHASE232_SLOW_SUCCESS_PROFILE=1 pytest -q -s --tb=short tests/integration/test_gateway_cloud_backlog.py::test_full_3500_gateway_backlog_with_live_sampling_and_restricted_postgres_role
+        shell: bash
+        run: |
+          set +e
+          ERPSON_PHASE232_SLOW_SUCCESS_PROFILE=1 pytest -q -s --tb=short tests/integration/test_gateway_cloud_backlog.py::test_full_3500_gateway_backlog_with_live_sampling_and_restricted_postgres_role > "$RUNNER_TEMP/phase232-slow-success.log" 2>&1
+          result=$?
+          cat "$RUNNER_TEMP/phase232-slow-success.log"
+          if [ "$result" -ne 0 ]; then
+            python - "$RUNNER_TEMP/phase232-slow-success.log" <<'PY'
+          from pathlib import Path
+          import sys
+          import re
+          lines=Path(sys.argv[1]).read_text(errors="replace").splitlines()
+          matches=[line for line in lines if re.search(r"(^FAILED |^ERROR |^E  |AssertionError|OperationalError|ProgrammingError|psycopg.errors|== .*failed|Traceback)",line)]
+          for line in (matches or lines[-15:])[-15:]:
+              safe=line.replace("%","%25").replace("\r","%0D").replace("\n","%0A").replace(":","%3A")
+              print(f"::error title=slow-success pytest failure::{safe}")
+          PY
+          fi
+          exit "$result"
       - run: npm ci --no-audit --no-fund
         working-directory: frontend
       - name: Install headless Chromium for secret-free browser regression
