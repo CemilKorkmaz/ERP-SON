@@ -8,9 +8,10 @@ import httpx
 
 class StoreAndForward:
     """Durable SQLite queue with additive migration, latest-per-machine live lane and leases."""
-    def __init__(self, path: str = "gateway.sqlite3"):
+    def __init__(self, path: str = "gateway.sqlite3", audit_enabled: bool = False):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, check_same_thread=False, timeout=30)
+        self.audit_enabled = audit_enabled
         self.lock = threading.RLock()
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
@@ -28,7 +29,48 @@ class StoreAndForward:
             message_id TEXT PRIMARY KEY, payload TEXT NOT NULL, created_at TEXT NOT NULL,
             moved_at TEXT NOT NULL, attempts INTEGER NOT NULL, last_error TEXT NOT NULL)""")
         self.db.execute("CREATE INDEX IF NOT EXISTS ix_outbound_lane_ready ON outbound(lane,error_blocked,retry_after,lease_until,created_at)")
+        if self.audit_enabled:
+            self.db.execute("""CREATE TABLE IF NOT EXISTS gateway_audit (
+                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                recorded_at REAL NOT NULL
+            )""")
         self.db.commit()
+
+    def _audit_locked(self, event: str, message_id: str) -> None:
+        if self.audit_enabled:
+            self.db.execute("INSERT INTO gateway_audit(event,message_id,recorded_at) VALUES(?,?,?)",
+                            (event, message_id, time.time()))
+
+    def audit_summary(self) -> dict[str, Any]:
+        if not self.audit_enabled:
+            return {"generated_ids": set(), "acknowledged_ids": set(), "retry_count": 0,
+                    "duplicate_count": 0, "duplicate_enqueue_count": 0}
+        with self.lock:
+            generated = {row[0] for row in self.db.execute(
+                "SELECT DISTINCT message_id FROM gateway_audit WHERE event='generated'")}
+            acknowledged = {row[0] for row in self.db.execute(
+                "SELECT DISTINCT message_id FROM gateway_audit WHERE event IN ('acknowledged','duplicate_ack')")}
+            retry_count = self.db.execute(
+                "SELECT count(*) FROM gateway_audit WHERE event='retry'").fetchone()[0]
+            duplicate_count = self.db.execute(
+                "SELECT count(*) FROM gateway_audit WHERE event='duplicate_ack'").fetchone()[0]
+            duplicate_enqueue_count = self.db.execute(
+                "SELECT count(*) FROM gateway_audit WHERE event='duplicate_enqueue'").fetchone()[0]
+        return {"generated_ids": generated, "acknowledged_ids": acknowledged,
+                "retry_count": int(retry_count), "duplicate_count": int(duplicate_count),
+                "duplicate_enqueue_count": int(duplicate_enqueue_count)}
+
+    def queue_ids(self) -> set[str]:
+        with self.lock:
+            return {row[0] for row in self.db.execute("SELECT message_id FROM outbound")}
+
+    def prepare_shutdown_drain(self) -> None:
+        """Make retryable, unleased records eligible for the bounded final delivery window."""
+        with self.lock:
+            self.db.execute("UPDATE outbound SET retry_after=0 WHERE error_blocked=0 AND lease_owner IS NULL")
+            self.db.commit()
 
     @staticmethod
     def _parse_stamp(payload: dict[str, Any]) -> datetime | None:
@@ -43,7 +85,10 @@ class StoreAndForward:
         now = datetime.now(timezone.utc); stamp = self._parse_stamp(payload)
         lane = "live" if stamp and (now - stamp).total_seconds() <= live_window_seconds else "history"
         with self.lock:
-            if self.db.execute("SELECT 1 FROM outbound WHERE message_id=?",(message_id,)).fetchone(): return message_id
+            if self.db.execute("SELECT 1 FROM outbound WHERE message_id=?",(message_id,)).fetchone():
+                self._audit_locked("duplicate_enqueue", message_id)
+                self.db.commit()
+                return message_id
             machine_id = payload.get("machine_id")
             if machine_id and lane == "live":
                 live_rows = self.db.execute("SELECT message_id,payload FROM outbound WHERE lane='live' AND error_blocked=0").fetchall()
@@ -58,6 +103,8 @@ class StoreAndForward:
                         lane = "history"
             self.db.execute("INSERT OR IGNORE INTO outbound(message_id,payload,created_at,lane) VALUES(?,?,?,?)",
                 (message_id,json.dumps(payload,allow_nan=False),now.isoformat(),lane))
+            if self.db.execute("SELECT changes()").fetchone()[0] == 1:
+                self._audit_locked("generated", message_id)
             self.db.commit()
         return message_id
 
@@ -106,17 +153,21 @@ class StoreAndForward:
                 claimed=[]
                 for mid,raw in rows:
                     cur=self.db.execute("UPDATE outbound SET lease_owner=?,lease_until=? WHERE message_id=? AND (lease_owner IS NULL OR lease_until<=?)",(worker_id,now+lease_seconds,mid,now))
-                    if cur.rowcount==1: claimed.append((mid,json.loads(raw)))
+                    if cur.rowcount==1:
+                        claimed.append((mid,json.loads(raw)))
+                        self._audit_locked("claimed", mid)
                 self.db.commit(); return claimed
             except Exception:
                 self.db.rollback(); raise
 
-    def acknowledged(self, message_id: str, worker_id: str | None = None) -> bool:
+    def acknowledged(self, message_id: str, worker_id: str | None = None, duplicate: bool = False) -> bool:
         with self.lock:
             if worker_id:
                 cursor=self.db.execute("DELETE FROM outbound WHERE message_id=? AND lease_owner=?",(message_id,worker_id))
             else:
                 cursor=self.db.execute("DELETE FROM outbound WHERE message_id=?",(message_id,))
+            if cursor.rowcount == 1:
+                self._audit_locked("duplicate_ack" if duplicate else "acknowledged", message_id)
             self.db.commit();return cursor.rowcount==1
 
     def failed(self, message_id: str, error: str, permanent: bool = False, worker_id: str | None = None, **_legacy) -> None:
@@ -130,11 +181,13 @@ class StoreAndForward:
                     (message_id,row[0],row[1],datetime.now(timezone.utc).isoformat(),attempts,error[:500]))
                 self.db.execute("UPDATE outbound SET attempts=?,last_error=?,error_blocked=1,lease_owner=NULL,lease_until=NULL,retry_after=0 WHERE message_id=?",
                     (attempts,error[:500],message_id))
+                self._audit_locked("rejected", message_id)
             else:
                 jittered=.5*(2**min(attempts,9))*(.8+(uuid.uuid4().int%4000)/10000)
                 delay=min(300.0,jittered)
                 self.db.execute("UPDATE outbound SET attempts=?,last_error=?,retry_after=?,last_attempt_at=?,lease_owner=NULL,lease_until=NULL WHERE message_id=?",
                     (attempts,error[:500],time.time()+delay,time.time(),message_id))
+                self._audit_locked("retry", message_id)
             self.db.commit()
 
     def requeue_errors(self, limit: int = 100) -> int:
@@ -153,7 +206,8 @@ class StoreAndForward:
             counts={"pending":len(rows),"live_pending":int(self.db.execute("SELECT count(*) FROM outbound WHERE lane='live' AND error_blocked=0").fetchone()[0]),
                 "history_pending":int(self.db.execute("SELECT count(*) FROM outbound WHERE lane='history' AND error_blocked=0").fetchone()[0]),
                 "error_queue":int(self.db.execute("SELECT count(*) FROM error_queue").fetchone()[0]),
-                "blocked_pending":int(self.db.execute("SELECT count(*) FROM outbound WHERE error_blocked=1").fetchone()[0])}
+                "blocked_pending":int(self.db.execute("SELECT count(*) FROM outbound WHERE error_blocked=1").fetchone()[0]),
+                "in_flight":int(self.db.execute("SELECT count(*) FROM outbound WHERE lease_until>?",(time.time(),)).fetchone()[0])}
             ages=[]
             for (created,) in rows:
                 try:
@@ -257,7 +311,7 @@ class GatewayMetrics:
                 "total_generated":totals.get("new",0),"total_acknowledged":totals.get("ack",0),
                 "http_requests":counts.get("http_request",0),
                 "live_pending":queue["live_pending"],"history_pending":queue["history_pending"],
-                "pending":queue["pending"],"blocked_pending":queue["blocked_pending"],"error_queue":queue["error_queue"],
+                "pending":queue["pending"],"in_flight":queue["in_flight"],"blocked_pending":queue["blocked_pending"],"error_queue":queue["error_queue"],
                 "oldest_pending_age_seconds":queue["oldest_pending_age_seconds"],
                 "newest_pending_age_seconds":queue["newest_pending_age_seconds"],
                 "inserted":counts.get("inserted",0),"duplicates":counts.get("duplicate",0),
@@ -344,7 +398,7 @@ class HttpDelivery:
             for mid,queued_payload in batch:
                 item=outcomes.get(mid)
                 if item and item.get("accepted") is True:
-                    if self.store.acknowledged(mid,worker_id=owner):
+                    if self.store.acknowledged(mid,worker_id=owner,duplicate=bool(item.get("duplicate"))):
                         acked+=1;self.metrics.increment("duplicate" if item.get("duplicate") else "inserted")
                         stamp=self.store._parse_stamp(queued_payload)
                         if stamp:
@@ -443,7 +497,8 @@ def run_http_gateway(config_path: str) -> None:
         if not token:
             if os.getenv("APP_ENV","local").lower() not in {"local","demo","test"}:raise RuntimeError("GATEWAY_TOKEN is required outside local/demo/test mode")
             token="demo-gateway-token"
-    store=StoreAndForward(config.get("sqlite_path","gateway-data/gateway.sqlite3"))
+    store=StoreAndForward(config.get("sqlite_path","gateway-data/gateway.sqlite3"),
+        audit_enabled=bool(config.get("e2e_audit_enabled",False)))
     stats=GatewayMetrics()
     if transport=="mqtt":delivery=MqttDelivery(store,config)
     else:
@@ -463,24 +518,46 @@ def run_http_gateway(config_path: str) -> None:
 
     async def run():
         import signal
-        stop_event=asyncio.Event();worker_tasks=[]
+        stop_event=asyncio.Event();collector_stopped=asyncio.Event();worker_tasks=[]
+        shutdown_reason={"value":"normal_exit"};shutdown_started={"at":None}
+        drain_timeout=float(config.get("shutdown_drain_timeout_seconds",20))
+        if not 0 <= drain_timeout <= 300:
+            raise ValueError("shutdown_drain_timeout_seconds must be between 0 and 300")
+        def request_stop(sig=None):
+            if shutdown_started["at"] is None:
+                shutdown_started["at"]=time.monotonic()
+            if sig is not None:
+                shutdown_reason["value"]=f"signal_{sig.name.lower()}"
+            stop_event.set()
         async def sleep_or_stop(seconds:float):
             try:await asyncio.wait_for(stop_event.wait(),timeout=seconds)
             except asyncio.TimeoutError:pass
         loop=asyncio.get_running_loop()
         for sig in (signal.SIGINT,signal.SIGTERM):
-            try:loop.add_signal_handler(sig,stop_event.set)
+            try:loop.add_signal_handler(sig,request_stop,sig)
             except (NotImplementedError,RuntimeError):
-                try:signal.signal(sig,lambda *_:loop.call_soon_threadsafe(stop_event.set))
+                try:signal.signal(sig,lambda *_args,sig=sig:loop.call_soon_threadsafe(request_stop,sig))
                 except (ValueError,AttributeError):pass
+        async def send_one(lane:str,worker_id:str)->int:
+            try:return await asyncio.to_thread(delivery.send_lane_once,lane,worker_id)
+            except asyncio.CancelledError:raise
+            except Exception as exc:
+                logging.error("gateway_sender_failed lane=%s category=%s",lane,type(exc).__name__)
+                return 0
         async def sender(lane:str):
             worker_id=f"{delivery.worker_id}:{lane}:{uuid.uuid4().hex[:8]}"
             interval=float(config.get("live_flush_interval_seconds",.25) if lane=="live" else config.get("flush_interval_seconds",1))
-            while not stop_event.is_set():
-                try:sent=await asyncio.to_thread(delivery.send_lane_once,lane,worker_id)
-                except asyncio.CancelledError:raise
-                except Exception as exc:logging.error("gateway_sender_failed lane=%s category=%s",lane,type(exc).__name__);sent=0
-                await sleep_or_stop(min(.05,interval) if sent else interval)
+            while True:
+                if stop_event.is_set() and collector_stopped.is_set():
+                    if store.count()==0 or time.monotonic()>=drain_deadline["at"]:
+                        return
+                sent=await send_one(lane,worker_id)
+                if stop_event.is_set():
+                    # Stop after the collector is quiescent only when the real durable queue is
+                    # empty or the configured bounded drain window expires. Never fake an ACK.
+                    await asyncio.sleep(min(.25,interval) if sent else min(.5,max(.05,interval)))
+                else:
+                    await sleep_or_stop(min(.05,interval) if sent else interval)
         async def heartbeat_loop():
             interval=max(5.0,float(config.get("heartbeat_interval_seconds",30)))
             while not stop_event.is_set():
@@ -494,10 +571,14 @@ def run_http_gateway(config_path: str) -> None:
                     snapshot=stats.snapshot(store,float(config.get("poll_interval_seconds",2)),bool(stats.opcua_connected))
                     logging.info("gateway_metrics %s",json.dumps(snapshot,sort_keys=True,separators=(",",":")))
         async def mqtt_sender():
-            while not stop_event.is_set():
+            while True:
+                if stop_event.is_set() and collector_stopped.is_set():
+                    if store.count()==0 or time.monotonic()>=drain_deadline["at"]:return
                 sent=await asyncio.to_thread(delivery.flush_once)
                 if sent:logging.info("mqtt_publish_confirmed count=%d queue=%s",sent,store.metrics())
-                await sleep_or_stop(float(config.get("flush_interval_seconds",1)))
+                if stop_event.is_set():await asyncio.sleep(.25)
+                else:await sleep_or_stop(float(config.get("flush_interval_seconds",1)))
+        drain_deadline={"at":float("inf")}
         collector=asyncio.create_task(poll_opcua(config,store,stats),name="opcua-collector")
         if transport=="mqtt":worker_tasks.append(asyncio.create_task(mqtt_sender(),name="mqtt-sender"))
         else:
@@ -506,12 +587,41 @@ def run_http_gateway(config_path: str) -> None:
             worker_tasks.extend(asyncio.create_task(sender("history"),name=f"history-batch-sender-{i}") for i in range(history_workers))
             worker_tasks.append(asyncio.create_task(heartbeat_loop(),name="gateway-heartbeat"))
             worker_tasks.append(asyncio.create_task(report_loop(),name="gateway-metrics"))
-        try:await stop_event.wait()
+        try:
+            await stop_event.wait()
         finally:
-            stop_event.set();collector.cancel()
+            request_stop()
+            collector.cancel()
             await asyncio.gather(collector,return_exceptions=True)
-            # Let already claimed HTTP requests finish/timeout before closing SQLite/client resources.
+            # Collector is now quiescent: no further SQLite enqueue can race the drain.
+            collector_stopped.set()
+            drain_started=time.monotonic()
+            queue_at_drain={"start":store.count()}
+            store.prepare_shutdown_drain()
+            drain_deadline["at"]=drain_started+drain_timeout
+            # Let currently leased HTTP requests finish and allow retryable queue rows to be
+            # delivered until the finite deadline; error-blocked rows remain durable.
             await asyncio.gather(*worker_tasks,return_exceptions=True)
+            shutdown_duration=time.monotonic()-(shutdown_started["at"] or time.monotonic())
+            queue=store.metrics()
+            drain_duration=time.monotonic()-drain_started
+            status={"shutdown_reason":shutdown_reason["value"],"shutdown_duration_seconds":round(shutdown_duration,3),
+                "queue_drain_duration_seconds":round(drain_duration,3),"queue_start":queue_at_drain["start"],
+                "queue_end":queue["pending"],"in_flight_end":queue["in_flight"],
+                "error_queue_end":queue["error_queue"],"blocked_end":queue["blocked_pending"],
+                "drain_timed_out":bool(queue["pending"] and time.monotonic()>=drain_deadline["at"])}
+            logging.info("gateway_shutdown reason=%s shutdown_duration_s=%.3f queue_drain_duration_s=%.3f queue_start=%d queue_end=%d in_flight=%d error_queue=%d blocked=%d drain_timed_out=%s",
+                status["shutdown_reason"],status["shutdown_duration_seconds"],status["queue_drain_duration_seconds"],
+                status["queue_start"],queue["pending"],queue["in_flight"],queue["error_queue"],queue["blocked_pending"],status["drain_timed_out"])
+            status_path=config.get("shutdown_status_path")
+            if status_path:
+                try:
+                    target=Path(status_path);target.parent.mkdir(parents=True,exist_ok=True)
+                    temp_target=target.with_suffix(target.suffix+".tmp")
+                    temp_target.write_text(json.dumps(status,sort_keys=True),encoding="utf-8")
+                    temp_target.chmod(0o600);temp_target.replace(target)
+                except Exception as exc:
+                    logging.error("gateway_shutdown_status_write_failed category=%s",type(exc).__name__)
             if hasattr(delivery,"close"):delivery.close()
             store.close()
     asyncio.run(run())

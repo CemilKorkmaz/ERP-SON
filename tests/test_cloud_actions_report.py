@@ -83,9 +83,16 @@ def test_report_allowlists_optional_opcua_e2e_and_reports_scoped_cleanup(tmp_pat
     e2e.write_text(json.dumps({
         "test": "opcua_gateway_sqlite_fastapi_supabase", "project_ref": "dycumykhciwzplyiqftz",
         "duration_seconds": 12.5, "simulator_started": True, "gateway_started": True,
-        "fastapi_ready": True, "gateway_process_exit_zero": True, "telemetry_count": 9,
-        "receipt_count": 9, "machine_count": 3, "source_opcua_only": True,
-        "message_id_integrity": True, "gateway_sqlite_queue_start": 0,
+        "fastapi_ready": True, "gateway_process_exit_zero": True, "gateway_exit_code": 0,
+        "shutdown_reason": "signal_sigterm", "shutdown_duration_seconds": 0.3,
+        "queue_drain_duration_seconds": 0.25, "total_generated_messages": 9,
+        "unique_telemetry_ids": 9, "unique_receipt_ids": 9, "acknowledged_messages": 9,
+        "pending_messages": 0, "in_flight_messages": 0, "in_flight_messages_at_shutdown": 1,
+        "retry_count": 0,
+        "duplicate_count": 0, "duplicate_enqueue_count": 0, "lost_unaccounted_messages": 0,
+        "telemetry_count": 9, "receipt_count": 9, "machine_count": 3, "source_opcua_only": True,
+        "message_id_integrity": True, "e2e_passed": True, "failed_conditions": [],
+        "gateway_sqlite_queue_start": 0,
         "gateway_sqlite_queue_end": 0, "gateway_sqlite_error_queue_end": 0,
         "gateway_sqlite_blocked_end": 0, "opcua_to_db_persist_ms_p50": 12.0,
         "opcua_to_db_persist_ms_p95": 25.0, "cleanup_attempted": True,
@@ -106,6 +113,14 @@ def test_report_allowlists_optional_opcua_e2e_and_reports_scoped_cleanup(tmp_pat
         assert forbidden not in markdown
     report = json.loads(rendered)
     assert report["opcua_gateway_supabase_e2e"]["cleanup_succeeded"] is True
+    assert report["opcua_gateway_supabase_e2e"]["e2e_passed"] is True
+    assert report["metrics"]["generated_message_count"] == 9
+    assert report["metrics"]["recorded_message_count"] == 9
+    assert report["metrics"]["acknowledged_message_count"] == 9
+    assert report["metrics"]["lost_unaccounted_message_count"] == 0
+    assert report["metrics"]["gateway_exit_code"] == 0
+    assert report["metrics"]["in_flight_at_shutdown_count"] == 1
+    assert "Failed conditions: none" in markdown
     assert report["metrics"]["starting_queue_count"] == 0
     assert report["metrics"]["ending_queue_count"] == 0
     assert report["metrics"]["api_ack_latency_ms_p95"] is None
