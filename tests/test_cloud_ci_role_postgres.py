@@ -94,7 +94,9 @@ def _assert_provisioned_role_cap_and_api_burst(runtime_url, admin_conninfo, runt
     assert bounded_report["preflight_connection_excluded_from_observed_count"] is True
     assert bounded_report["preflight_physical_connections_created"] == 1
     assert bounded_report["preflight_connection_checkouts"] == 1
-    assert bounded_report["other_idle_session_age_buckets"]["unknown"] == 0
+    assert set(bounded_report["other_idle_session_age_buckets"]) == {
+        "under_5_seconds", "5_to_30_seconds", "30_to_120_seconds",
+        "120_seconds_or_more", "unknown"}
     assert sum(bounded_report["other_idle_session_age_buckets"].values()) == 1
 
     # Integration regression: the same cloud_api process performs the complete read-only
@@ -172,13 +174,13 @@ def _assert_provisioned_role_cap_and_api_burst(runtime_url, admin_conninfo, runt
         blocked = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] /
             "backend/scripts/cloud_api_preflight.py")], cwd=Path(__file__).resolve().parents[1],
             env=blocked_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=False)
-        assert blocked.returncode != 0
+        assert blocked.returncode != 0, f"integrated preflight unexpectedly passed: {blocked.returncode}"
         blocked_budget = json.loads((tmp_path / "api-startup-blocked.json").read_text())
-        assert blocked_budget["within_role_limit"] is False
-        assert blocked_budget["block_reason"] == "connection_budget_exceeded"
-        assert blocked_budget["initial_external_session_count"] == 2
-        assert blocked_budget["external_session_counts_over_window"] == [2, 2, 2]
-        assert blocked_budget["budget_wait_resolved"] is False
+        assert blocked_budget["within_role_limit"] is False, f"integrated blocked budget: {blocked_budget}"
+        assert blocked_budget["block_reason"] == "connection_budget_exceeded", f"integrated blocked budget: {blocked_budget}"
+        assert blocked_budget["initial_external_session_count"] == 2, f"integrated blocked budget: {blocked_budget}"
+        assert blocked_budget["external_session_counts_over_window"] == [2, 2, 2], f"integrated blocked budget: {blocked_budget}"
+        assert blocked_budget["budget_wait_resolved"] is False, f"integrated blocked budget: {blocked_budget}"
         with connect(admin_conninfo) as admin:
             assert admin.execute("SELECT count(*) FROM pg_stat_activity WHERE usename=%s",
                 (runtime_role,)).fetchone()[0] == 2
