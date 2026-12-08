@@ -71,6 +71,28 @@ def test_gateway_authorization_database_failure_is_not_reported_as_bad_gateway_c
             assert failure["sqlstate"] is None
             assert "private-host" not in unavailable.text and "NEVER_ECHO" not in unavailable.text
 
+            class TooManyConnections(Exception):
+                sqlstate = "53300"
+
+            class ExhaustedSession:
+                def connection(self):
+                    raise OperationalError("CONNECT", {}, TooManyConnections("private host database detail"))
+                def in_transaction(self):
+                    return False
+                def close(self):
+                    return None
+
+            monkeypatch.setattr(main, "SessionLocal", lambda: ExhaustedSession())
+            limited = api.post("/api/telemetry/ingest/batch", json=body,
+                headers={"X-Gateway-Token": "synthetic-token"})
+            assert limited.status_code == 503
+            limited_detail = limited.json()["detail"]
+            assert limited_detail["error_category"] == "postgres_connection_limit"
+            assert limited_detail["failure_subtype"] == "postgres_connection_limit"
+            assert limited_detail["sqlstate"] == "53300"
+            assert limited_detail["retryable"] is False
+            assert "private host" not in limited.text
+
             class BrokenQuerySession:
                 active = False
                 def connection(self):
@@ -111,7 +133,9 @@ def test_structured_failure_diagnostic_never_logs_exception_message_or_parameter
         "advisory_lock", started, "a1b2c3d4e5f6")
     rendered = "\n".join(record.message for record in caplog.records)
     parsed = json.loads(rendered)
-    assert diagnostic == {"error_category": "deadlock", "failure_stage": "advisory_lock", "sqlstate": "40P01"}
+    assert diagnostic == {"error_category": "deadlock", "failure_stage": "advisory_lock", "sqlstate": "40P01",
+        "exception_class": "Other", "driver_exception_class": "Other",
+        "failure_subtype": "other_database_error", "connection_invalidated": False, "retryable": True}
     assert parsed["event"] == "telemetry_ingestion_failure"
     assert parsed["category"] == "deadlock"
     assert parsed["stage"] == "advisory_lock"

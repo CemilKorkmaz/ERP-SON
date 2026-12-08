@@ -220,6 +220,23 @@ def test_server_http_500_category_is_safe_and_preserved_in_batch_outcome():
     assert outcome["worker_unknown_ids"] == {"a"}
 
 
+def test_postgres_connection_limit_503_is_preserved_and_not_retried():
+    requests = []
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(503, json={"detail": {"message": "database unavailable",
+            "error_category": "postgres_connection_limit", "failure_stage": "auth_connection_open",
+            "failure_subtype": "postgres_connection_limit", "sqlstate": "53300", "retryable": False}})
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        outcome = send_batch_with_retry(client, "https://local.invalid/ingest", _rows("a"), {},
+            max_attempts=3, sleep_fn=lambda _seconds: None)
+    assert len(requests) == 1
+    assert outcome["attempts"] == 1 and outcome["retry_count"] == 0
+    assert outcome["server_failure_categories"] == {"postgres_connection_limit": 1}
+    assert outcome["server_failure_diagnostics"][0]["sqlstate"] == "53300"
+    assert outcome["server_failure_diagnostics"][0]["retryable"] is False
+
+
 def test_worker_exception_does_not_erase_other_completed_batch_results():
     chunks = [_rows("a"), _rows("b"), _rows("c")]
 

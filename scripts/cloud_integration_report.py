@@ -58,7 +58,7 @@ SAFE_EXCEPTION_NAMES = {"ReadError", "ReadTimeout", "WriteError", "WriteTimeout"
     "IntegrityError", "OperationalError", "ProgrammingError", "DatabaseError", "HTTPStatusError",
     "InterfaceError", "ConnectionError", "ConnectionResetError", "ConnectionAbortedError",
     "ConnectionRefusedError", "BrokenPipeError", "OSError", "SSLError", "EOFError", "Other",
-    "ValueError", "RuntimeError", "ReadError", "worker_result_missing", "worker_exception",
+    "ValueError", "RuntimeError", "ReadError", "TooManyConnections", "worker_result_missing", "worker_exception",
     "missing_ack", "application_rejected", "server_settlement_timeout", "settlement_endpoint_unavailable",
     "server_transactions_unsettled", "client_responses_complete"}
 AUTH_KEYS = ("test", "project_ref", "duration_seconds", "login", "tenant_isolation", "http_statuses", "passed", "failure")
@@ -105,7 +105,7 @@ def sanitize_category_counts(raw, status_codes=False):
                 "http_404", "http_408", "http_409", "http_413", "http_425", "http_429",
                 "http_422", "http_500", "http_502", "http_503", "http_504", "http_505",
                 "deadlock", "serialization_failure", "lock_timeout", "integrity_violation",
-                "connection_failure", "database_authentication_failure", "database_operational_error",
+                "connection_failure", "postgres_connection_limit", "database_authentication_failure", "database_operational_error",
                 "statement_timeout", "unexpected_application_error", "pool_timeout", "database_timeout", "settlement_endpoint_unavailable",
                 "server_settlement_timeout", "server_transactions_unsettled", "client_responses_complete"}:
             key = str(name)
@@ -120,7 +120,7 @@ def sanitize_category_counts(raw, status_codes=False):
 def sanitize_server_failure_diagnostics(raw):
     raw = raw if isinstance(raw, list) else []
     allowed_categories = {"deadlock", "serialization_failure", "lock_timeout", "integrity_violation",
-        "connection_failure", "database_authentication_failure", "database_operational_error",
+        "connection_failure", "postgres_connection_limit", "database_authentication_failure", "database_operational_error",
         "statement_timeout", "unexpected_application_error", "pool_timeout",
         "database_timeout", "database_retry", "idempotency_conflict", "identity_mismatch",
         "source_not_allowed", "invalid_payload", "validation_rejected"}
@@ -142,7 +142,7 @@ def sanitize_server_failure_diagnostics(raw):
         classes = {"OperationalError", "InterfaceError", "DatabaseError", "IntegrityError", "ProgrammingError",
             "PoolTimeout", "TimeoutError", "ConnectionError", "ConnectionResetError", "ConnectionAbortedError",
             "ConnectionRefusedError", "BrokenPipeError", "OSError", "SSLError", "EOFError",
-            "SerializationFailure", "DeadlockDetected", "LockNotAvailable", "Other"}
+            "SerializationFailure", "DeadlockDetected", "LockNotAvailable", "TooManyConnections", "Other"}
         subtypes = {"connection_refused", "connection_timeout", "connection_reset", "connection_aborted",
             "server_closed_connection", "dns_resolution_failure", "tls_certificate_failure", "tls_handshake_failure",
             "tls_transport_failure", "pool_checkout_timeout", "postgres_connection_limit",
@@ -402,6 +402,38 @@ def sanitize_api_database_diagnostics(path):
         "invalidations": invalidations[:128]}
 
 
+CONNECTION_BUDGET_NUMBERS = {
+    "runtime_role_connection_limit", "configured_pool_size", "configured_max_overflow",
+    "api_process_count", "api_pool_connection_budget", "other_runtime_pool_budget",
+    "other_concurrent_runtime_connections", "reserved_connection_budget", "planned_connection_budget",
+    "remaining_connection_budget", "configured_pool_timeout_seconds",
+    "configured_connect_timeout_seconds", "observed_other_runtime_connections",
+    "preflight_pool_wait_ms",
+}
+
+
+def sanitize_connection_budget(path):
+    if not path or not Path(path).is_file():
+        return {"available": False}
+    try:
+        if Path(path).stat().st_size > 16 * 1024:
+            return {"available": False}
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {"available": False}
+    if not isinstance(raw, dict):
+        return {"available": False}
+    clean = {"available": True, "role": "erp_cloud_ci_runtime"}
+    for key in CONNECTION_BUDGET_NUMBERS:
+        value = _safe_number(raw.get(key))
+        if value is not None:
+            clean[key] = value
+    for key in ("within_role_limit", "preflight_connection_excluded_from_observed_count", "write_performed"):
+        if isinstance(raw.get(key), bool):
+            clean[key] = raw[key]
+    return clean
+
+
 def load(path):
     if not path or not Path(path).is_file():
         return None
@@ -477,12 +509,14 @@ def main():
     parser.add_argument("--started-at-file")
     parser.add_argument("--preflight-passed-file")
     parser.add_argument("--api-diagnostics", help="Bounded JSONL from the API process; only allowlisted values enter reports")
+    parser.add_argument("--connection-budget", help="Read-only numeric runtime-role budget report from cloud preflight")
     args = parser.parse_args()
     if args.burst_diagnostic_requested and (args.benchmark_requested or args.opcua_e2e_requested):
         parser.error("The burst-only diagnostic cannot share a run with full benchmark or OPC UA fixture writes.")
     benchmark, auth, browser, opcua_e2e = load(args.benchmark), load(args.auth), load(args.browser), load(args.opcua_e2e)
     sanitized_benchmark = sanitize_benchmark(benchmark)
     api_database_diagnostics = sanitize_api_database_diagnostics(args.api_diagnostics)
+    connection_budget = sanitize_connection_budget(args.connection_budget)
     sanitized_auth = {key: auth[key] for key in AUTH_KEYS if auth and key in auth}
     sanitized_browser = {key: browser[key] for key in BROWSER_KEYS if browser and key in browser}
     sanitized_e2e = {key: opcua_e2e[key] for key in E2E_KEYS if opcua_e2e and key in opcua_e2e}
@@ -684,6 +718,7 @@ def main():
         "http_burst_diagnostic": sanitized_benchmark if diagnostic_tested else
             {"status": "report missing" if args.burst_diagnostic_requested else "not selected"},
         "api_database_diagnostics": api_database_diagnostics,
+        "runtime_connection_budget": connection_budget,
         "auth_tenant_smoke": sanitized_auth if auth_tested else {"status": "report missing" if args.auth_requested else "not selected"},
         "playwright_browser_smoke": sanitized_browser if browser_tested else {"status": "report missing" if args.browser_requested else "not selected"},
         "opcua_gateway_supabase_e2e": sanitized_e2e if e2e_tested else {"status": "report missing" if args.opcua_e2e_requested else "not selected"},
@@ -754,6 +789,17 @@ def main():
             f"- Safe authorization stage timings: {json.dumps(api_database_diagnostics.get('stage_timings', {}), sort_keys=True)}"]
     elif args.api_diagnostics:
         rows += ["", "## API database connection diagnostics", "- Dedicated diagnostics file was unavailable or empty."]
+    if connection_budget.get("available"):
+        rows += ["", "## Runtime role connection budget (read-only preflight)",
+            f"- Role: {connection_budget.get('role')}; actual PostgreSQL CONNECTION LIMIT: {connection_budget.get('runtime_role_connection_limit', 'n/a')}",
+            f"- API processes / QueuePool size / max overflow / API pool budget: {connection_budget.get('api_process_count', 'n/a')} / {connection_budget.get('configured_pool_size', 'n/a')} / {connection_budget.get('configured_max_overflow', 'n/a')} / {connection_budget.get('api_pool_connection_budget', 'n/a')}",
+            f"- Additional runtime client pool budget / other observed runtime sessions / reserved connections: {connection_budget.get('other_runtime_pool_budget', 'n/a')} / {connection_budget.get('observed_other_runtime_connections', 'n/a')} / {connection_budget.get('reserved_connection_budget', 'n/a')}",
+            f"- Planned total / remaining capacity / within actual role limit: {connection_budget.get('planned_connection_budget', 'n/a')} / {connection_budget.get('remaining_connection_budget', 'n/a')} / {connection_budget.get('within_role_limit', 'n/a')}",
+            f"- Pool timeout / PostgreSQL connect timeout / preflight pool wait: {connection_budget.get('configured_pool_timeout_seconds', 'n/a')} s / {connection_budget.get('configured_connect_timeout_seconds', 'n/a')} s / {connection_budget.get('preflight_pool_wait_ms', 'n/a')} ms",
+            "- Other active sessions are counted only when visible to the restricted runtime role in `pg_stat_activity`; session-mode pool check-ins may retain PostgreSQL sessions, so every QueuePool slot is budgeted as occupied until engine disposal. The role limit remains authoritative.",
+            "- OPC UA E2E, when selected, is budgeted as a separate one-connection runtime process and reduces the API pool to two; cleanup/reconciliation uses the separately capped cleanup role."]
+    elif args.connection_budget:
+        rows += ["", "## Runtime role connection budget", "- Read-only connection budget report is missing or invalid."]
     if args.burst_diagnostic_requested or diagnostic_tested:
         d = sanitized_benchmark if diagnostic_tested else {}
         lane = d.get("burst", {}) if isinstance(d.get("burst"), dict) else {}

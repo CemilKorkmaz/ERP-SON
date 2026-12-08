@@ -80,16 +80,24 @@ def record_ingestion_failure(exc: BaseException, stage: str, started_at: float,
     category, sqlstate = classify_ingestion_error(exc)
     safe_stage = stage if stage in _INGESTION_STAGES else "batch_persistence"
     class_name = type(exc).__name__
+    details = db_diagnostics.classify_exception(exc)
     diagnostic = {"event": "telemetry_ingestion_failure", "stage": safe_stage,
         "category": category, "sqlstate": sqlstate,
         "exception_class": class_name if class_name in _SAFE_EXCEPTION_CLASSES else "Other",
+        "driver_exception_class": details["driver_exception_class"],
+        "failure_subtype": details["failure_subtype"],
+        "connection_invalidated": details["connection_invalidated"],
+        "retryable": details["retryable"],
         "duration_ms": round(max(0.0, (time.perf_counter() - started_at) * 1000), 3)}
     if isinstance(run_id, str) and _BENCHMARK_RUN_ID_RE.fullmatch(run_id):
         diagnostic["benchmark_run_id"] = run_id
     _ingest_logger.error(json.dumps(diagnostic, sort_keys=True, separators=(",", ":")))
     if not db_diagnostics.failure_already_recorded(exc):
         db_diagnostics.record_failure(safe_stage, exc, diagnostic["duration_ms"])
-    return {"error_category": category, "failure_stage": safe_stage, "sqlstate": sqlstate}
+    return {"error_category": category, "failure_stage": safe_stage, "sqlstate": sqlstate,
+        "exception_class": details["exception_class"], "driver_exception_class": details["driver_exception_class"],
+        "failure_subtype": details["failure_subtype"],
+        "connection_invalidated": details["connection_invalidated"], "retryable": details["retryable"]}
 
 
 def _benchmark_run_enter(run_id: str | None) -> str | None:
@@ -311,6 +319,9 @@ async def lifespan(_app):
     finally:
         await hub.stop()
         mqtt_ack_listener.stop()
+        # Dispose idle QueuePool connections at graceful shutdown so session-mode pooler
+        # backends are released rather than retained by a stopped API process.
+        engine.dispose()
         db_diagnostics.write_pool_summary(engine, POOL_SIZE, MAX_OVERFLOW,
             POOL_TIMEOUT_SECONDS, CONNECT_TIMEOUT_SECONDS)
 
@@ -907,7 +918,8 @@ async def ingest_batch(payload: TelemetryBatch, x_gateway_token: str | None = He
         if retry_outcome is not None:
             category = retry_outcome.get("error_category")
             if category not in {"deadlock", "serialization_failure", "lock_timeout", "integrity_violation",
-                    "connection_failure", "statement_timeout", "pool_timeout", "unexpected_application_error",
+                    "connection_failure", "postgres_connection_limit", "statement_timeout", "pool_timeout",
+                    "database_authentication_failure", "database_operational_error", "unexpected_application_error",
                     "database_retry"}:
                 category = "database_retry"
             failure_stage = retry_outcome.get("failure_stage")
@@ -916,8 +928,16 @@ async def ingest_batch(payload: TelemetryBatch, x_gateway_token: str | None = He
             sqlstate = retry_outcome.get("sqlstate")
             if not isinstance(sqlstate, str) or not re.fullmatch(r"[0-9A-Z]{5}", sqlstate):
                 sqlstate = None
-            raise HTTPException(status_code=500, detail={"message": "Telemetry ingestion failed",
+            retryable = retry_outcome.get("retryable") if isinstance(retry_outcome.get("retryable"), bool) else None
+            status_code = 503 if category in {"connection_failure", "pool_timeout", "postgres_connection_limit",
+                "database_authentication_failure", "database_operational_error"} else 500
+            raise HTTPException(status_code=status_code, detail={"message": "Telemetry ingestion failed",
                 "error_category": category, "failure_stage": failure_stage, "sqlstate": sqlstate,
+                "exception_class": retry_outcome.get("exception_class"),
+                "driver_exception_class": retry_outcome.get("driver_exception_class"),
+                "failure_subtype": retry_outcome.get("failure_subtype"),
+                "connection_invalidated": retry_outcome.get("connection_invalidated") is True,
+                "retryable": retryable,
                 "duration_ms": round(max(0.0, (time.perf_counter() - request_started) * 1000), 3)})
         inserted_ids = {r["message_id"] for r in outcomes if r["accepted"] and r["status"] == "inserted"}
         inserted_messages = [m.model_dump(mode="json") for m in payload.messages if str(m.message_id) in inserted_ids]
@@ -939,7 +959,8 @@ async def ingest_batch(payload: TelemetryBatch, x_gateway_token: str | None = He
         diagnostic = record_ingestion_failure(exc, failure_stage, request_started, run_id)
         details = db_diagnostics.classify_exception(exc)
         status_code = 503 if details["error_category"] in {
-            "connection_failure", "pool_timeout", "database_authentication_failure", "database_operational_error"} else 500
+            "connection_failure", "pool_timeout", "database_authentication_failure", "database_operational_error",
+            "postgres_connection_limit"} else 500
         raise HTTPException(status_code=status_code, detail={"message": "Telemetry ingestion failed",
             "error_category": diagnostic["error_category"], "failure_stage": diagnostic["failure_stage"],
             "sqlstate": diagnostic["sqlstate"], "failure_subtype": details["failure_subtype"],

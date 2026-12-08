@@ -15,7 +15,7 @@ import httpx
 RETRYABLE_STATUS_CODES = {408, 425, 429}
 MAX_BATCH_ATTEMPTS = 3  # one original request plus at most two bounded retries
 SAFE_SERVER_ERROR_CATEGORIES = {"deadlock", "serialization_failure", "lock_timeout",
-    "integrity_violation", "connection_failure", "database_authentication_failure",
+    "integrity_violation", "connection_failure", "postgres_connection_limit", "database_authentication_failure",
     "database_operational_error", "statement_timeout", "unexpected_application_error",
     "pool_timeout", "database_timeout", "database_retry", "idempotency_conflict",
     "identity_mismatch", "source_not_allowed", "invalid_payload", "validation_rejected"}
@@ -37,7 +37,7 @@ def safe_server_failure(source: dict) -> dict | None:
     driver_classes = {"OperationalError", "InterfaceError", "DatabaseError", "IntegrityError", "ProgrammingError",
         "PoolTimeout", "TimeoutError", "ConnectionError", "ConnectionResetError", "ConnectionAbortedError",
         "ConnectionRefusedError", "BrokenPipeError", "OSError", "SSLError", "EOFError",
-        "SerializationFailure", "DeadlockDetected", "LockNotAvailable", "Other"}
+        "SerializationFailure", "DeadlockDetected", "LockNotAvailable", "TooManyConnections", "Other"}
     subtypes = {"connection_refused", "connection_timeout", "connection_reset", "connection_aborted",
         "server_closed_connection", "dns_resolution_failure", "tls_certificate_failure", "tls_handshake_failure",
         "tls_transport_failure", "pool_checkout_timeout", "postgres_connection_limit",

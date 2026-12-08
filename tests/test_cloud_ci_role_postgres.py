@@ -12,6 +12,172 @@ from pathlib import Path
 import pytest
 
 
+def _assert_provisioned_role_cap_and_api_burst(runtime_url, admin_conninfo, runtime_role,
+        tenant_id, factory_id, gateway_id, machine_ids, token, cleanup_factory, profile):
+    """Reproduce role cap=4, then run both cold/warm 600 HTTP bursts via that same restricted role."""
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import timedelta
+
+    from fastapi.testclient import TestClient
+    from psycopg import connect
+    from sqlalchemy import create_engine, event, func, select, text
+    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.orm import sessionmaker
+
+    from backend.app import database_diagnostics, main
+    from backend.app.database import instrument_pool
+
+    with connect(admin_conninfo) as admin:
+        role_limit = admin.execute("SELECT rolconnlimit FROM pg_roles WHERE rolname=%s", (runtime_role,)).fetchone()[0]
+    assert role_limit == 4
+
+    # Faithfully reproduce the old default 5+10 QueuePool against the provisioned role.
+    legacy = create_engine(runtime_url, connect_args={"connect_timeout": 3}, pool_size=5,
+        max_overflow=10, pool_timeout=2, pool_pre_ping=True)
+    held = []
+    try:
+        for _ in range(4):
+            held.append(legacy.connect())
+        with pytest.raises(OperationalError) as exhausted:
+            legacy.connect()
+        observed = database_diagnostics.classify_exception(exhausted.value)
+        assert observed["sqlstate"] == "53300"
+        assert observed["error_category"] == "postgres_connection_limit"
+        assert observed["failure_subtype"] == "postgres_connection_limit"
+        assert observed["retryable"] is False
+        with connect(admin_conninfo) as admin:
+            assert admin.execute("SELECT count(*) FROM pg_stat_activity WHERE usename=%s",
+                (runtime_role,)).fetchone()[0] == 4
+    finally:
+        for connection in held:
+            connection.close()
+        legacy.dispose()
+    with connect(admin_conninfo) as admin:
+        assert admin.execute("SELECT count(*) FROM pg_stat_activity WHERE usename=%s",
+            (runtime_role,)).fetchone()[0] == 0
+
+    old_session, old_env = main.SessionLocal, main.APP_ENV
+    reports = []
+    try:
+        for pool_condition in ("cold", "warm"):
+            database_diagnostics.reset_for_tests()
+            engine = create_engine(runtime_url, connect_args={"connect_timeout": 10},
+                pool_size=3, max_overflow=0, pool_timeout=30, pool_pre_ping=True,
+                pool_recycle=1800, pool_reset_on_return="rollback")
+            instrument_pool(engine, pool_size=3, max_overflow=0, pool_timeout=30, connect_timeout=10)
+            Session = sessionmaker(bind=engine, expire_on_commit=False)
+            if pool_condition == "warm":
+                warmed = [engine.connect() for _ in range(3)]
+                for connection in warmed:
+                    connection.close()
+                assert engine.pool.size() == 3 and engine.pool.checkedout() == 0
+            main.SessionLocal = Session
+            main.APP_ENV = "cloud_test"
+            run_id = uuid.uuid4().hex[:12]
+            message_ids = [str(uuid.uuid4()) for _ in range(600)]
+            base = datetime.now(timezone.utc)
+            rows = [{
+                "schema_version": 1, "message_id": message_ids[i], "tenant_id": tenant_id,
+                "factory_id": factory_id, "gateway_id": gateway_id, "machine_id": machine_ids[i % len(machine_ids)],
+                "timestamp": (base + timedelta(milliseconds=i)).isoformat(),
+                "gateway_received_at": base.isoformat(), "source": "simulation", "quality": "GOOD",
+                "values": {"temperature_actual": 700 + i % 20},
+            } for i in range(600)]
+            batches = [rows[i:i + 50] for i in range(0, 600, 50)]
+            headers = {"X-Gateway-Token": token, "X-Benchmark-Run-ID": run_id}
+            poll_stop = threading.Event()
+            observed_sessions = []
+
+            def poll_runtime_role_sessions():
+                with connect(admin_conninfo, autocommit=True) as admin:
+                    while not poll_stop.is_set():
+                        observed_sessions.append(admin.execute(
+                            "SELECT count(*) FROM pg_stat_activity WHERE usename=%s", (runtime_role,)).fetchone()[0])
+                        poll_stop.wait(.01)
+
+            poller = threading.Thread(target=poll_runtime_role_sessions, daemon=True)
+            poller.start()
+            started = time.perf_counter()
+            cleanup = cleanup_factory(profile, token, "phase231_ci")
+            assert cleanup.engine.pool.size() == 1
+            assert cleanup.engine.pool._max_overflow == 0
+            try:
+                with TestClient(main.app) as api:
+                    def send(batch):
+                        return api.post("/api/telemetry/ingest/batch", json={"messages": batch}, headers=headers)
+                    with ThreadPoolExecutor(max_workers=6) as executor:
+                        responses = list(executor.map(send, batches))
+                    failures = [{"status": response.status_code, "detail": response.text[:400]}
+                        for response in responses if response.status_code != 200]
+                    assert not failures, failures
+                    results = [item for response in responses for item in response.json()["results"]]
+                    acknowledged_ids = {item["message_id"] for item in results}
+                    assert len(responses) == 12
+                    assert len(results) == 600 and all(item["accepted"] for item in results)
+                    assert acknowledged_ids == set(message_ids)
+                    assert all(not item["duplicate"] for item in results)
+                    settlement = api.get("/api/telemetry/ingest/benchmark-settlement",
+                        params={"run_id": run_id, "expected_requests": 12}, headers={**headers,
+                            "Tenant-Id": tenant_id, "Factory-Id": factory_id, "Gateway-Id": gateway_id})
+                    assert settlement.status_code == 200, settlement.text[:400]
+                    settled = settlement.json()
+                    assert settled["settled"] is True and settled["started"] == settled["completed"] == 12
+                    assert settled["active"] == 0
+
+                with Session() as db:
+                    telemetry_ids = set(db.scalars(select(main.Telemetry.message_id).where(
+                        main.Telemetry.tenant_id == tenant_id, main.Telemetry.factory_id == factory_id,
+                        main.Telemetry.gateway_id == gateway_id, main.Telemetry.message_id.in_(message_ids))).all())
+                    receipt_ids = set(db.scalars(select(main.TelemetryIngestionReceipt.message_id).where(
+                        main.TelemetryIngestionReceipt.tenant_id == tenant_id,
+                        main.TelemetryIngestionReceipt.factory_id == factory_id,
+                        main.TelemetryIngestionReceipt.gateway_id == gateway_id,
+                        main.TelemetryIngestionReceipt.message_id.in_(message_ids))).all())
+                    assert telemetry_ids == receipt_ids == set(message_ids)
+                    assert db.scalar(select(func.count()).select_from(main.Telemetry).where(
+                        main.Telemetry.message_id.in_(message_ids))) == 600
+                    assert db.scalar(select(func.count()).select_from(main.TelemetryIngestionReceipt).where(
+                        main.TelemetryIngestionReceipt.message_id.in_(message_ids))) == 600
+                cleanup.record([{"message_id": mid} for mid in message_ids])
+                assert cleanup.cleanup() is True
+                with Session() as db:
+                    assert db.scalar(select(func.count()).select_from(main.Telemetry).where(
+                        main.Telemetry.tenant_id == tenant_id, main.Telemetry.gateway_id == gateway_id,
+                        main.Telemetry.message_id.in_(message_ids))) == 0
+                    assert db.scalar(select(func.count()).select_from(main.TelemetryIngestionReceipt).where(
+                        main.Telemetry.tenant_id == tenant_id, main.Telemetry.gateway_id == gateway_id,
+                        main.Telemetry.message_id.in_(message_ids))) == 0
+                assert engine.pool.checkedout() == 0
+                assert engine.pool.overflow() == 0
+                pool_metrics = database_diagnostics.pool_snapshot(engine.pool, 3, 0, 30, 10)
+                assert pool_metrics["peak_checked_out_connections"] <= 3
+                assert pool_metrics["peak_overflow"] == 0
+                assert pool_metrics["new_connection_count"] <= 3
+                assert max(observed_sessions or [0]) <= 3
+                reports.append({"condition": pool_condition, "generated": 600, "attempted_batches": len(batches),
+                    "acknowledged": len(results), "persisted_telemetry": len(telemetry_ids),
+                    "persisted_receipts": len(receipt_ids), "http_errors": 0, "retries": 0,
+                    "unknown_ids": 0, "duplicate_db_records": 0, "cleanup_succeeded": True,
+                    "role_connection_limit": role_limit, "api_pool_size": 3, "max_overflow": 0,
+                    "peak_checked_out": pool_metrics["peak_checked_out_connections"],
+                    "peak_other_observed_runtime_sessions": max(observed_sessions or [0]),
+                    "pool_checkout_wait_p95_ms": pool_metrics["checkout_wait_ms"]["p95"],
+                    "new_connections": pool_metrics["new_connection_count"],
+                    "elapsed_seconds": round(time.perf_counter() - started, 3)})
+            finally:
+                poll_stop.set()
+                poller.join(timeout=2)
+                engine.dispose()
+                with connect(admin_conninfo) as admin:
+                    assert admin.execute("SELECT count(*) FROM pg_stat_activity WHERE usename=%s",
+                        (runtime_role,)).fetchone()[0] == 0
+        return observed, reports
+    finally:
+        main.SessionLocal, main.APP_ENV = old_session, old_env
+
+
 @pytest.mark.skipif(
     os.getenv("ERPSON_CI_ROLE_SETUP_E2E") != "1",
     reason="requires the explicitly enabled disposable PostgreSQL role-test service",
@@ -144,9 +310,13 @@ def test_full_ci_cleanup_preflight_cli_benchmark_profile_and_fixture_isolation(t
                 provision_role(owner, runtime_role, runtime_password)
         created_roles.append(runtime_role)
         with connect(admin_db_conninfo) as owner:
+            assert owner.execute("SELECT rolconnlimit FROM pg_roles WHERE rolname=%s", (runtime_role,)).fetchone() == (4,)
+        with connect(admin_db_conninfo) as owner:
             with owner.transaction():
                 provision_role(owner, cleanup_role, cleanup_password)
         created_roles.append(cleanup_role)
+        with connect(admin_db_conninfo) as owner:
+            assert owner.execute("SELECT rolconnlimit FROM pg_roles WHERE rolname=%s", (cleanup_role,)).fetchone() == (2,)
 
         runtime_url = URL.create("postgresql+psycopg", username=runtime_role, password=runtime_password,
             host=base_url.host, port=base_url.port, database=test_db, query={"sslmode": "disable"})
@@ -198,6 +368,18 @@ def test_full_ci_cleanup_preflight_cli_benchmark_profile_and_fixture_isolation(t
         assert "passed its read-only schema/RLS/grant/sequence preflight" in verified_runtime.stdout
         assert runtime_password not in verified_runtime.stdout + verified_runtime.stderr
         assert "postgresql+psycopg://" not in verified_runtime.stdout + verified_runtime.stderr
+        # A concurrently retained runtime session consumes a real role slot; preflight must block
+        # before any write when pool capacity + reserved slot + observed session exceeds four.
+        with connect(psycopg_conninfo_from_url(runtime_url)):
+            blocked_runtime = subprocess.run([setup_cli, "--verify-runtime"], cwd=repo, env=cli_env,
+                capture_output=True, text=True, check=False)
+            assert blocked_runtime.returncode != 0
+            blocked_report = json.loads(blocked_runtime.stderr)
+            assert blocked_report["category"] == "connection_budget_exceeded"
+            assert blocked_report["connection_budget"]["other_concurrent_runtime_connections"] == 1
+            assert blocked_report["connection_budget"]["planned_connection_budget"] == 5
+            assert blocked_report["connection_budget"]["write_performed"] is False
+            assert runtime_password not in blocked_runtime.stdout + blocked_runtime.stderr
 
         cleanup_cli = subprocess.run([setup_cli, "--verify-cleanup"], cwd=repo, env=cli_env,
                                      capture_output=True, text=True, check=False)
@@ -342,6 +524,17 @@ def test_full_ci_cleanup_preflight_cli_benchmark_profile_and_fixture_isolation(t
         guard = FixtureCleanup(benchmark_profile, token, "phase231_ci")
         assert guard.preflight_result["read_only_transaction"] is True
         assert guard.machine_ids == sorted(MACHINES)
+        legacy_failure, role_burst_reports = _assert_provisioned_role_cap_and_api_burst(
+            runtime_url, admin_db_conninfo, runtime_role, TENANT_A, FACTORY, GATEWAY,
+            tuple(MACHINES), token, FixtureCleanup, benchmark_profile)
+        assert legacy_failure["sqlstate"] == "53300" and legacy_failure["retryable"] is False
+        assert [report["condition"] for report in role_burst_reports] == ["cold", "warm"]
+        for report in role_burst_reports:
+            assert report["generated"] == report["acknowledged"] == 600
+            assert report["persisted_telemetry"] == report["persisted_receipts"] == 600
+            assert report["http_errors"] == report["retries"] == report["unknown_ids"] == 0
+            assert report["duplicate_db_records"] == 0 and report["cleanup_succeeded"] is True
+        print("PG_ROLE_LIMIT_BURST " + json.dumps(role_burst_reports, sort_keys=True, separators=(",", ":")))
         test_message_id = "ci-owned-test-message"
         receipt_hash = hashlib.sha256(b"disposable synthetic payload").hexdigest()
         with connect(psycopg_conninfo_from_url(runtime_url)) as runtime:

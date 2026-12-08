@@ -33,7 +33,7 @@ SAFE_EXCEPTION_CLASSES = {
     "OperationalError", "InterfaceError", "DatabaseError", "IntegrityError", "ProgrammingError",
     "PoolTimeout", "TimeoutError", "ConnectionError", "ConnectionResetError", "ConnectionAbortedError",
     "ConnectionRefusedError", "BrokenPipeError", "OSError", "SSLError", "EOFError",
-    "SerializationFailure", "DeadlockDetected", "LockNotAvailable", "Other",
+    "SerializationFailure", "DeadlockDetected", "LockNotAvailable", "TooManyConnections", "Other",
 }
 SAFE_SUBTYPES = {
     "connection_refused", "connection_timeout", "connection_reset", "connection_aborted",
@@ -170,17 +170,20 @@ def classify_exception(exc: BaseException | None) -> dict[str, Any]:
     class_name = _safe_class(exc)
     invalidated = bool(getattr(exc, "connection_invalidated", False)
         or getattr(driver, "connection_invalidated", False))
-    retryable = bool(state and (state.startswith("08") or state == "53300")) or subtype in {
+    retryable = bool(state and state.startswith("08")) or subtype in {
         "connection_refused", "connection_timeout", "connection_reset", "connection_aborted",
         "server_closed_connection", "dns_resolution_failure", "tls_transport_failure",
-        "pool_checkout_timeout", "postgres_connection_limit"}
+        "pool_checkout_timeout"}
     if subtype == "postgres_authentication_rejected" or subtype in {
             "tls_certificate_failure", "tls_handshake_failure", "database_operational_error",
             "database_interface_error", "other_database_error"}:
         retryable = False
     if state in {"40P01", "40001", "55P03"}:
         retryable = True
-    if state == "28P01":
+    if state == "53300":
+        category = "postgres_connection_limit"
+        retryable = False
+    elif state == "28P01":
         category = "database_authentication_failure"
     elif state == "40P01":
         category = "deadlock"
@@ -233,7 +236,7 @@ def emit_event(event: str, fields: dict[str, Any] | None = None) -> None:
             safe[key] = value if value in SAFE_STAGES else "other"
         elif key in {"error_category"}:
             safe[key] = value if value in {"connection_failure", "pool_timeout", "database_authentication_failure",
-                "database_operational_error", "unexpected_application_error", "deadlock", "serialization_failure",
+                "database_operational_error", "unexpected_application_error", "postgres_connection_limit", "deadlock", "serialization_failure",
                 "lock_timeout", "integrity_violation", "statement_timeout"} else "other"
         elif key in {"failure_subtype"}:
             safe[key] = value if value in SAFE_SUBTYPES else "other_database_error"
@@ -341,7 +344,8 @@ def record_failure(stage_name: str, exc: BaseException, duration_ms: float | Non
     with _lock:
         _failure_counts[key] += 1
         _counters["failed_connection_count"] += int(classification["error_category"] in {
-            "connection_failure", "pool_timeout", "database_authentication_failure", "database_operational_error"})
+            "connection_failure", "pool_timeout", "database_authentication_failure", "database_operational_error",
+            "postgres_connection_limit"})
     fields = {"failure_stage": safe_stage, **classification, "failure_count": 1}
     if duration_ms is not None:
         fields["duration_ms"] = round(max(0.0, float(duration_ms)), 3)

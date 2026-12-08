@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -18,9 +19,37 @@ EXPECTED_REF = "dycumykhciwzplyiqftz"
 EXPECTED_REVISION = "91485b87d171"
 
 
-def fail(message: str, code: int = 2, *, stage: str = "configuration", category: str = "configuration_error") -> int:
+def write_connection_budget_report(report: dict) -> None:
+    """Write only bounded numeric connection-budget fields to a protected runner-temp file."""
+    import stat
+    target = os.getenv("ERPSON_CLOUD_CONNECTION_BUDGET_REPORT", "").strip()
+    if not target:
+        return
+    encoded = json.dumps(report, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    if len(encoded) > 16 * 1024:
+        raise ValueError("Connection budget report exceeded its fixed size limit")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(target, flags, stat.S_IRUSR | stat.S_IWUSR)
+    try:
+        os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
+        os.write(fd, encoded)
+    finally:
+        os.close(fd)
+
+
+def fail(message: str, code: int = 2, *, stage: str = "configuration", category: str = "configuration_error",
+         connection_budget: dict | None = None) -> int:
     """Emit only an allowlisted diagnostic; never include driver exception text or DSNs."""
-    print(json.dumps({"ok": False, "stage": stage, "category": category, "error": message}, indent=2), file=sys.stderr)
+    payload = {"ok": False, "stage": stage, "category": category, "error": message}
+    if connection_budget is not None:
+        payload["connection_budget"] = connection_budget
+        try:
+            write_connection_budget_report(connection_budget)
+        except OSError:
+            pass
+    print(json.dumps(payload, indent=2), file=sys.stderr)
     return code
 
 
@@ -179,16 +208,17 @@ def main() -> int:
     # Catalog discovery is not filtered by information_schema's permission visibility.
     from sqlalchemy import text
     from backend.app import models as _models  # register all application tables in metadata
-    from backend.app.database import Base, engine
+    from backend.app.database import (Base, engine, POOL_SIZE, MAX_OVERFLOW,
+        POOL_TIMEOUT_SECONDS, CONNECT_TIMEOUT_SECONDS)
 
     expected_tables = set(Base.metadata.tables)
     required_tables = expected_tables | {"alembic_version"}
     stage = "postgresql_connection"
     try:
         with engine.connect() as conn:
-            version, role, superuser, bypass_rls = conn.execute(text("""
+            version, role, superuser, bypass_rls, role_connection_limit = conn.execute(text("""
                 SELECT current_setting('server_version'), current_user,
-                       r.rolsuper, r.rolbypassrls
+                       r.rolsuper, r.rolbypassrls, r.rolconnlimit
                 FROM pg_roles r WHERE r.rolname = current_user
             """)).one()
             if role != expected_role:
@@ -197,6 +227,40 @@ def main() -> int:
             if superuser or bypass_rls:
                 return fail("Runtime identity must be neither superuser nor BYPASSRLS.",
                             stage="runtime_identity", category="unsafe_role_attribute")
+
+            stage = "connection_budget_preflight"
+            other_runtime_connections = int(conn.execute(text("""
+                SELECT count(*) FROM pg_stat_activity
+                WHERE usename = current_user AND pid <> pg_backend_pid()
+            """)).scalar_one())
+            connection_budget = None
+            if role == "erp_cloud_ci_runtime":
+                from backend.app.connection_budget import calculate_connection_budget, ConnectionBudgetError
+                try:
+                    connection_budget = calculate_connection_budget(
+                        role_connection_limit=int(role_connection_limit), pool_size=int(POOL_SIZE),
+                        max_overflow=int(MAX_OVERFLOW),
+                        api_process_count=int(os.getenv("ERPSON_DB_API_PROCESS_COUNT", "1")),
+                        reserved_connections=int(os.getenv("ERPSON_DB_RESERVED_CONNECTIONS", "1")),
+                        other_runtime_pool_budget=int(os.getenv("ERPSON_DB_ADDITIONAL_RUNTIME_POOL_BUDGET", "0")),
+                        other_runtime_connections=other_runtime_connections)
+                except (ValueError, TypeError, ConnectionBudgetError):
+                    return fail("Runtime connection budget configuration is invalid or the CI role has no finite connection limit.",
+                        stage=stage, category="connection_budget_invalid")
+                connection_budget.update({
+                    "configured_pool_timeout_seconds": float(POOL_TIMEOUT_SECONDS),
+                    "configured_connect_timeout_seconds": int(CONNECT_TIMEOUT_SECONDS),
+                    "observed_other_runtime_connections": other_runtime_connections,
+                    "preflight_connection_excluded_from_observed_count": True,
+                    "write_performed": False,
+                })
+                if not connection_budget["within_role_limit"]:
+                    try:
+                        write_connection_budget_report(connection_budget)
+                    except OSError:
+                        pass
+                    return fail("Configured concurrent runtime connection budget exceeds the actual PostgreSQL role CONNECTION LIMIT; no write performed.",
+                        stage=stage, category="connection_budget_exceeded", connection_budget=connection_budget)
 
             stage = "schema_catalog_inventory"
             present = set(conn.execute(text("""
@@ -226,8 +290,13 @@ def main() -> int:
             conn.execute(text("SELECT 1 FROM public.tenants LIMIT 0")).all()
             table_read_probe = True
         stage = "connection_pool_probe"
+        pool_wait_started = time.perf_counter()
         with engine.connect() as pooled:
             pool_probe = pooled.execute(text("SELECT 1")).scalar_one()
+        preflight_pool_wait_ms = round((time.perf_counter() - pool_wait_started) * 1000, 3)
+        if connection_budget is not None:
+            connection_budget["preflight_pool_wait_ms"] = preflight_pool_wait_ms
+            write_connection_budget_report(connection_budget)
         print(json.dumps({
             "ok": True,
             "project_ref": EXPECTED_REF,
@@ -235,6 +304,8 @@ def main() -> int:
             "server_version": version,
             "runtime_role": role,
             "runtime_profile": "ci_bounded" if role == "erp_cloud_ci_runtime" else "legacy_app_runtime",
+            "runtime_role_connection_limit": int(role_connection_limit),
+            "connection_budget": connection_budget,
             "runtime_is_superuser": bool(superuser),
             "runtime_bypasses_rls": bool(bypass_rls),
             "alembic_revision": revision,

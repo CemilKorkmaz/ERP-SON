@@ -38,6 +38,18 @@ def test_unknown_operational_error_is_not_assumed_to_be_transient():
     assert "private-host" not in json.dumps(detail)
 
 
+def test_postgres_connection_limit_is_classified_and_not_retried():
+    class TooManyConnections(Exception):
+        sqlstate = "53300"
+    exhausted = OperationalError("CONNECT", {}, TooManyConnections("private server text"))
+    result = diagnostics.classify_exception(exhausted)
+    assert result["error_category"] == "postgres_connection_limit"
+    assert result["failure_subtype"] == "postgres_connection_limit"
+    assert result["sqlstate"] == "53300"
+    assert result["retryable"] is False
+    assert "private server text" not in json.dumps(result)
+
+
 def test_pool_timeout_tls_and_postgres_authentication_are_distinct():
     pool_timeout = SQLAlchemyTimeoutError("pool secret")
     assert diagnostics.classify_exception(pool_timeout)["failure_subtype"] == "pool_checkout_timeout"
@@ -118,6 +130,35 @@ def test_pool_hooks_measure_connect_checkout_checkin_and_invalidation(tmp_path, 
         engine.dispose()
 
 
+def test_connection_budget_report_sanitizes_numbers_and_postgres_limit_failure(tmp_path):
+    path = tmp_path / "connection-budget.json"
+    path.write_text(json.dumps({
+        "runtime_role_connection_limit": 4, "configured_pool_size": 3,
+        "configured_max_overflow": 0, "api_process_count": 1,
+        "api_pool_connection_budget": 3, "other_runtime_pool_budget": 0,
+        "other_concurrent_runtime_connections": 0, "reserved_connection_budget": 1,
+        "planned_connection_budget": 4, "remaining_connection_budget": 0,
+        "within_role_limit": True, "configured_pool_timeout_seconds": 30,
+        "configured_connect_timeout_seconds": 10, "preflight_pool_wait_ms": 1.4,
+        "dsn": "postgresql://private:SECRET@host/db"})
+        + "\n", encoding="utf-8")
+    clean = cloud_report.sanitize_connection_budget(path)
+    assert clean["runtime_role_connection_limit"] == 4
+    assert clean["configured_pool_size"] == 3 and clean["configured_max_overflow"] == 0
+    assert clean["planned_connection_budget"] == 4 and clean["within_role_limit"] is True
+    assert "SECRET" not in json.dumps(clean) and "dsn" not in clean
+
+    server_failure = cloud_report.sanitize_server_failure_diagnostics([{
+        "error_category": "postgres_connection_limit", "failure_stage": "auth_connection_open",
+        "sqlstate": "53300", "failure_subtype": "postgres_connection_limit",
+        "exception_class": "OperationalError", "driver_exception_class": "TooManyConnections",
+        "connection_invalidated": False, "retryable": False, "raw": "NEVER_KEEP"}])
+    assert server_failure[0]["error_category"] == "postgres_connection_limit"
+    assert server_failure[0]["sqlstate"] == "53300"
+    assert server_failure[0]["retryable"] is False
+    assert "NEVER_KEEP" not in json.dumps(server_failure)
+
+
 def test_sanitized_api_diagnostics_are_included_in_failure_report_artifact(tmp_path):
     path = tmp_path / "bounded.jsonl"
     path.write_text(json.dumps({"event": "database_pool_summary", "configured_pool_size": 5,
@@ -131,11 +172,19 @@ def test_sanitized_api_diagnostics_are_included_in_failure_report_artifact(tmp_p
             "driver_exception_class": "OperationalError", "sqlstate": None,
             "connection_invalidated": False, "retryable": True, "count": 1}],
         "secret": "postgresql://private:DO_NOT_LEAK@db/private"}) + "\n")
+    budget_path = tmp_path / "connection-budget.json"
+    budget_path.write_text(json.dumps({"runtime_role_connection_limit": 4,
+        "configured_pool_size": 3, "configured_max_overflow": 0, "api_process_count": 1,
+        "api_pool_connection_budget": 3, "other_runtime_pool_budget": 0,
+        "other_concurrent_runtime_connections": 0, "reserved_connection_budget": 1,
+        "planned_connection_budget": 4, "remaining_connection_budget": 0,
+        "within_role_limit": True, "preflight_pool_wait_ms": 1}), encoding="utf-8")
     output = tmp_path / "report"
     result = __import__("subprocess").run([
         __import__("sys").executable,
         str(Path(__file__).resolve().parents[1] / "scripts/cloud_integration_report.py"),
-        "--workflow-status", "success", "--api-diagnostics", str(path), "--output-dir", str(output),
+        "--workflow-status", "success", "--api-diagnostics", str(path), "--connection-budget", str(budget_path),
+        "--output-dir", str(output),
     ], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
     report = (output / "cloud-integration-report.json").read_text()
@@ -145,6 +194,10 @@ def test_sanitized_api_diagnostics_are_included_in_failure_report_artifact(tmp_p
     safe = parsed["api_database_diagnostics"]
     assert safe["pool"]["pool_capacity"] == 15
     assert safe["connection_failures"][0]["failure_subtype"] == "connection_refused"
+    budget = parsed["runtime_connection_budget"]
+    assert budget["runtime_role_connection_limit"] == 4
+    assert budget["planned_connection_budget"] == 4
+    assert "Runtime role connection budget" in markdown
     assert "API database connection diagnostics" in markdown
     assert "Pool size / max overflow / total bounded capacity" in markdown
 

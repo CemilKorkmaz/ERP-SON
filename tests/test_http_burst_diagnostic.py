@@ -81,6 +81,10 @@ def test_diagnostic_workflow_input_is_opt_in_and_never_shares_fixture_write_prof
     assert "run_http_burst_diagnostic" in workflow
     assert "ERPSON_CLOUD_DIAGNOSTICS_FILE" in workflow
     assert "--api-diagnostics" in workflow
+    assert "--connection-budget" in workflow
+    assert "ERPSON_DB_POOL_SIZE=\"$ERPSON_DB_POOL_SIZE\"" in workflow
+    assert "ERPSON_DB_MAX_OVERFLOW=\"$ERPSON_DB_MAX_OVERFLOW\"" in workflow
+    assert "cloud_preflight.py >/dev/null" in workflow
     assert workflow.index("Stop API and flush bounded database diagnostics") < workflow.index("Create credential-free JSON and Markdown run reports")
     assert "uvicorn backend.app.main:app --host 127.0.0.1 --port 8000 >/dev/null 2>&1" in workflow
 
