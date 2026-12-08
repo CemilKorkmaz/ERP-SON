@@ -72,6 +72,8 @@ def test_diagnostic_workflow_input_is_opt_in_and_never_shares_fixture_write_prof
     assert "run_http_burst_diagnostic:" in workflow
     assert "type: boolean" in workflow
     assert "default: false" in workflow[workflow.index("run_http_burst_diagnostic:"):]
+    assert "Reject concurrent fixture-writing profiles" in workflow
+    assert "inputs.run_gateway_cloud_backlog_e2e" in workflow
     assert "inputs.run_http_burst_diagnostic && (inputs.run_600s_http_benchmark || inputs.run_opcua_gateway_supabase_e2e)" in workflow
     diag_step = workflow.split("- name: Run HTTP burst-only diagnostic", 1)[1].split("- name:", 1)[0]
     assert "--diagnostic-burst-only" in diag_step

@@ -1,6 +1,6 @@
 """OPC UA polling plus durable SQLite store-and-forward delivery."""
 from __future__ import annotations
-import hashlib, hmac, json, os, sqlite3, time, uuid, threading, statistics, logging
+import hashlib, hmac, json, os, re, sqlite3, time, uuid, threading, statistics, logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -294,6 +294,9 @@ class GatewayMetrics:
             if len(values)>1000: del values[:len(values)-1000]
     def mark_read(self):
         with self.lock: self.last_read_at=datetime.now(timezone.utc).isoformat()
+    def totals_snapshot(self)->dict[str,int]:
+        allowed=("http_request","http_error","retry","timeout","rejected","ack","inserted","duplicate")
+        with self.lock:return {key:int(self.totals.get(key,0)) for key in allowed}
     @staticmethod
     def _percentile(values:list[float],percentile:float)->float:
         if not values:return 0.0
@@ -343,10 +346,13 @@ class HttpDelivery:
     def __init__(self,store:StoreAndForward,api_url:str,token:str,timeout:float=8,batch_size:int=100,
                  max_concurrency:int=2,identity:dict[str,str]|None=None,connect_timeout:float=5,
                  read_timeout:float|None=None,write_timeout:float|None=None,pool_timeout:float=5,
-                 max_connections:int|None=None,keepalive_connections:int|None=None):
+                 max_connections:int|None=None,keepalive_connections:int|None=None,run_id:str|None=None):
         self.store,self.api_url,self.token=store,api_url.rstrip("/"),token
         self.batch_size=max(1,min(500,batch_size)); self.max_concurrency=max(2,min(8,max_concurrency))
         self.identity=identity or {}; self.worker_id=f"{os.getpid()}-{uuid.uuid4().hex[:12]}"
+        self.run_id=run_id
+        if self.run_id is not None and not re.fullmatch(r"[0-9a-f]{12}",self.run_id):
+            raise ValueError("benchmark run identifier must be twelve lowercase hexadecimal characters")
         pool_size=max(self.max_concurrency+1,int(max_connections or self.max_concurrency+2))
         keepalive=max(1,min(pool_size,int(keepalive_connections or pool_size)))
         limits=httpx.Limits(max_connections=pool_size,max_keepalive_connections=keepalive)
@@ -363,13 +369,16 @@ class HttpDelivery:
             "newest_pending_age_seconds":metrics.get("newest_pending_age_seconds",0),
             "blocked_pending":metrics.get("blocked_pending",0)}
         try:
+            self.metrics.increment("http_request")
             response=self.client.post(self.api_url+"/api/gateway/heartbeat",json=body,headers={"X-Gateway-Token":self.token})
             response.raise_for_status();return bool(response.json().get("accepted"))
         except httpx.TimeoutException:
-            self.metrics.increment("timeout");logging.warning("gateway_heartbeat_failed category=timeout");return False
+            self.metrics.increment("http_error");self.metrics.increment("timeout");logging.warning("gateway_heartbeat_failed category=timeout");return False
         except httpx.HTTPStatusError as exc:
+            self.metrics.increment("http_error")
             logging.warning("gateway_heartbeat_failed category=http_status status=%s",exc.response.status_code);return False
         except Exception as exc:
+            self.metrics.increment("http_error")
             logging.warning("gateway_heartbeat_failed category=%s",type(exc).__name__);return False
 
     def send_lane_once(self,lane:str,worker_id:str|None=None)->int:
@@ -378,10 +387,14 @@ class HttpDelivery:
         if not batch:return 0
         request_start=time.perf_counter();self.metrics.increment("http_request")
         try:
+            headers={"X-Gateway-Token":self.token}
+            if self.run_id:
+                headers["X-Benchmark-Run-Id"]=self.run_id
             response=self.client.post(self.api_url+"/api/telemetry/ingest/batch",
-                json={"messages":[payload for _,payload in batch]},headers={"X-Gateway-Token":self.token})
+                json={"messages":[payload for _,payload in batch]},headers=headers)
             elapsed=(time.perf_counter()-request_start)*1000;self.metrics.observe("http_ms",elapsed)
             if response.status_code>=400:
+                self.metrics.increment("http_error")
                 permanent=response.status_code in (400,401,403,404,413,422)
                 category=f"http_{response.status_code}"
                 for mid,_ in batch:self.store.failed(mid,category,permanent=permanent,worker_id=owner)
@@ -422,14 +435,16 @@ class HttpDelivery:
                 perf.get("persistence_ms",0),perf.get("db_execute_ms",0),perf.get("db_transaction_ms",0),perf.get("sql_statements","n/a"))
             return acked
         except httpx.TimeoutException:
-            self.metrics.increment("timeout");self.metrics.increment("retry",len(batch))
+            self.metrics.increment("http_error");self.metrics.increment("timeout");self.metrics.increment("retry",len(batch))
             for mid,_ in batch:self.store.failed(mid,"timeout",worker_id=owner)
             logging.warning("gateway_batch_retry lane=%s category=timeout batch_size=%d",lane,len(batch));return 0
         except httpx.HTTPStatusError as exc:
+            self.metrics.increment("http_error")
             permanent=exc.response.status_code in (400,401,403,404,413,422)
             for mid,_ in batch:self.store.failed(mid,f"http_{exc.response.status_code}",permanent=permanent,worker_id=owner)
             self.metrics.increment("rejected" if permanent else "retry",len(batch));return 0
         except Exception as exc:
+            self.metrics.increment("http_error")
             for mid,_ in batch:self.store.failed(mid,type(exc).__name__,worker_id=owner)
             self.metrics.increment("retry",len(batch));logging.error("gateway_batch_retry lane=%s category=%s",lane,type(exc).__name__);return 0
 
@@ -553,7 +568,8 @@ def run_http_gateway(config_path: str) -> None:
             write_timeout=float(config.get("http_write_timeout_seconds",timeout)),
             pool_timeout=float(config.get("http_pool_timeout_seconds",min(timeout,5))),
             max_connections=int(config.get("http_max_connections",int(config.get("max_concurrency",2))+2)),
-            keepalive_connections=int(config.get("http_max_keepalive_connections",int(config.get("max_concurrency",2))+2)))
+            keepalive_connections=int(config.get("http_max_keepalive_connections",int(config.get("max_concurrency",2))+2)),
+            run_id=config.get("benchmark_run_id"))
     logging.info("gateway_start transport=%s tenant=%s factory=%s gateway=%s poll_interval_s=%s batch_size=%s concurrency=%s queue=%s",
         transport,config.get("tenant_id","n/a"),config.get("factory_id","n/a"),config.get("gateway_id","n/a"),
         config.get("poll_interval_seconds",2),config.get("batch_size",100),getattr(delivery,"max_concurrency",1),store.metrics())
@@ -687,10 +703,19 @@ def run_http_gateway(config_path: str) -> None:
             shutdown_duration=time.monotonic()-(shutdown_started["at"] or time.monotonic())
             queue=store.metrics()
             drain_duration=time.monotonic()-drain_started
+            sender_totals=delivery.metrics.totals_snapshot() if transport!="mqtt" else {}
             status={"shutdown_reason":shutdown_reason["value"],"shutdown_duration_seconds":round(shutdown_duration,3),
                 "queue_drain_duration_seconds":round(drain_duration,3),"queue_start":queue_start,
                 "queue_end":queue["pending"],"in_flight_end":queue["in_flight"],
                 "error_queue_end":queue["error_queue"],"blocked_end":queue["blocked_pending"],
+                "sender_http_requests":sender_totals.get("http_request",0),
+                "sender_http_errors":sender_totals.get("http_error",0),
+                "sender_retry_count":sender_totals.get("retry",0),
+                "sender_timeouts":sender_totals.get("timeout",0),
+                "sender_rejected":sender_totals.get("rejected",0),
+                "sender_acknowledged":sender_totals.get("ack",0),
+                "sender_inserted":sender_totals.get("inserted",0),
+                "sender_idempotent_duplicates":sender_totals.get("duplicate",0),
                 "drain_timed_out":bool(queue["pending"] and time.monotonic()>=drain_deadline["at"])}
             progress.update(**status)
             logging.info("gateway_shutdown reason=%s shutdown_duration_s=%.3f queue_drain_duration_s=%.3f queue_start=%d queue_end=%d in_flight=%d error_queue=%d blocked=%d drain_timed_out=%s",

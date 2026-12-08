@@ -52,6 +52,7 @@ _lock = threading.RLock()
 _counters: Counter[str] = Counter()
 _metric_samples: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=MAX_METRIC_SAMPLES))
 _failure_counts: Counter[tuple[str, str, str, str, str, bool]] = Counter()
+_authorization_outcomes: Counter[str] = Counter()
 _active_checked_out = 0
 _peak_checked_out = 0
 _peak_overflow = 0
@@ -221,9 +222,15 @@ def diagnostic_path() -> Path | None:
 
 
 def emit_event(event: str, fields: dict[str, Any] | None = None) -> None:
-    """Append one bounded JSONL event made only from caller-supplied allowlisted fields."""
+    """Append bounded detail while keeping lifetime aggregate counters independent."""
     global _event_count, _dropped_events
     path = diagnostic_path()
+    if event == "gateway_authorization":
+        outcome = (fields or {}).get("outcome")
+        if outcome not in {"authorized", "invalid_credentials", "gateway_out_of_scope", "missing_token", "recovered", "failed"}:
+            outcome = "other"
+        with _lock:
+            _authorization_outcomes[outcome] += 1
     if path is None:
         return
     allowed = {
@@ -237,7 +244,7 @@ def emit_event(event: str, fields: dict[str, Any] | None = None) -> None:
         "application_name_matches_expected_count", "supavisor_prefixed_application_name_count",
         "checkout_wait_ms", "connection_establishment_ms", "failure_count",
         "event_dropped_count", "stage_timings", "connection_failures", "stage_failure_counts",
-        "stage_timing_counts", "process_label", "retryable",
+        "stage_timing_counts", "authorization_outcomes", "process_label", "retryable",
         "active_checked_out_connections", "pool_size", "pool_checked_out", "pool_overflow",
     }
     safe = {"event": event[:48] if isinstance(event, str) else "diagnostic"}
@@ -262,6 +269,10 @@ def emit_event(event: str, fields: dict[str, Any] | None = None) -> None:
             safe[key] = value if value in {"authorized", "invalid_credentials", "gateway_out_of_scope", "missing_token", "recovered", "failed"} else "other"
         elif key == "process_label":
             safe[key] = value if value in SAFE_PROCESS_LABELS else "other"
+        elif key == "authorization_outcomes":
+            allowed_outcomes = {"authorized", "invalid_credentials", "gateway_out_of_scope", "missing_token", "recovered", "failed", "other"}
+            safe[key] = ({outcome: int(_number(count) or 0) for outcome, count in value.items()
+                if outcome in allowed_outcomes and _number(count) is not None} if isinstance(value, dict) else {})
         elif key in {"stage_timings", "connection_failures", "stage_failure_counts", "stage_timing_counts"}:
             safe[key] = value if isinstance(value, (list, dict)) else {}
         else:
@@ -270,6 +281,8 @@ def emit_event(event: str, fields: dict[str, Any] | None = None) -> None:
                 safe[key] = number
     line = (json.dumps(safe, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
     if len(line) > 64 * 1024:
+        with _lock:
+            _dropped_events += 1
         return
     with _lock:
         event_limit = MAX_DIAGNOSTIC_EVENTS if event == "database_pool_summary" else MAX_DIAGNOSTIC_EVENTS - 1
@@ -292,7 +305,8 @@ def emit_event(event: str, fields: dict[str, Any] | None = None) -> None:
             finally:
                 os.close(fd)
         except OSError:
-            # Diagnostics are best-effort and never change request semantics.
+            # A failed append is an attempted but unrecorded detail event.
+            _dropped_events += 1
             return
 
 
@@ -312,7 +326,10 @@ def current_stage() -> str | None:
 
 def counter_snapshot() -> dict[str, int]:
     with _lock:
-        return {key: int(value) for key, value in _counters.items()}
+        result = {key: int(value) for key, value in _counters.items()}
+        result.update({f"authorization_outcome:{key}": int(value)
+            for key, value in _authorization_outcomes.items()})
+        return result
 
 
 def record_timing(name: str, stage_name: str, duration_ms: float) -> None:
@@ -494,6 +511,8 @@ def pool_snapshot(pool, pool_size: int, max_overflow: int, pool_timeout: float,
             "auth_return_ms": metrics["auth_return_ms"], "stage_timings": metrics,
             "stage_failure_counts": dict(stage_counts), "stage_timing_counts": stage_timing_counts,
             "connection_failures": failures,
+            "authorization_outcomes": {key: int(_authorization_outcomes[key]) for key in
+                ("authorized", "invalid_credentials", "gateway_out_of_scope", "missing_token", "recovered", "failed", "other")},
             "event_dropped_count": int(_dropped_events),
         }
     return result
@@ -512,6 +531,7 @@ def reset_for_tests() -> None:
         _counters.clear()
         _metric_samples.clear()
         _failure_counts.clear()
+        _authorization_outcomes.clear()
         _active_checked_out = 0
         _peak_checked_out = 0
         _peak_overflow = 0

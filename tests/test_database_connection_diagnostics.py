@@ -290,6 +290,54 @@ def test_bounded_diagnostic_stream_reserves_final_pool_summary_slot(tmp_path, mo
     diagnostics.reset_for_tests()
 
 
+def test_lifetime_connection_authorization_and_failure_counters_survive_event_truncation(tmp_path, monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.pool import QueuePool
+    from backend.app import database_diagnostics as diagnostics
+    import importlib.util
+    report_path = Path(__file__).resolve().parents[1] / "scripts/cloud_integration_report.py"
+    report_spec = importlib.util.spec_from_file_location("cloud_integration_report_cumulative_test", report_path)
+    cloud_report = importlib.util.module_from_spec(report_spec)
+    assert report_spec.loader is not None
+    report_spec.loader.exec_module(cloud_report)
+
+    path = tmp_path / "lifetime-counters.jsonl"
+    monkeypatch.setenv("ERPSON_CLOUD_DIAGNOSTICS_FILE", str(path))
+    diagnostics.reset_for_tests()
+    for _ in range(diagnostics.MAX_DIAGNOSTIC_EVENTS + 25):
+        diagnostics.emit_event("gateway_authorization", {
+            "failure_stage": "gateway_authorization", "outcome": "authorized"})
+    diagnostics.pool_event("do_connect", None)
+    diagnostics.pool_event("connect", None, pool_size=3, max_overflow=0,
+                           pool_timeout=30, connect_timeout=5)
+    diagnostics.record_connection_identity(protocol_pid_matches_server=False,
+        application_name_matches=False, supavisor_application_name=False)
+    diagnostics.record_failure("pool_connect", RuntimeError(
+        "postgresql://must-not-appear:secret@untrusted.invalid/database"))
+    engine = create_engine(f"sqlite:///{tmp_path / 'diagnostic-pool.sqlite'}", poolclass=QueuePool)
+    try:
+        summary = diagnostics.write_pool_summary(engine, 3, 0, 30, 5)
+    finally:
+        engine.dispose()
+    assert summary["connection_attempt_count"] == 1
+    assert summary["new_connection_count"] == 1
+    assert summary["failed_connection_count"] == 1
+    assert summary["connection_identity_checks"] == 1
+    assert summary["authorization_outcomes"]["authorized"] == diagnostics.MAX_DIAGNOSTIC_EVENTS + 25
+    assert summary["event_dropped_count"] > 0
+    lines = path.read_text().splitlines()
+    assert len(lines) == diagnostics.MAX_DIAGNOSTIC_EVENTS
+    assert json.loads(lines[-1])["event"] == "database_pool_summary"
+    assert "must-not-appear" not in path.read_text()
+    clean = cloud_report.sanitize_api_database_diagnostics(path)
+    assert clean["truncated"] is True
+    assert clean["dropped_event_count"] == summary["event_dropped_count"]
+    assert clean["authorization_outcomes"]["authorized"] == diagnostics.MAX_DIAGNOSTIC_EVENTS + 25
+    assert clean["pool"]["new_connection_count"] == 1
+    assert clean["pool"]["failed_connection_count"] == 1
+    diagnostics.reset_for_tests()
+
+
 def test_api_diagnostics_report_allowlists_pool_and_failure_fields(tmp_path):
     path = tmp_path / "api.jsonl"
     events = [

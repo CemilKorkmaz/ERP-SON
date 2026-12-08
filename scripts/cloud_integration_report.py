@@ -379,6 +379,11 @@ def sanitize_api_database_diagnostics(path):
                 if key in API_STAGES}
             failures = sanitize_server_failure_diagnostics(event.get("connection_failures", []))
             dropped_count = int(_safe_number(event.get("event_dropped_count")) or 0)
+            raw_auth = event.get("authorization_outcomes")
+            if isinstance(raw_auth, dict):
+                outcomes = {key: int(_safe_number(raw_auth.get(key)) or 0) for key in
+                    ("authorized", "invalid_credentials", "gateway_out_of_scope", "missing_token", "recovered", "failed", "other")}
+                pool["authorization_outcomes"] = outcomes
         elif name == "database_connection_failure":
             failures.extend(sanitize_server_failure_diagnostics([event]))
         elif name in {"database_connection_invalidated", "database_connection_recovered"}:
@@ -402,7 +407,8 @@ def sanitize_api_database_diagnostics(path):
             if stage in API_STAGES and duration is not None:
                 timings.setdefault(stage, []).append(float(duration))
     summarized_timings = {stage: _summary_values(values) for stage, values in timings.items()}
-    return {"available": True, "scope": "api_process_pool_only", "event_count": event_count, "truncated": truncated,
+    return {"available": True, "scope": "api_process_pool_only", "event_count": event_count,
+        "truncated": bool(truncated or dropped_count > 0),
         "dropped_event_count": dropped_count, "pool": pool, "stage_timings": summarized_timings,
         "stage_failure_counts": pool.get("stage_failure_counts", {}),
         "authorization_outcomes": outcomes, "connection_failures": failures[:128],
