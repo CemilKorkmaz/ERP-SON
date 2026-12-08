@@ -112,7 +112,7 @@ jobs:
               raise SystemExit(1)
           for name, data in scenarios.items():
               payload=json.dumps(data,sort_keys=True,separators=(",",":"))
-              print(f"::notice title=Phase 2.4.1 PostgreSQL Scenario {name}::{payload}")
+              print(f"::notice file=.github/workflows/blank.yml,line=65,title=Phase 2.4.1 PostgreSQL Scenario {name}::{payload}")
           PY
             summary_result=$?
             if [ "$summary_result" -ne 0 ]; then result="$summary_result"; fi
