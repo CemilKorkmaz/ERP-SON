@@ -378,12 +378,27 @@ def safe_preflight_diagnostic(stdout: str, stderr: str, returncode: int) -> dict
                     "api_process_count", "api_pool_connection_budget", "other_runtime_pool_budget",
                     "other_concurrent_runtime_connections", "reserved_connection_budget", "planned_connection_budget",
                     "remaining_connection_budget", "configured_pool_timeout_seconds",
-                    "configured_connect_timeout_seconds", "observed_other_runtime_connections", "preflight_pool_wait_ms"}
+                    "configured_connect_timeout_seconds", "observed_other_runtime_connections",
+                    "api_labeled_runtime_connections", "api_owned_runtime_connections",
+                    "api_connections_included_in_pool_budget", "unverified_api_label_connections",
+                    "additional_runtime_labeled_connections", "additional_runtime_owned_connections",
+                    "additional_connections_in_pool_budget", "unverified_additional_runtime_connections",
+                    "preflight_pool_wait_ms"}
                 clean_budget = {key: value for key, value in budget.items() if key in number_keys
                     and isinstance(value, (int, float)) and not isinstance(value, bool)}
-                for key in ("within_role_limit", "preflight_connection_excluded_from_observed_count", "write_performed"):
+                for key in ("within_role_limit", "preflight_connection_excluded_from_observed_count",
+                            "preflight_client_engine_disposed", "write_performed"):
                     if isinstance(budget.get(key), bool):
                         clean_budget[key] = budget[key]
+                session_counts = budget.get("runtime_sessions_by_process_label")
+                labels = {"cloud_api", "cloud_api_unverified", "opcua_e2e", "opcua_e2e_unverified",
+                    "cloud_preflight", "unlabelled", "other"}
+                states = {"active", "idle", "idle in transaction", "fastpath function call", "disabled", "other"}
+                if isinstance(session_counts, dict):
+                    clean_budget["runtime_sessions_by_process_label"] = {
+                        label: {state: count for state, count in values.items() if state in states
+                            and isinstance(count, int) and not isinstance(count, bool) and 0 <= count <= 100000}
+                        for label, values in session_counts.items() if label in labels and isinstance(values, dict)}
                 result["connection_budget"] = clean_budget
             return result
     return {"stage": "preflight_cli", "category": "subprocess_failed",

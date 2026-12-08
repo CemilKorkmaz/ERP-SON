@@ -81,6 +81,7 @@ def test_pool_timeout_tls_and_postgres_authentication_are_distinct():
 
 
 def test_postgres_connection_establishment_refusal_is_classified_without_emitting_dsn(tmp_path, monkeypatch):
+    diagnostics.reset_for_tests()
     monkeypatch.setenv("ERPSON_CLOUD_DIAGNOSTICS_FILE", str(tmp_path / "failure.jsonl"))
     engine = create_engine("postgresql+psycopg://synthetic:synthetic@127.0.0.1:1/synthetic",
         connect_args={"connect_timeout": 1}, pool_size=1, max_overflow=0, pool_timeout=.2, pool_pre_ping=True)
@@ -103,11 +104,15 @@ def test_postgres_connection_establishment_refusal_is_classified_without_emittin
         assert len(failure_events) == 1
         assert failure_events[0]["failure_stage"] == "auth_connection_open"
         assert failure_events[0]["failure_subtype"] == "connection_refused"
+        snapshot = diagnostics.pool_snapshot(engine.pool, 1, 0, .2, 1)
+        assert snapshot["failed_connection_count"] == 1
+        assert snapshot["stage_failure_counts"] == {"auth_connection_open": 1}
     finally:
         engine.dispose()
 
 
 def test_pool_hooks_measure_connect_checkout_checkin_and_invalidation(tmp_path, monkeypatch):
+    diagnostics.reset_for_tests()
     monkeypatch.setenv("ERPSON_CLOUD_DIAGNOSTICS_FILE", str(tmp_path / "safe.jsonl"))
     engine = create_engine(f"sqlite:///{tmp_path / 'pool.sqlite3'}", pool_size=1, max_overflow=0,
         pool_timeout=.2, pool_pre_ping=True)
@@ -131,6 +136,8 @@ def test_pool_hooks_measure_connect_checkout_checkin_and_invalidation(tmp_path, 
         assert after["new_connection_count"] > before.get("new_connection_count", 0)
         assert after["invalidated_connection_count"] > before.get("invalidated_connection_count", 0)
         assert summary["connection_invalidated"] is True
+        assert summary["failed_connection_count"] == sum(summary["stage_failure_counts"].values()) == 0
+        assert summary["stage_timing_counts"].get("pool_connect", 0) >= 1
         encoded = (tmp_path / "safe.jsonl").read_text()
         assert "closed connection internal detail" not in encoded
         if os.name != "nt":
@@ -149,13 +156,19 @@ def test_connection_budget_report_sanitizes_numbers_and_postgres_limit_failure(t
         "planned_connection_budget": 4, "remaining_connection_budget": 0,
         "within_role_limit": True, "configured_pool_timeout_seconds": 30,
         "configured_connect_timeout_seconds": 10, "preflight_pool_wait_ms": 1.4,
-        "dsn": "postgresql://private:SECRET@host/db"})
+        "api_labeled_runtime_connections": 1, "api_owned_runtime_connections": 1,
+        "api_connections_included_in_pool_budget": 1, "unverified_api_label_connections": 0,
+        "runtime_sessions_by_process_label": {"cloud_api": {"idle": 1}, "raw-private-label": {"active": 1}},
+        "backend_pid": 55321, "dsn": "postgresql://private:SECRET@host/db"})
         + "\n", encoding="utf-8")
     clean = cloud_report.sanitize_connection_budget(path)
     assert clean["runtime_role_connection_limit"] == 4
     assert clean["configured_pool_size"] == 3 and clean["configured_max_overflow"] == 0
     assert clean["planned_connection_budget"] == 4 and clean["within_role_limit"] is True
+    assert clean["api_connections_included_in_pool_budget"] == 1
+    assert clean["runtime_sessions_by_process_label"] == {"cloud_api": {"idle": 1}}
     assert "SECRET" not in json.dumps(clean) and "dsn" not in clean
+    assert "raw-private-label" not in json.dumps(clean) and "55321" not in json.dumps(clean)
 
     server_failure = cloud_report.sanitize_server_failure_diagnostics([{
         "error_category": "postgres_connection_limit", "failure_stage": "auth_connection_open",
@@ -180,6 +193,9 @@ def test_sanitized_api_diagnostics_are_included_in_failure_report_artifact(tmp_p
             "failure_subtype": "connection_refused", "exception_class": "OperationalError",
             "driver_exception_class": "OperationalError", "sqlstate": None,
             "connection_invalidated": False, "retryable": True, "count": 1}],
+        "stage_failure_counts": {"auth_connection_open": 1},
+        "stage_timing_counts": {"pool_connect": 1},
+        "process_label": "cloud_api",
         "secret": "postgresql://private:DO_NOT_LEAK@db/private"}) + "\n")
     budget_path = tmp_path / "connection-budget.json"
     budget_path.write_text(json.dumps({"runtime_role_connection_limit": 4,
@@ -202,6 +218,9 @@ def test_sanitized_api_diagnostics_are_included_in_failure_report_artifact(tmp_p
     parsed = json.loads(report)
     safe = parsed["api_database_diagnostics"]
     assert safe["pool"]["pool_capacity"] == 15
+    assert safe["pool"]["process_label"] == "cloud_api"
+    assert safe["pool"]["stage_failure_counts"] == {"auth_connection_open": 1}
+    assert safe["pool"]["stage_timing_counts"] == {"pool_connect": 1}
     assert safe["connection_failures"][0]["failure_subtype"] == "connection_refused"
     budget = parsed["runtime_connection_budget"]
     assert budget["runtime_role_connection_limit"] == 4
@@ -209,6 +228,43 @@ def test_sanitized_api_diagnostics_are_included_in_failure_report_artifact(tmp_p
     assert "Runtime role connection budget" in markdown
     assert "API database connection diagnostics" in markdown
     assert "Pool size / max overflow / total bounded capacity" in markdown
+
+
+def test_budget_blocked_before_workload_has_explicit_status_and_null_workload_metrics(tmp_path):
+    budget_path = tmp_path / "blocked-budget.json"
+    budget_path.write_text(json.dumps({
+        "runtime_role_connection_limit": 4, "configured_pool_size": 3,
+        "configured_max_overflow": 0, "api_process_count": 1,
+        "api_pool_connection_budget": 3, "other_runtime_pool_budget": 0,
+        "observed_other_runtime_connections": 1, "other_concurrent_runtime_connections": 1,
+        "reserved_connection_budget": 1, "planned_connection_budget": 5,
+        "remaining_connection_budget": -1, "within_role_limit": False,
+        "write_performed": False,
+    }), encoding="utf-8")
+    output = tmp_path / "blocked-report"
+    result = __import__("subprocess").run([
+        __import__("sys").executable,
+        str(Path(__file__).resolve().parents[1] / "scripts/cloud_integration_report.py"),
+        "--workflow-status", "failure", "--burst-diagnostic-requested",
+        "--connection-budget", str(budget_path), "--output-dir", str(output),
+    ], capture_output=True, text=True, check=False)
+    assert result.returncode == 1
+    report = json.loads((output / "cloud-integration-report.json").read_text())
+    blocked = report["http_burst_diagnostic"]
+    assert blocked["status"] == "blocked_before_workload"
+    assert blocked["block_reason"] == "connection_budget_exceeded"
+    assert blocked["workload_started"] is False
+    assert blocked["selected_test_duration_seconds"] == 0
+    for key in ("generated_ids_count", "attempted_ids_count", "acknowledged_ids_count",
+        "persisted_telemetry_ids_count", "persisted_receipt_ids_count", "confirmed_missing_ids_count",
+        "unknown_unverified_ids_count", "lost_unaccounted_message_count", "http_errors", "retry"):
+        assert blocked[key] is None
+    metrics = report["metrics"]
+    assert metrics["generated_message_count"] is None
+    assert metrics["recorded_message_count"] is None
+    assert metrics["acknowledged_message_count"] is None
+    assert metrics["overall_loss_count"] is None
+    assert "connection_budget_exceeded_blocked_before_workload" in metrics["failed_tests"]
 
 
 def test_bounded_diagnostic_stream_reserves_final_pool_summary_slot(tmp_path, monkeypatch):

@@ -45,6 +45,7 @@ SAFE_SUBTYPES = {
     "other_database_error",
 }
 SAFE_SQLSTATE = re.compile(r"^[0-9A-Z]{5}$")
+SAFE_PROCESS_LABELS = {"cloud_api", "cloud_preflight", "phase231_benchmark", "opcua_e2e", "other"}
 
 _stage_context: ContextVar[str | None] = ContextVar("erp_db_diagnostic_stage", default=None)
 _lock = threading.RLock()
@@ -233,7 +234,8 @@ def emit_event(event: str, fields: dict[str, Any] | None = None) -> None:
         "peak_overflow", "new_connection_count", "connection_attempt_count", "invalidated_connection_count",
         "failed_connection_count", "checkout_count", "checkin_count", "physical_close_count",
         "checkout_wait_ms", "connection_establishment_ms", "failure_count",
-        "event_dropped_count", "stage_timings", "connection_failures", "stage_failure_counts", "retryable",
+        "event_dropped_count", "stage_timings", "connection_failures", "stage_failure_counts",
+        "stage_timing_counts", "process_label", "retryable",
         "active_checked_out_connections", "pool_size", "pool_checked_out", "pool_overflow",
     }
     safe = {"event": event[:48] if isinstance(event, str) else "diagnostic"}
@@ -256,7 +258,9 @@ def emit_event(event: str, fields: dict[str, Any] | None = None) -> None:
             safe[key] = value is True
         elif key == "outcome":
             safe[key] = value if value in {"authorized", "invalid_credentials", "gateway_out_of_scope", "missing_token", "recovered", "failed"} else "other"
-        elif key in {"stage_timings", "connection_failures", "stage_failure_counts"}:
+        elif key == "process_label":
+            safe[key] = value if value in SAFE_PROCESS_LABELS else "other"
+        elif key in {"stage_timings", "connection_failures", "stage_failure_counts", "stage_timing_counts"}:
             safe[key] = value if isinstance(value, (list, dict)) else {}
         else:
             number = _number(value)
@@ -351,9 +355,11 @@ def record_failure(stage_name: str, exc: BaseException, duration_ms: float | Non
         classification["connection_invalidated"])
     with _lock:
         _failure_counts[key] += 1
-        _counters["failed_connection_count"] += int(classification["error_category"] in {
-            "connection_failure", "pool_timeout", "database_authentication_failure", "database_operational_error",
-            "postgres_connection_limit"})
+        _counters["failed_connection_count"] += int(
+            safe_stage in {"pool_connect", "pool_checkout", "pool_invalidate", "auth_pool_checkout",
+                "auth_connection_open", "auth_pre_ping"}
+            or classification["error_category"] in {"connection_failure", "pool_timeout",
+                "database_authentication_failure", "database_operational_error", "postgres_connection_limit"})
     fields = {"failure_stage": safe_stage, **classification, "failure_count": 1}
     if duration_ms is not None:
         fields["duration_ms"] = round(max(0.0, float(duration_ms)), 3)
@@ -423,6 +429,11 @@ def pool_event(kind: str, connection_record=None, exception: BaseException | Non
             _counters["physical_close_count"] += 1
 
 
+def process_label() -> str:
+    value = os.getenv("ERPSON_DB_PROCESS_LABEL", "other")
+    return value if value in SAFE_PROCESS_LABELS else "other"
+
+
 def pool_snapshot(pool, pool_size: int, max_overflow: int, pool_timeout: float,
                   connect_timeout: int) -> dict[str, Any]:
     try:
@@ -438,9 +449,13 @@ def pool_snapshot(pool, pool_size: int, max_overflow: int, pool_timeout: float,
             "exception_class": exc_class, "driver_exception_class": driver_class,
             "failure_subtype": subtype, "connection_invalidated": invalidated, "count": count}
             for (stage, category, exc_class, driver_class, subtype, invalidated), count in sorted(_failure_counts.items())]
-        stage_counts = {stage.split(":", 1)[1]: int(count) for stage, count in _counters.items()
+        stage_counts: Counter[str] = Counter()
+        for (stage, _category, _exception, _driver, _subtype, _invalidated), count in _failure_counts.items():
+            stage_counts[stage] += int(count)
+        stage_timing_counts = {stage.split(":", 1)[1]: int(count) for stage, count in _counters.items()
             if stage.startswith("timing_count:")}
         result = {
+            "process_label": process_label(),
             "configured_pool_size": int(pool_size), "configured_max_overflow": int(max_overflow),
             "configured_pool_timeout_seconds": float(pool_timeout),
             "configured_connect_timeout_seconds": int(connect_timeout),
@@ -460,7 +475,8 @@ def pool_snapshot(pool, pool_size: int, max_overflow: int, pool_timeout: float,
             "connection_establishment_ms": metrics["connection_establishment_ms"],
             "auth_query_ms": metrics["auth_query_ms"], "auth_rollback_ms": metrics["auth_rollback_ms"],
             "auth_return_ms": metrics["auth_return_ms"], "stage_timings": metrics,
-            "stage_failure_counts": stage_counts, "connection_failures": failures,
+            "stage_failure_counts": dict(stage_counts), "stage_timing_counts": stage_timing_counts,
+            "connection_failures": failures,
             "event_dropped_count": int(_dropped_events),
         }
     return result

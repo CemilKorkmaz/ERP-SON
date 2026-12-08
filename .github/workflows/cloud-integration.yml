@@ -120,6 +120,7 @@ jobs:
           ERPSON_CLOUD_TEST_GATEWAY_TOKEN: ${{ (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e) && secrets.ERPSON_CLOUD_TEST_GATEWAY_TOKEN || '' }}
           ERPSON_CLOUD_OPCUA_E2E_ENABLED: ${{ vars.ERPSON_CLOUD_OPCUA_E2E_ENABLED }}
           ERPSON_CLOUD_CONNECTION_BUDGET_REPORT: ${{ runner.temp }}/cloud-connection-budget.json
+          ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE: ${{ runner.temp }}/cloud-runtime-connections.jsonl
           RUN_BENCHMARK: ${{ inputs.run_600s_http_benchmark }}
           RUN_BURST_DIAGNOSTIC: ${{ inputs.run_http_burst_diagnostic }}
           RUN_OPCUA_E2E: ${{ inputs.run_opcua_gateway_supabase_e2e }}
@@ -142,8 +143,8 @@ jobs:
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
           source "$RUNNER_TEMP/phase231-cloud-env.sh"
-          # Recheck the role limit and concurrent-session budget immediately before API startup.
-          python backend/scripts/cloud_preflight.py >/dev/null
+          # The immediately preceding read-only preflight disposes its temporary engine.
+          # Do not open a second runtime-role preflight client before starting the bounded API pool.
           export ERPSON_CLOUD_DIAGNOSTICS_FILE="$RUNNER_TEMP/api-database-diagnostics.jsonl"
           install -m 600 /dev/null "$ERPSON_CLOUD_DIAGNOSTICS_FILE"
           nohup env -i PATH="$PATH" PYTHONPATH="$GITHUB_WORKSPACE" \
@@ -152,6 +153,11 @@ jobs:
             ERPSON_DB_MAX_OVERFLOW="$ERPSON_DB_MAX_OVERFLOW" \
             ERPSON_DB_POOL_TIMEOUT_SECONDS="$ERPSON_DB_POOL_TIMEOUT_SECONDS" \
             ERPSON_DB_CONNECT_TIMEOUT_SECONDS="$ERPSON_DB_CONNECT_TIMEOUT_SECONDS" \
+            ERPSON_DB_APPLICATION_NAME="$ERPSON_DB_API_APPLICATION_NAME" \
+            ERPSON_DB_API_APPLICATION_NAME="$ERPSON_DB_API_APPLICATION_NAME" \
+            ERPSON_DB_ADDITIONAL_RUNTIME_APPLICATION_NAME="$ERPSON_DB_ADDITIONAL_RUNTIME_APPLICATION_NAME" \
+            ERPSON_DB_PROCESS_LABEL=cloud_api \
+            ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE="$ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE" \
             ERPSON_DB_API_PROCESS_COUNT="$ERPSON_DB_API_PROCESS_COUNT" \
             ERPSON_DB_RESERVED_CONNECTIONS="$ERPSON_DB_RESERVED_CONNECTIONS" \
             ERPSON_DB_ADDITIONAL_RUNTIME_POOL_BUDGET="$ERPSON_DB_ADDITIONAL_RUNTIME_POOL_BUDGET" \
@@ -342,7 +348,8 @@ jobs:
         run: |
           if [[ -f "$RUNNER_TEMP/erp-api.pid" ]]; then kill "$(cat "$RUNNER_TEMP/erp-api.pid")" 2>/dev/null || true; fi
           if [[ -f "$RUNNER_TEMP/erp-vite.pid" ]]; then kill "$(cat "$RUNNER_TEMP/erp-vite.pid")" 2>/dev/null || true; fi
-          rm -f "$RUNNER_TEMP/erp-son-supabase-ca.pem" "$RUNNER_TEMP/phase231-cloud-env.sh"
+          rm -f "$RUNNER_TEMP/erp-son-supabase-ca.pem" "$RUNNER_TEMP/phase231-cloud-env.sh" \
+            "$RUNNER_TEMP/cloud-runtime-connections.jsonl"
       - name: Report that cloud credentials were not exposed to normal CI
         if: always()
         run: echo "This job is workflow_dispatch-only and environment-gated. Push/PR CI never receives the Supabase secrets." >> "$GITHUB_STEP_SUMMARY"
