@@ -141,8 +141,11 @@ jobs:
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
           source "$RUNNER_TEMP/phase231-cloud-env.sh"
+          export ERPSON_CLOUD_DIAGNOSTICS_FILE="$RUNNER_TEMP/api-database-diagnostics.jsonl"
+          install -m 600 /dev/null "$ERPSON_CLOUD_DIAGNOSTICS_FILE"
           nohup env -i PATH="$PATH" PYTHONPATH="$GITHUB_WORKSPACE" \
             DATABASE_URL="$DATABASE_URL" APP_ENV=cloud_test PYTHONUNBUFFERED=1 \
+            ERPSON_CLOUD_DIAGNOSTICS_FILE="$ERPSON_CLOUD_DIAGNOSTICS_FILE" \
             SUPABASE_URL="$SUPABASE_URL" SUPABASE_JWT_ISSUER="$SUPABASE_JWT_ISSUER" \
             SUPABASE_JWT_AUDIENCE="$SUPABASE_JWT_AUDIENCE" \
             uvicorn backend.app.main:app --host 127.0.0.1 --port 8000 >/dev/null 2>&1 &
@@ -261,6 +264,24 @@ jobs:
           set -euo pipefail
           source "$RUNNER_TEMP/phase231-cloud-env.sh"
           python scripts/cloud_opcua_gateway_e2e.py >/dev/null
+      - name: Stop API and flush bounded database diagnostics
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          if [[ -f "$RUNNER_TEMP/erp-api.pid" ]]; then
+            api_pid="$(cat "$RUNNER_TEMP/erp-api.pid")"
+            kill -TERM "$api_pid" 2>/dev/null || true
+            for _ in $(seq 1 100); do
+              kill -0 "$api_pid" 2>/dev/null || break
+              sleep 0.1
+            done
+            if kill -0 "$api_pid" 2>/dev/null; then
+              echo "API shutdown did not flush within ten seconds; force-stopping the process." >&2
+              kill -KILL "$api_pid" 2>/dev/null || true
+            fi
+            rm -f "$RUNNER_TEMP/erp-api.pid"
+          fi
       - name: Create credential-free JSON and Markdown run reports
         if: always()
         env:
@@ -269,6 +290,7 @@ jobs:
           ERPSON_CLOUD_AUTH_REPORT: ${{ runner.temp }}/cloud-auth-report.json
           ERPSON_CLOUD_BROWSER_REPORT: ${{ runner.temp }}/cloud-browser-report.json
           ERPSON_CLOUD_E2E_REPORT: ${{ runner.temp }}/cloud-opcua-e2e.json
+          ERPSON_CLOUD_API_DIAGNOSTICS: ${{ runner.temp }}/api-database-diagnostics.jsonl
           RUN_BENCHMARK: ${{ inputs.run_600s_http_benchmark }}
           RUN_BURST_DIAGNOSTIC: ${{ inputs.run_http_burst_diagnostic }}
           RUN_AUTH: ${{ inputs.run_auth_tenant_smoke }}
@@ -291,6 +313,7 @@ jobs:
             --workflow-status "$ERPSON_WORKFLOW_STATUS" \
             --started-at-file "$ERPSON_WORKFLOW_STARTED_AT" \
             --preflight-passed-file "$ERPSON_CLOUD_PREFLIGHT_PASSED" \
+            --api-diagnostics "$ERPSON_CLOUD_API_DIAGNOSTICS" \
             --output-dir "$RUNNER_TEMP/cloud-integration-artifacts" "${args[@]}"
       - name: Upload sanitized test reports
         if: always()

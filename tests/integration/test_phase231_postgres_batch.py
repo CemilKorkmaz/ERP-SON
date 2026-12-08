@@ -649,3 +649,177 @@ def test_postgresql_artificial_50_150_250ms_per_statement_profiles(pg_schema):
         main._test_db_rtt_ms=original_rtt;main.APP_ENV=original_env
         if os.getenv("APP_ENV")=="benchmark":os.environ.pop("APP_ENV",None)
         os.environ.pop("ERPSON_TEST_DB_RTT_MS",None)
+
+
+def _seed_cloud_gateway_scope(Session, main):
+    import hashlib
+    suffix = uuid.uuid4().hex[:10]
+    tenant_id = f"diag-tenant-{suffix}"
+    factory_id = f"diag-factory-{suffix}"
+    gateway_id = f"diag-gateway-{suffix}"
+    machine_ids = tuple(f"diag-machine-{suffix}-{index}" for index in range(3))
+    token = f"synthetic-diagnostic-token-{suffix}"
+    with Session() as db:
+        db.add(main.Tenant(id=tenant_id, name="Diagnostic-only synthetic tenant", slug=tenant_id))
+        db.flush()
+        db.add(main.Factory(id=factory_id, tenant_id=tenant_id, name="Diagnostic-only synthetic factory"))
+        db.flush()
+        db.add(main.Gateway(id=gateway_id, tenant_id=tenant_id, factory_id=factory_id,
+            name="Diagnostic-only synthetic gateway", credential_hash=hashlib.sha256(token.encode()).hexdigest()))
+        db.flush()
+        db.add_all([main.Machine(id=machine_id, tenant_id=tenant_id, factory_id=factory_id,
+            gateway_id=gateway_id, name=f"Synthetic machine {index}", machine_type="diagnostic_fixture")
+            for index, machine_id in enumerate(machine_ids)])
+        db.commit()
+    return tenant_id, factory_id, gateway_id, machine_ids, token
+
+
+@pytest.mark.parametrize("workers", (1, 2, 4, 6))
+def test_postgresql_http_burst_600_with_bounded_pool_and_worker_profiles(pg_schema, workers):
+    """Separate CI diagnostics; the cloud six-worker acceptance profile remains unchanged."""
+    from concurrent.futures import ThreadPoolExecutor
+    from fastapi.testclient import TestClient
+    from sqlalchemy import delete
+    from sqlalchemy.orm import sessionmaker
+    from backend.app.database import instrument_pool
+    from backend.app import database_diagnostics
+
+    main = pg_schema["main"]
+    schema = pg_schema["schema"]
+    url = os.environ["ERPSON_PG_TEST_URL"]
+    pool_engine = create_engine(url, connect_args={"options": f"-csearch_path={schema}", "connect_timeout": 5},
+        pool_size=2, max_overflow=0, pool_timeout=20, pool_pre_ping=True, pool_recycle=1800,
+        pool_reset_on_return="rollback")
+    Session = sessionmaker(bind=pool_engine, expire_on_commit=False)
+    instrument_pool(pool_engine, pool_size=2, max_overflow=0, pool_timeout=20, connect_timeout=5)
+    event.listen(pool_engine, "before_cursor_execute", main._measure_ingest_sql_start)
+    event.listen(pool_engine, "after_cursor_execute", main._measure_ingest_sql_end)
+    old_session, old_env = main.SessionLocal, main.APP_ENV
+    tenant_id, factory_id, gateway_id, machine_ids, token = _seed_cloud_gateway_scope(Session, main)
+    main.SessionLocal = Session
+    main.APP_ENV = "cloud_test"
+    run_id = uuid.uuid4().hex[:12]
+    base = datetime.now(timezone.utc)
+    rows = [{
+        "schema_version": 1, "message_id": str(uuid.uuid4()), "tenant_id": tenant_id,
+        "factory_id": factory_id, "gateway_id": gateway_id, "machine_id": machine_ids[i % 3],
+        "timestamp": (base + timedelta(milliseconds=i)).isoformat(),
+        "gateway_received_at": base.isoformat(), "source": "simulation", "quality": "GOOD",
+        "values": {"temperature_actual": 700 + (i % 10)},
+    } for i in range(600)]
+    chunks = [rows[i:i + 50] for i in range(0, len(rows), 50)]
+    headers = {"X-Gateway-Token": token, "X-Benchmark-Run-ID": run_id}
+    started = time.perf_counter()
+    try:
+        with TestClient(main.app) as api:
+            def send(chunk):
+                return api.post("/api/telemetry/ingest/batch", json={"messages": chunk}, headers=headers)
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                responses = list(executor.map(send, chunks))
+            assert len(responses) == 12
+            assert all(response.status_code == 200 for response in responses), [
+                response.json() for response in responses if response.status_code != 200]
+            response_rows = [item for response in responses for item in response.json()["results"]]
+            assert len(response_rows) == 600
+            assert all(item["accepted"] for item in response_rows)
+            assert len({item["message_id"] for item in response_rows}) == 600
+
+            settlement = api.get("/api/telemetry/ingest/benchmark-settlement",
+                params={"run_id": run_id, "expected_requests": 12}, headers={**headers,
+                    "X-Tenant-Id": tenant_id, "X-Factory-Id": factory_id, "X-Gateway-Id": gateway_id})
+            assert settlement.status_code == 200 and settlement.json()["settled"] is True
+            assert settlement.json()["started"] == settlement.json()["completed"] == 12
+            assert settlement.json()["active"] == 0
+
+        generated_ids = [row["message_id"] for row in rows]
+        with Session() as db:
+            telemetry_ids = set(db.scalars(select(main.Telemetry.message_id).where(
+                main.Telemetry.tenant_id == tenant_id, main.Telemetry.factory_id == factory_id,
+                main.Telemetry.gateway_id == gateway_id, main.Telemetry.message_id.in_(generated_ids))).all())
+            receipt_ids = set(db.scalars(select(main.TelemetryIngestionReceipt.message_id).where(
+                main.TelemetryIngestionReceipt.tenant_id == tenant_id,
+                main.TelemetryIngestionReceipt.factory_id == factory_id,
+                main.TelemetryIngestionReceipt.gateway_id == gateway_id,
+                main.TelemetryIngestionReceipt.message_id.in_(generated_ids))).all())
+            assert telemetry_ids == receipt_ids == set(generated_ids)
+            assert db.scalar(select(func.count()).select_from(main.Telemetry).where(
+                main.Telemetry.message_id.in_(generated_ids))) == 600
+            assert db.scalar(select(func.count()).select_from(main.TelemetryIngestionReceipt).where(
+                main.TelemetryIngestionReceipt.message_id.in_(generated_ids))) == 600
+            # Explicitly scoped cleanup: these generated IDs and this synthetic gateway only.
+            db.execute(delete(main.Telemetry).where(main.Telemetry.tenant_id == tenant_id,
+                main.Telemetry.factory_id == factory_id, main.Telemetry.gateway_id == gateway_id,
+                main.Telemetry.message_id.in_(generated_ids)))
+            db.execute(delete(main.TelemetryIngestionReceipt).where(
+                main.TelemetryIngestionReceipt.tenant_id == tenant_id,
+                main.TelemetryIngestionReceipt.factory_id == factory_id,
+                main.TelemetryIngestionReceipt.gateway_id == gateway_id,
+                main.TelemetryIngestionReceipt.message_id.in_(generated_ids)))
+            db.execute(delete(main.MachineLatestValue).where(main.MachineLatestValue.tenant_id == tenant_id,
+                main.MachineLatestValue.factory_id == factory_id, main.MachineLatestValue.gateway_id == gateway_id,
+                main.MachineLatestValue.machine_id.in_(machine_ids)))
+            db.commit()
+            assert db.scalar(select(func.count()).select_from(main.Telemetry).where(
+                main.Telemetry.tenant_id == tenant_id, main.Telemetry.gateway_id == gateway_id,
+                main.Telemetry.message_id.in_(generated_ids))) == 0
+            assert db.scalar(select(func.count()).select_from(main.TelemetryIngestionReceipt).where(
+                main.Telemetry.tenant_id == tenant_id, main.Telemetry.gateway_id == gateway_id,
+                main.Telemetry.message_id.in_(generated_ids))) == 0
+        assert pool_engine.pool.checkedout() == 0
+        assert pool_engine.pool.size() == 2
+        profile = database_diagnostics.pool_snapshot(pool_engine.pool, 2, 0, 20, 5)
+        emit_profile("PG_HTTP_BURST_POOL_DIAGNOSTIC", {
+            "profile_only": True, "generated": 600, "attempted_batches": 12,
+            "batch_size": 50, "workers": workers, "configured_pool_size": 2,
+            "configured_max_overflow": 0, "checked_out_after_settlement_and_cleanup": pool_engine.pool.checkedout(),
+            "duration_seconds": round(time.perf_counter() - started, 3),
+            "new_connection_count": profile["new_connection_count"],
+            "invalidated_connection_count": profile["invalidated_connection_count"],
+        })
+    finally:
+        main.SessionLocal, main.APP_ENV = old_session, old_env
+        event.remove(pool_engine, "before_cursor_execute", main._measure_ingest_sql_start)
+        event.remove(pool_engine, "after_cursor_execute", main._measure_ingest_sql_end)
+        pool_engine.dispose()
+
+
+def test_postgresql_bounded_pool_timeout_and_stale_connection_recovery(pg_schema):
+    from concurrent.futures import ThreadPoolExecutor
+    from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
+    from backend.app.database import instrument_pool
+    from backend.app import database_diagnostics
+
+    schema = pg_schema["schema"]
+    url = os.environ["ERPSON_PG_TEST_URL"]
+    engine = create_engine(url, connect_args={"options": f"-csearch_path={schema}", "connect_timeout": 5},
+        pool_size=1, max_overflow=0, pool_timeout=.15, pool_pre_ping=True, pool_recycle=1800,
+        pool_reset_on_return="rollback")
+    instrument_pool(engine, pool_size=1, max_overflow=0, pool_timeout=.15, connect_timeout=5)
+    try:
+        held = engine.connect()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(engine.connect)
+            with pytest.raises(SQLAlchemyTimeoutError):
+                future.result(timeout=2)
+        held.close()
+        assert engine.pool.checkedout() == 0
+
+        with engine.connect() as connection:
+            backend_pid = connection.scalar(text("SELECT pg_backend_pid()"))
+        with pg_schema["engine"].connect() as admin:
+            assert admin.scalar(text("SELECT pg_terminate_backend(:pid)"), {"pid": backend_pid}) is True
+        with engine.connect() as recovered:
+            assert recovered.scalar(text("SELECT 1")) == 1
+        assert engine.pool.checkedout() == 0
+        assert engine.pool.size() == 1
+        profile = database_diagnostics.pool_snapshot(engine.pool, 1, 0, .15, 5)
+        assert profile["invalidated_connection_count"] >= 1
+        assert profile["connection_invalidated"] is True
+        emit_profile("PG_POOL_STALE_RECOVERY", {
+            "pool_size": 1, "max_overflow": 0, "timeout_seconds": .15,
+            "checkout_timeout_observed": True, "stale_connection_recovered": True,
+            "invalidated_connections": profile["invalidated_connection_count"],
+            "checked_out_after_recovery": engine.pool.checkedout(),
+        })
+    finally:
+        engine.dispose()

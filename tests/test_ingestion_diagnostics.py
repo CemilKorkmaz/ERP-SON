@@ -2,7 +2,7 @@ import json
 import logging
 import time
 
-from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
+from sqlalchemy.exc import OperationalError, TimeoutError as SQLAlchemyTimeoutError
 
 from backend.app import main
 
@@ -34,6 +34,73 @@ def test_postgres_sqlstate_categories_are_distinct_and_allowlisted():
             expected, sqlstate)
     assert main.classify_ingestion_error(SQLAlchemyTimeoutError("pool secret"))[0] == "pool_timeout"
     assert main.classify_ingestion_error(RuntimeError("private payload"))[0] == "unexpected_application_error"
+
+
+def test_gateway_authorization_database_failure_is_not_reported_as_bad_gateway_credentials(monkeypatch):
+    from fastapi.testclient import TestClient
+    original_env = main.APP_ENV
+    original_session = main.SessionLocal
+
+    class BrokenSession:
+        def connection(self):
+            raise OperationalError("SELECT", {}, OSError("connection refused private-host password=NEVER_ECHO"))
+        def in_transaction(self):
+            return False
+        def close(self):
+            return None
+
+    monkeypatch.setattr(main, "APP_ENV", "cloud_test")
+    monkeypatch.setattr(main, "SessionLocal", lambda: BrokenSession())
+    body = {"messages": [{
+        "schema_version": 1, "message_id": "ab6a5d2f-13c4-4c76-9d2a-6a20e4df018f",
+        "tenant_id": "phase231-ci-tenant", "factory_id": "phase231-ci-factory",
+        "gateway_id": "phase231-ci-gateway", "machine_id": "phase231-ci-machine",
+        "timestamp": "2026-12-05T12:00:00+00:00", "source": "simulation", "quality": "GOOD",
+        "values": {"temperature_actual": 700},
+    }]}
+    try:
+        with TestClient(main.app) as api:
+            unavailable = api.post("/api/telemetry/ingest/batch", json=body,
+                headers={"X-Gateway-Token": "synthetic-token"})
+            assert unavailable.status_code == 503
+            failure = unavailable.json()["detail"]
+            assert failure["error_category"] == "connection_failure"
+            assert failure["failure_stage"] == "auth_pool_checkout"
+            assert failure["failure_subtype"] == "connection_refused"
+            assert failure["retryable"] is True
+            assert failure["sqlstate"] is None
+            assert "private-host" not in unavailable.text and "NEVER_ECHO" not in unavailable.text
+
+            class BrokenQuerySession:
+                active = False
+                def connection(self):
+                    self.active = True
+                    return self
+                def execute(self, *_args, **_kwargs):
+                    raise OperationalError("SELECT", {}, OSError("connection reset by peer password=NEVER_ECHO"))
+                def in_transaction(self):
+                    return self.active
+                def rollback(self):
+                    self.active = False
+                def close(self):
+                    self.active = False
+
+            monkeypatch.setattr(main, "SessionLocal", lambda: BrokenQuerySession())
+            query_failure = api.post("/api/telemetry/ingest/batch", json=body,
+                headers={"X-Gateway-Token": "synthetic-token"})
+            assert query_failure.status_code == 503
+            assert query_failure.json()["detail"]["failure_stage"] == "auth_query"
+            assert query_failure.json()["detail"]["failure_subtype"] == "connection_reset"
+            assert "NEVER_ECHO" not in query_failure.text
+
+            main.APP_ENV = "test"
+            invalid = api.post("/api/telemetry/ingest/batch", json=body,
+                headers={"X-Gateway-Token": "not-the-fixture-token"})
+            assert invalid.status_code == 401
+            assert invalid.json()["detail"] == "Gateway kimlik doğrulaması başarısız"
+    finally:
+        main.APP_ENV = original_env
+        main.SessionLocal = original_session
 
 
 def test_structured_failure_diagnostic_never_logs_exception_message_or_parameters(caplog):
