@@ -109,6 +109,7 @@ def real_api_postgres(tmp_path_factory):
     AdminSession = sessionmaker(bind=admin_schema, expire_on_commit=False)
     with AdminSession.begin() as db:
         db.add(Tenant(id=TENANT_A, name="Phase 2.3.2 disposable tenant", slug="phase232-disposable"))
+        db.flush()
         db.add(Factory(id=FACTORY, tenant_id=TENANT_A,
                        name="Phase 2.3.2 disposable factory", timezone="UTC"))
         db.flush()
