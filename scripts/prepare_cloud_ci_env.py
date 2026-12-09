@@ -7,6 +7,7 @@ tracked files. A sanitized environment file is emitted for later trusted steps o
 from __future__ import annotations
 
 import base64
+import json
 import os
 import ssl
 import sys
@@ -18,9 +19,64 @@ import uuid
 from sqlalchemy.engine import make_url
 
 EXPECTED_REF = "dycumykhciwzplyiqftz"
+PREPARATION_GUARD_REASONS = {
+    "cloud_execution_enabled": "cloud_execution_disabled",
+    "project_scope_matches": "project_scope_mismatch",
+    "opcua_authorized": "opcua_authorization_missing_or_disabled",
+    "offline_recovery_profile_enabled": "offline_recovery_profile_missing_or_disabled",
+    "required_credentials_available": "required_credential_unavailable",
+    "connection_budget_matches": "connection_budget_mismatch",
+}
+
+
+def _write_blocked_recovery_report() -> None:
+    """Persist sanitized fail-closed diagnostics if recovery preparation itself blocks."""
+    if "--require-gateway-offline-recovery" not in sys.argv:
+        return
+    path_value = os.getenv("ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT", "")
+    if not path_value:
+        return
+    run_opcua = os.getenv("RUN_OPCUA_E2E", "false").lower() == "true"
+    run_burst = os.getenv("RUN_BURST_DIAGNOSTIC", "false").lower() == "true"
+    pool_size = 2 if (run_opcua or run_burst) else 3
+    additional_pool = 1 if run_opcua else 0
+    checks = {
+        "cloud_execution_enabled": os.getenv("ERPSON_CLOUD_TEST_ENABLED") == "true",
+        "project_scope_matches": os.getenv("ERPSON_SUPABASE_PROJECT_REF") == EXPECTED_REF,
+        "opcua_authorized": os.getenv("ERPSON_CLOUD_OPCUA_E2E_ENABLED") == "true",
+        "offline_recovery_profile_enabled": (
+            os.getenv("RUN_GATEWAY_OFFLINE_RECOVERY", "false").lower() == "true"),
+        "required_credentials_available": (len(os.getenv("ERPSON_CLOUD_TEST_GATEWAY_TOKEN", "")) >= 32
+            and bool(os.getenv("ERPSON_CLOUD_RUNTIME_DATABASE_URL", ""))
+            and bool(os.getenv("ERPSON_CLOUD_CLEANUP_DATABASE_URL", ""))),
+        "connection_budget_matches": (pool_size == 3 and additional_pool == 0
+            and pool_size + additional_pool + 1 == 4),
+    }
+    failures = [reason for key, reason in PREPARATION_GUARD_REASONS.items() if not checks[key]]
+    category = failures[0] if failures else "preparation_configuration_invalid"
+    report = {"test": "phase241_gateway_offline_recovery", "status": "blocked", "passed": False,
+        "failure_category": category, "failed_conditions": failures or [category],
+        "startup_guard_checks": checks, "workload_started": False,
+        "workload_duration_seconds": None, "duration_seconds": None,
+        "scenario_a": {"status": "blocked"}, "scenario_b": {"status": "blocked"},
+        "scenario_c": {"status": "blocked"}, "cleanup_attempted": False,
+        "cleanup_succeeded": None, "secret_free": True}
+    path = Path(path_value)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temporary.chmod(0o600)
+    temporary.replace(path)
+    path.chmod(0o600)
+    markdown = path.with_suffix(".md")
+    markdown.write_text("# Phase 2.4.1 Gateway Recovery\n\n- Status: **BLOCKED**\n"
+        f"- Failure category: `{category}`\n- Fixed reasons: `{', '.join(failures or [category])}`\n",
+        encoding="utf-8")
+    markdown.chmod(0o600)
 
 
 def stop(message: str) -> None:
+    _write_blocked_recovery_report()
     print(f"Configuration blocked: {message}", file=sys.stderr)
     raise SystemExit(2)
 
@@ -43,6 +99,8 @@ def main() -> int:
     run_gateway_backlog = os.environ.get("RUN_GATEWAY_BACKLOG", "false").lower() == "true"
     run_gateway_offline_recovery = os.environ.get("RUN_GATEWAY_OFFLINE_RECOVERY", "false").lower() == "true"
     run_burst_diagnostic = os.environ.get("RUN_BURST_DIAGNOSTIC", "false").lower() == "true"
+    if required_args.require_gateway_offline_recovery and not run_gateway_offline_recovery:
+        stop("offline recovery authorization input must be enabled for the selected protected profile")
     connection_budget_report = os.environ.get("ERPSON_CLOUD_CONNECTION_BUDGET_REPORT", "").strip()
     runtime_connections_file = os.environ.get("ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE", "").strip()
     if os.environ.get("ERPSON_CLOUD_TEST_ENABLED") != "true":
@@ -106,6 +164,9 @@ def main() -> int:
         "APP_ENV": "cloud_test",
         "ERPSON_CLOUD_GATEWAY_BACKLOG_E2E_ENABLED": "1" if run_gateway_backlog else "0",
         "ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_E2E_ENABLED": "1" if run_gateway_offline_recovery else "0",
+        # Preserve the validated owner authorization exactly; protected Gateway profiles above
+        # require the value to be literal "true" before an env file can be materialized.
+        "ERPSON_CLOUD_OPCUA_E2E_ENABLED": os.environ.get("ERPSON_CLOUD_OPCUA_E2E_ENABLED", ""),
         "PYTHONUNBUFFERED": "1",
         # Runtime role limit stays 4 with one slot reserved. The short burst and the
         # existing OPC UA E2E retain their prior API=2 profiles. The Gateway backlog sends
