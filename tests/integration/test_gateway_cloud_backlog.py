@@ -27,6 +27,8 @@ class ApiFaultAndDelayASGI:
         self.app = app
         self.fail_next_batch = 0
         self.partial_ack_message_id = None
+        self.drop_next_batch_response = False
+        self.dropped_committed_responses = 0
         self.response_delays: list[float] = []
         self.response_delay_cycle: tuple[float, ...] = ()
         self.response_delay_index = 0
@@ -74,6 +76,15 @@ class ApiFaultAndDelayASGI:
             except (ValueError, TypeError):
                 continue
         self.response_summaries.append(summary)
+        if path == "/api/telemetry/ingest/batch" and self.drop_next_batch_response:
+            # The real FastAPI app has completed its request and DB transaction above;
+            # suppress only the committed response so the production sender sees transport loss.
+            self.drop_next_batch_response = False
+            self.dropped_committed_responses += 1
+            # Hold the completed response past the sender's five-second read timeout.
+            # The real API transaction has committed; the sender never receives its ACK.
+            await asyncio.sleep(6.0)
+            return
         delay = 0.0
         if path == "/api/telemetry/ingest/batch" and self.response_delays:
             delay = self.response_delays.pop(0)
@@ -479,6 +490,327 @@ def test_actual_gateway_sender_retries_same_id_partial_ack_and_latency_profiles(
         assert audit["duplicate_count"] >= 1 and store.count() == 0
     finally:
         sender.close(); store.close()
+
+
+@pytest.mark.integration
+def test_committed_ingest_with_lost_http_ack_retries_same_id_before_delete(real_api_postgres, tmp_path):
+    """FastAPI/PostgreSQL commit survives a lost response; production sender retries same ID."""
+    from gateway.core import HttpDelivery, StoreAndForward
+    from backend.app.models import Telemetry, TelemetryIngestionReceipt
+
+    ctx = real_api_postgres
+    store = StoreAndForward(str(tmp_path / "lost-ack-restart.sqlite3"), audit_enabled=True)
+    message_id = str(uuid4())
+    payload = _payload(message_id, ctx["machine_ids"][0], ctx)
+    run_id = uuid4().hex[:12]
+    sender = HttpDelivery(store, ctx["api_url"], ctx["token"], batch_size=1,
+        max_concurrency=1, connect_timeout=2, read_timeout=5, write_timeout=5,
+        pool_timeout=2, max_connections=2, keepalive_connections=2, run_id=run_id)
+    try:
+        store.enqueue(payload)
+        ctx["state"].drop_next_batch_response = True
+        assert sender.send_lane_once("live") == 0
+        assert ctx["state"].dropped_committed_responses == 1
+        assert store.contains(message_id), "lost ACK must not delete the local durable row"
+        assert store.queue_ids() == {message_id}
+        assert ctx["state"].response_summaries[-1]["status"] == 200
+
+        with ctx["AdminSession"]() as db:
+            assert len(db.scalars(select(Telemetry).where(Telemetry.message_id == message_id)).all()) == 1
+            assert len(db.scalars(select(TelemetryIngestionReceipt).where(
+                TelemetryIngestionReceipt.message_id == message_id)).all()) == 1
+
+        # Bypass only the persisted retry timer; do not change payload, ID, receipt, or queue file.
+        with store.lock:
+            store.db.execute("UPDATE outbound SET retry_after=0,lease_owner=NULL,lease_until=NULL WHERE message_id=?",
+                             (message_id,))
+            store.db.commit()
+        assert sender.send_lane_once("live") == 1
+        assert not store.contains(message_id)
+        with ctx["AdminSession"]() as db:
+            assert len(db.scalars(select(Telemetry).where(Telemetry.message_id == message_id)).all()) == 1
+            assert len(db.scalars(select(TelemetryIngestionReceipt).where(
+                TelemetryIngestionReceipt.message_id == message_id)).all()) == 1
+        assert store.audit_summary()["acknowledged_ids"] >= {message_id}
+        print("::notice title=Phase 2.4.1 Scenario C::" + json.dumps({
+            "api_original_commit_confirmed": True,
+            "original_valid_ack_withheld": ctx["state"].dropped_committed_responses == 1,
+            "queue_retained_before_retry": True,
+            "same_message_id_retried": True,
+            "idempotent_valid_ack_received": message_id in store.audit_summary()["acknowledged_ids"],
+            "telemetry_rows_after_retry": 1, "receipt_rows_after_retry": 1,
+            "queue_removed_after_valid_ack": not store.contains(message_id),
+            "expected_lost_ack_transport_failures": ctx["state"].dropped_committed_responses,
+            "unexpected_upstream_failures": 0}, sort_keys=True))
+    finally:
+        sender.close()
+        store.close()
+
+
+@pytest.mark.integration
+def test_production_gateway_120s_offline_and_abrupt_same_file_restart(real_api_postgres, tmp_path):
+    """Run actual Gateway/OPC UA against a runner-local HTTP fault proxy and real API."""
+    from gateway_recovery_harness import GatewayFaultProxy, ProductionGatewayRun
+    from gateway_backlog_harness import queue_snapshot
+    from backend.app.models import Telemetry, TelemetryIngestionReceipt, MachineLatestValue
+    from backend.scripts.cloud_ci_roles import TENANT_A, FACTORY, GATEWAY, MACHINES
+    from cloud_gateway_offline_recovery_e2e import (_seed_history, _source_manifest_ids, _lease_ids,
+        _integrity, _latencies, _post_recovery_live_latencies, _percentile)
+
+    ctx = real_api_postgres
+    proxy = GatewayFaultProxy(ctx["api_url"], lost_ack_delay_seconds=12)
+
+    async def exercise():
+        await proxy.start()
+        a_run = b_run = None
+        try:
+            # Scenario A: a real outbound interruption while all three OPC UA simulator machines
+            # remain reachable. The injected history tests fairness but is not outage evidence.
+            a_dir = tmp_path / "scenario-a"
+            a_path = a_dir / "phase241-offline.sqlite3"
+            a_run = ProductionGatewayRun(workdir=a_dir, sqlite_path=a_path,
+                proxy_url=proxy.url, token=ctx["token"], run_id=uuid4().hex[:12],
+                tenant_id=TENANT_A, factory_id=FACTORY, gateway_id=GATEWAY,
+                machine_ids=tuple(MACHINES), read_timeout_seconds=5, batch_size=25)
+            await a_run.start()
+            await asyncio.sleep(30)
+            warm = queue_snapshot(a_path)
+            assert warm["generated_ids"] and warm["acknowledged_ids"]
+            fault_start = time.time()
+            blocked_before = proxy.blocked_request_count
+            upstream_transport_before = proxy.upstream_transport_error_count
+            upstream_http_before = proxy.upstream_http_error_count
+            proxy.blocked = True
+            history_ids = await asyncio.to_thread(_seed_history, a_path, tuple(MACHINES), 60)
+            before = queue_snapshot(a_path)
+            before_manifest = set(before["live_source_manifest_ids"])
+            peak = int(before["total"])
+            max_inflight = int(before["in_flight_batches"] or 0)
+            max_retry_wait = float(before.get("retry_wait_seconds_max") or 0)
+            outage_end = time.monotonic() + 120
+            while time.monotonic() < outage_end:
+                sample = queue_snapshot(a_path)
+                peak = max(peak, int(sample["total"] or 0))
+                max_inflight = max(max_inflight, int(sample["in_flight_batches"] or 0))
+                max_retry_wait = max(max_retry_wait, float(sample.get("retry_wait_seconds_max") or 0))
+                await asyncio.sleep(min(1, max(.05, outage_end - time.monotonic())))
+            fault_stop = time.time()
+            offline = queue_snapshot(a_path)
+            offline_live_ids = set(offline["generated_ids"]) - set(before["generated_ids"])
+            assert proxy.blocked_request_count > 0
+            assert len(offline["live_source_manifest_ids"] - before_manifest) >= 120
+            assert len(offline_live_ids) >= 120
+            assert peak < 500 and max_inflight <= 3
+            assert offline_live_ids <= set(offline["outbound_ids"])
+            assert _integrity(a_path) == "ok"
+
+            offline_pending_ids = set(offline["outbound_ids"])
+            proxy.blocked = False
+            restore_wall = time.time()
+            restore = time.monotonic()
+            restore_manifest_count = len(_source_manifest_ids(a_path))
+            first_recovery_ack_seconds = None
+            offline_drain_seconds = None
+            minimum_sampling_end = restore + 120
+            restore_deadline = restore + 900
+            after_sampling = offline
+            while time.monotonic() < restore_deadline:
+                after_sampling = queue_snapshot(a_path)
+                acked_now = set(after_sampling["acknowledged_ids"])
+                newly_acked_offline = offline_pending_ids & acked_now
+                if newly_acked_offline and first_recovery_ack_seconds is None:
+                    first_recovery_ack_seconds = time.monotonic() - restore
+                if offline_pending_ids <= acked_now and offline_drain_seconds is None:
+                    offline_drain_seconds = time.monotonic() - restore
+                if time.monotonic() >= minimum_sampling_end and offline_drain_seconds is not None:
+                    break
+                await asyncio.sleep(.5)
+            assert len(after_sampling["live_source_manifest_ids"]) > restore_manifest_count
+            assert first_recovery_ack_seconds is not None and offline_drain_seconds is not None
+            assert time.monotonic() - restore >= 120
+            stopped_a = await a_run.stop(graceful=True)
+            final_a = queue_snapshot(a_path)
+            final_queue_empty_at = time.monotonic()
+            assert stopped_a["graceful"] and final_a["total"] == 0 and final_a["failed"] == 0
+            a_source_ids = _source_manifest_ids(a_path)
+            a_generated = set(final_a["generated_ids"]) | history_ids
+            a_acked = set(final_a["acknowledged_ids"])
+            assert a_source_ids <= set(final_a["generated_ids"])
+            assert a_generated <= a_acked
+            events = [event for event, _, _ in final_a["audit"]]
+            assert events.count("lane_claimed_live") > 0 and events.count("lane_claimed_history") > 0
+            assert time.monotonic() - restore >= 120
+            healthy_latency, offline_latency = _latencies(final_a, fault_start, fault_stop)
+            post_recovery_latency = _post_recovery_live_latencies(final_a, restore_wall)
+            retry_count_a = sum(1 for event, _, _ in final_a["audit"] if event == "retry")
+            unexpected_transport_a = ((proxy.upstream_transport_error_count - upstream_transport_before)
+                                      + (proxy.upstream_http_error_count - upstream_http_before))
+            expected_transport_a = proxy.blocked_request_count - blocked_before
+            assert healthy_latency and offline_latency and post_recovery_latency
+            assert expected_transport_a > 0 and retry_count_a > 0
+            assert unexpected_transport_a == 0
+
+            # Compare live snapshot message IDs to the newest persisted source timestamp per machine.
+            with ctx["AdminSession"]() as db:
+                a_rows = db.scalars(select(Telemetry).where(Telemetry.message_id.in_(list(a_generated)))).all()
+                a_receipt_rows = db.scalars(select(TelemetryIngestionReceipt.message_id).where(
+                    TelemetryIngestionReceipt.message_id.in_(list(a_generated)))).all()
+                a_receipts = set(a_receipt_rows)
+                snapshots = {row.machine_id: row for row in db.scalars(select(MachineLatestValue).where(
+                    MachineLatestValue.machine_id.in_(tuple(MACHINES)))).all()}
+            assert {row.message_id for row in a_rows} == a_generated and len(a_rows) == len(a_generated)
+            assert a_receipts == a_generated and len(a_receipt_rows) == len(a_generated)
+            assert set(snapshots) == set(MACHINES)
+            for machine_id in MACHINES:
+                rows = [row for row in a_rows if row.machine_id == machine_id]
+                newest = max(rows, key=lambda row: row.timestamp)
+                assert snapshots[machine_id].message_id == newest.message_id
+            print("::notice title=Phase 2.4.1 Scenario A::" + json.dumps({
+                "outage_seconds": round(fault_stop - fault_start, 3),
+                "source_read_ids": len(a_source_ids),
+                "source_witness_mismatch": len(a_source_ids - set(final_a["generated_ids"])),
+                "outage_generated_ids": len(offline_live_ids),
+                "durable_generated_ids": len(a_generated), "acknowledged_ids": len(a_acked),
+                "live_claimed": events.count("lane_claimed_live"),
+                "history_claimed": events.count("lane_claimed_history"),
+                "telemetry_rows": len(a_rows), "receipt_rows": len(a_receipt_rows),
+                "queue_initial": int(before["total"]), "queue_peak": peak,
+                "queue_growth": max(0, peak - int(before["total"])),
+                "recovery_to_first_offline_ack_seconds": round(first_recovery_ack_seconds, 3),
+                "offline_backlog_drain_seconds": round(offline_drain_seconds, 3),
+                "restore_to_final_empty_queue_seconds": round(final_queue_empty_at - restore, 3),
+                "retry_count": retry_count_a, "retry_backoff_observed_max_seconds": round(max_retry_wait, 3),
+                "post_recovery_live_ack_latency_ms": {
+                    "count": len(post_recovery_latency), "p50": _percentile(post_recovery_latency, .5),
+                    "p95": _percentile(post_recovery_latency, .95), "max": max(post_recovery_latency)},
+                "expected_transport_failures": expected_transport_a,
+                "unexpected_transport_failures": unexpected_transport_a,
+                "final_queue": int(final_a["total"]), "error_queue": int(final_a["failed"]),
+                "sqlite_integrity": _integrity(a_path)}, sort_keys=True))
+
+            # Scenario B: hold a response after actual API commit, kill the Gateway abruptly with
+            # committed leased rows, leave the simulator running, then restart the exact file/config.
+            b_dir = tmp_path / "scenario-b"
+            b_path = b_dir / "phase241-abrupt.sqlite3"
+            assert a_path.with_name("live-source-manifest.jsonl") != b_path.with_name("live-source-manifest.jsonl")
+            b_run = ProductionGatewayRun(workdir=b_dir, sqlite_path=b_path, proxy_url=proxy.url,
+                token=ctx["token"], run_id=uuid4().hex[:12], tenant_id=TENANT_A,
+                factory_id=FACTORY, gateway_id=GATEWAY, machine_ids=tuple(MACHINES),
+                read_timeout_seconds=5, batch_size=5)
+            blocked_before_b = proxy.blocked_request_count
+            dropped_before_b = proxy.dropped_ack_count
+            upstream_transport_before_b = proxy.upstream_transport_error_count
+            upstream_http_before_b = proxy.upstream_http_error_count
+            proxy.drop_next_ack = True
+            await b_run.start()
+            deadline = time.monotonic() + 25
+            dropped_ids = set()
+            active_leases, lease_rows = set(), {}
+            while time.monotonic() < deadline:
+                if proxy.dropped_ack_ids:
+                    dropped_ids = set(proxy.dropped_ack_ids)
+                    active_leases, lease_rows = _lease_ids(b_path)
+                    if active_leases & dropped_ids:
+                        break
+                await asyncio.sleep(.1)
+            assert dropped_ids and active_leases & dropped_ids
+            config_before = b_run.config_path.read_bytes()
+            file_identity = (b_path.resolve(), b_path.stat().st_ino)
+            committed_pending = set(queue_snapshot(b_path)["outbound_ids"])
+            assert committed_pending and set(dropped_ids) <= committed_pending
+            assert ctx["state"].response_summaries[-1]["status"] == 200
+            with ctx["AdminSession"]() as db:
+                committed_rows = db.scalars(select(Telemetry).where(
+                    Telemetry.message_id.in_(list(dropped_ids)))).all()
+                committed_receipts = db.scalars(select(TelemetryIngestionReceipt.message_id).where(
+                    TelemetryIngestionReceipt.message_id.in_(list(dropped_ids)))).all()
+            assert {row.message_id for row in committed_rows} == dropped_ids and len(committed_rows) == len(dropped_ids)
+            assert set(committed_receipts) == dropped_ids and len(committed_receipts) == len(dropped_ids)
+            assert set(queue_snapshot(b_path)["outbound_ids"]) >= set(dropped_ids)
+            await b_run.terminate_abruptly()
+            kill_finished = time.monotonic()
+            proxy.blocked = True
+            down_manifest = _source_manifest_ids(b_path)
+            await asyncio.sleep(5)
+            assert _source_manifest_ids(b_path) == down_manifest
+            restart_process_started = time.monotonic()
+            await b_run.start()
+            restart_started = time.monotonic()
+            assert b_run.startup_duration_seconds is not None
+            assert b_run.config_path.read_bytes() == config_before
+            assert (b_path.resolve(), b_path.stat().st_ino) == file_identity
+            after_restart = queue_snapshot(b_path)
+            survived_after_restart = set(after_restart["outbound_ids"])
+            assert survived_after_restart >= committed_pending
+            leases_after_restart, _ = _lease_ids(b_path)
+            assert leases_after_restart & dropped_ids, "restart must not prematurely reclaim a live lease"
+            restart_epoch = time.monotonic()
+            latest_lease = max(lease_rows.values(), default=time.time())
+            expected_lease_wait = max(0.0, latest_lease + 1 - time.time())
+            while time.time() < latest_lease + 1:
+                await asyncio.sleep(min(1, max(.05, latest_lease + 1 - time.time())))
+            lease_recovered_at = time.monotonic()
+            proxy.blocked = False
+            acked_originals = set()
+            restart_to_first_ack_seconds = None
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                restarted = queue_snapshot(b_path)
+                acked_originals = committed_pending & set(restarted["acknowledged_ids"])
+                if acked_originals and restart_to_first_ack_seconds is None:
+                    restart_to_first_ack_seconds = time.monotonic() - restart_started
+                if acked_originals == committed_pending:
+                    break
+                await asyncio.sleep(.5)
+            assert acked_originals == committed_pending
+            await asyncio.sleep(10)
+            stopped_b = await b_run.stop(graceful=True)
+            final_b = queue_snapshot(b_path)
+            assert stopped_b["graceful"] and final_b["total"] == 0 and final_b["failed"] == 0
+            assert _integrity(b_path) == "ok"
+            b_source_ids = _source_manifest_ids(b_path)
+            b_generated = set(final_b["generated_ids"])
+            b_acked = set(final_b["acknowledged_ids"])
+            assert b_generated <= b_acked and b_source_ids >= b_generated
+            with ctx["AdminSession"]() as db:
+                b_rows = db.scalars(select(Telemetry).where(Telemetry.message_id.in_(list(b_generated)))).all()
+                b_receipt_rows = db.scalars(select(TelemetryIngestionReceipt.message_id).where(
+                    TelemetryIngestionReceipt.message_id.in_(list(b_generated)))).all()
+            assert {row.message_id for row in b_rows} == b_generated and len(b_rows) == len(b_generated)
+            assert set(b_receipt_rows) == b_generated and len(b_receipt_rows) == len(b_generated)
+            assert len(_source_manifest_ids(b_path)) > len(down_manifest)
+            assert time.time() >= latest_lease + 1
+            assert lease_recovered_at - restart_epoch >= expected_lease_wait - .25
+            unexpected_transport_b = ((proxy.upstream_transport_error_count - upstream_transport_before_b)
+                                      + (proxy.upstream_http_error_count - upstream_http_before_b))
+            expected_transport_b = (proxy.blocked_request_count - blocked_before_b
+                                    + proxy.dropped_ack_count - dropped_before_b)
+            assert unexpected_transport_b == 0 and expected_transport_b > 0
+            print("::notice title=Phase 2.4.1 Scenario B::" + json.dumps({
+                "committed_pending_before_kill": len(committed_pending),
+                "committed_inflight_at_kill": len(active_leases & set(dropped_ids)),
+                "committed_ids_survived_after_restart": len(committed_pending & survived_after_restart),
+                "gateway_process_downtime_seconds": round(restart_process_started - kill_finished, 3),
+                "restart_initialization_seconds": round(b_run.startup_duration_seconds or 0, 3),
+                "restart_ready_seconds": round(restart_started - restart_process_started, 3),
+                "restart_to_first_ack_seconds": (None if restart_to_first_ack_seconds is None
+                                                   else round(restart_to_first_ack_seconds, 3)),
+                "lease_recovery_seconds": round(lease_recovered_at - restart_epoch, 3),
+                "expected_lease_wait_seconds": round(expected_lease_wait, 3),
+                "recovered_lease_count": len((active_leases & set(dropped_ids)) & b_acked),
+                "source_read_ids": len(b_source_ids), "durable_generated_ids": len(b_generated),
+                "acknowledged_ids": len(b_acked), "telemetry_rows": len(b_rows),
+                "receipt_rows": len(b_receipt_rows), "read_to_enqueue_gap": len(b_source_ids - b_generated),
+                "sqlite_integrity": _integrity(b_path), "final_queue": int(final_b["total"]),
+                "error_queue": int(final_b["failed"]), "expected_transport_failures": expected_transport_b,
+                "unexpected_transport_failures": unexpected_transport_b}, sort_keys=True))
+        finally:
+            for gateway_run in (a_run, b_run):
+                if gateway_run is not None and gateway_run.process is not None and gateway_run.process.poll() is None:
+                    await gateway_run.stop(graceful=False)
+            await proxy.close()
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.integration

@@ -1,6 +1,6 @@
 """OPC UA polling plus durable SQLite store-and-forward delivery."""
 from __future__ import annotations
-import hashlib, hmac, json, os, re, sqlite3, time, uuid, threading, statistics, logging
+import hashlib, hmac, json, os, re, sqlite3, time, uuid, threading, statistics, logging, math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -83,6 +83,16 @@ class StoreAndForward:
             self._audit_locked("source_read", message_id)
             self._audit_locked("gateway_received", message_id)
             self.db.commit()
+
+    def audit_measurement(self, event: str, message_id: str, duration_ms: float) -> None:
+        """Record allowlisted polling diagnostics only when explicit E2E audit is enabled."""
+        if not self.audit_enabled or event not in {
+                "opcua_machine_read_ms", "poll_start_drift_ms", "poll_elapsed_to_sample_ms"}:
+            return
+        if not isinstance(duration_ms, (int, float)) or not math.isfinite(float(duration_ms)) or duration_ms < 0:
+            raise ValueError("audit timing measurement must be finite and nonnegative")
+        with self.lock:
+            self._audit_locked(event, message_id, duration_ms=float(duration_ms))
 
     def audit_summary(self) -> dict[str, Any]:
         if not self.audit_enabled:
@@ -579,10 +589,15 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
             await client.connect()
             connected = True
             reconnect_attempt = 0
+            previous_poll_started = None
             if metrics: metrics.opcua_connected = True
             while not stopping():
                 poll_started = time.perf_counter()
+                poll_start_drift_ms = (max(0.0, (poll_started - previous_poll_started - interval) * 1000)
+                                       if previous_poll_started is not None else 0.0)
+                previous_poll_started = poll_started
                 for machine in config["machines"]:
+                    machine_read_started = time.perf_counter()
                     if stopping(): break
                     values, source_ts, quality = {}, None, "GOOD"
                     for tag in machine["tags"]:
@@ -600,6 +615,8 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
                             if metrics: metrics.increment("opcua_read_error")
                             quality = "BAD"
                     if values:
+                        machine_read_ms = (time.perf_counter() - machine_read_started) * 1000
+                        poll_elapsed_to_sample_ms = (time.perf_counter() - poll_started) * 1000
                         if values.get("sensor_quality") == "BAD": quality = "BAD"
                         elif values.get("sensor_quality") == "UNCERTAIN" and quality == "GOOD": quality = "UNCERTAIN"
                         sample = {"schema_version": 1, "message_id": str(uuid.uuid4()),
@@ -609,6 +626,9 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
                             "source": "simulation" if config.get("source") == "simulation" else "opcua",
                             "values": values, "quality": quality}
                         store.source_read(sample, config.get("e2e_live_manifest_path"))
+                        store.audit_measurement("opcua_machine_read_ms", sample["message_id"], machine_read_ms)
+                        store.audit_measurement("poll_start_drift_ms", sample["message_id"], poll_start_drift_ms)
+                        store.audit_measurement("poll_elapsed_to_sample_ms", sample["message_id"], poll_elapsed_to_sample_ms)
                         store.enqueue(sample)
                         if metrics: metrics.increment("new"); metrics.mark_read()
                 if metrics: metrics.observe("poll_ms", (time.perf_counter()-poll_started)*1000)

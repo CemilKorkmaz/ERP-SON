@@ -51,6 +51,8 @@ REPORT_FIELDS = (
     "lane_transition_message_count_by_reason", "initial_lane_assignment_count",
     "delivery_claimed_by_lane", "server_receive_timestamp_count",
     "gateway_stage_durations_ms", "api_reported_stage_durations_ms",
+    "gateway_source_read_to_ack_observation_count", "gateway_source_read_to_ack_source_count",
+    "gateway_source_read_to_ack_cardinality_ratio", "polling_diagnostics_ms",
     "live_origin_peak_pending_count", "live_origin_oldest_pending_age_seconds_max",
     "latest_snapshot_update_gap_count", "latest_snapshot_age_ms", "per_machine_latest_state_gaps",
     "clock_or_stamp_anomaly_count", "clock_uncertainty_ms", "timing_coverage_notes",
@@ -113,6 +115,10 @@ def _write_reports(report: dict) -> None:
         ("live_source_to_database_p95_ms", "Live source-to-database P95 (ms)"),
         ("sampling_interval_p95_seconds", "Sampling interval P95 (s)"),
         ("sampling_delay_p95_ms", "Sampling delay P95 (ms)"),
+        ("gateway_source_read_to_ack_observation_count", "Per-source read-to-ACK observations"),
+        ("gateway_source_read_to_ack_source_count", "Source-read population"),
+        ("gateway_source_read_to_ack_cardinality_ratio", "Read-to-ACK observations per source"),
+        ("polling_diagnostics_ms", "OPC UA read and poll scheduling diagnostics"),
         ("final_queue_drain_seconds", "Final shutdown queue drain (s)"),
         ("runtime_connection_budget", "Runtime connection budget"),
     ):
@@ -632,6 +638,13 @@ def main() -> int:
             report["server_receive_timestamp_count"] = stage_aggregates["server_receive_timestamp_count"]
             report["gateway_stage_durations_ms"] = stage_aggregates["stages"]
             report["api_reported_stage_durations_ms"] = stage_aggregates["api_reported_stage_durations_ms"]
+            source_read_count = stage_aggregates["source_read_message_count"]
+            source_ack_count = stage_aggregates["stages"]["gateway_source_read_to_ack_ms"]["count"]
+            report["gateway_source_read_to_ack_observation_count"] = source_ack_count
+            report["gateway_source_read_to_ack_source_count"] = source_read_count
+            report["gateway_source_read_to_ack_cardinality_ratio"] = (
+                round(source_ack_count / source_read_count, 3) if source_read_count else None)
+            report["polling_diagnostics_ms"] = stage_aggregates["polling_diagnostics_ms"]
             report["live_delivery_delays"] = stage_aggregates["delays"]
             report["live_ack_over_10s_count"] = stage_aggregates["delays"]["over_10s"]
             report["live_origin_peak_pending_count"] = run.get("live_origin_peak_pending_count")
