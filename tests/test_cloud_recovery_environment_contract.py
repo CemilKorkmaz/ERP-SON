@@ -1,0 +1,288 @@
+from __future__ import annotations
+
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import stat
+import subprocess
+import sys
+
+import certifi
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+PREPARE = ROOT / "scripts/prepare_cloud_ci_env.py"
+RECOVERY = ROOT / "scripts/cloud_gateway_offline_recovery_e2e.py"
+EXPECTED_REF = "dycumykhciwzplyiqftz"
+SYNTHETIC_TOKEN = "synthetic-only-gateway-token-not-a-secret-000000000000"
+SYNTHETIC_PASSWORD = "synthetic-only-database-password"
+SYNTHETIC_HOST = "db.synthetic.invalid"
+
+
+def _synthetic_inputs(tmp_path: Path, *, opcua_authorization: str | None = "true",
+                      recovery_selected: bool = True, profile: str = "recovery") -> dict[str, str]:
+    pem = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
+                    Path(certifi.where()).read_text(), re.S)
+    assert pem
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "RUNNER_TEMP": str(tmp_path),
+        "ERPSON_CLOUD_TEST_ENABLED": "true",
+        "ERPSON_SUPABASE_PROJECT_REF": EXPECTED_REF,
+        "ERPSON_EXPECTED_DB_HOST": SYNTHETIC_HOST,
+        "ERPSON_SUPABASE_CA_B64": base64.b64encode(pem.group(0).encode()).decode(),
+        "ERPSON_CLOUD_RUNTIME_DATABASE_URL": (
+            f"postgresql://erp_cloud_ci_runtime:{SYNTHETIC_PASSWORD}@{SYNTHETIC_HOST}:5432/app"),
+        "ERPSON_CLOUD_CLEANUP_DATABASE_URL": (
+            f"postgresql://erp_cloud_ci_cleanup:{SYNTHETIC_PASSWORD}@{SYNTHETIC_HOST}:5432/app"),
+        "ERPSON_CLOUD_TEST_GATEWAY_TOKEN": SYNTHETIC_TOKEN,
+        "ERPSON_CLOUD_CONNECTION_BUDGET_REPORT": str(tmp_path / "connection-budget.json"),
+        "ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE": str(tmp_path / "runtime-connections.jsonl"),
+        "ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT": str(tmp_path / "gateway-offline-recovery-report.json"),
+        "RUN_BENCHMARK": "false", "RUN_BURST_DIAGNOSTIC": "false",
+        "RUN_OPCUA_E2E": "false", "RUN_GATEWAY_BACKLOG": "false",
+        "RUN_GATEWAY_OFFLINE_RECOVERY": "true" if recovery_selected else "false",
+    }
+    if opcua_authorization is not None:
+        env["ERPSON_CLOUD_OPCUA_E2E_ENABLED"] = opcua_authorization
+    if profile == "benchmark":
+        env.update(RUN_BENCHMARK="true", RUN_GATEWAY_OFFLINE_RECOVERY="false")
+    elif profile == "burst":
+        env.update(RUN_BURST_DIAGNOSTIC="true", RUN_GATEWAY_OFFLINE_RECOVERY="false")
+    elif profile == "opcua":
+        env.update(RUN_OPCUA_E2E="true", RUN_GATEWAY_OFFLINE_RECOVERY="false")
+    elif profile == "backlog":
+        env.update(RUN_GATEWAY_BACKLOG="true", RUN_GATEWAY_OFFLINE_RECOVERY="false")
+    return env
+
+
+def _prepare(tmp_path: Path, *, authorization: str | None = "true",
+             recovery_selected: bool = True, profile: str = "recovery",
+             required: bool = True) -> subprocess.CompletedProcess[str]:
+    env = _synthetic_inputs(tmp_path, opcua_authorization=authorization,
+                            recovery_selected=recovery_selected, profile=profile)
+    args = [sys.executable, str(PREPARE)]
+    required_flag = {
+        "recovery": "--require-gateway-offline-recovery",
+        "benchmark": "--require-benchmark",
+        "burst": "--require-burst-diagnostic",
+        "opcua": "--require-opcua-e2e",
+        "backlog": "--require-gateway-backlog",
+    }.get(profile)
+    if required and required_flag:
+        args.append(required_flag)
+    return subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+
+
+def _fresh_shell_guard(env_file: Path) -> tuple[int, dict, str]:
+    command = ("set -euo pipefail; source \"$ENV_FILE\"; cd \"$WORKSPACE\"; "
+               f"exec {shlex.quote(sys.executable)} scripts/cloud_gateway_offline_recovery_e2e.py "
+               "--check-startup-guard")
+    # env -i semantics: preparation-step variables are absent; the workflow-created file alone
+    # supplies the recovery contract, as in the later Actions step.
+    env = {"PATH": os.environ.get("PATH", ""), "ENV_FILE": str(env_file), "WORKSPACE": str(ROOT)}
+    result = subprocess.run(["bash", "-c", command], cwd=ROOT, env=env,
+                            capture_output=True, text=True, check=False)
+    parsed = json.loads(result.stdout)
+    return result.returncode, parsed, result.stdout + result.stderr
+
+
+def test_recovery_profile_propagates_authorization_through_actual_builder_and_fresh_shell(tmp_path):
+    result = _prepare(tmp_path)
+    assert result.returncode == 0, result.stderr
+    env_file = tmp_path / "phase231-cloud-env.sh"
+    assert env_file.is_file()
+    text = env_file.read_text()
+    assert "ERPSON_CLOUD_OPCUA_E2E_ENABLED=true" in text
+    assert "ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_E2E_ENABLED=1" in text
+    assert "verify-full" in text
+    assert SYNTHETIC_TOKEN not in result.stdout + result.stderr
+    assert SYNTHETIC_PASSWORD not in result.stdout + result.stderr
+    if os.name != "nt":
+        assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+    code, report, output = _fresh_shell_guard(env_file)
+    assert code == 0, output
+    assert report["failed_conditions"] == []
+    assert all(report["startup_guard_checks"].values())
+    assert report["runtime_connection_budget"]["planned"] == 4
+    assert report["runtime_connection_budget"]["api_pool_size"] == 3
+    assert report["runtime_connection_budget"]["max_overflow"] == 0
+    assert report["runtime_connection_budget"]["reserved_connections"] == 1
+    assert SYNTHETIC_TOKEN not in output and SYNTHETIC_PASSWORD not in output
+    assert "postgresql://" not in output
+
+
+@pytest.mark.parametrize("authorization", [None, "false", "yes"])
+def test_missing_disabled_and_invalid_opcua_authorization_fail_closed(tmp_path, authorization):
+    rejected = tmp_path / "protected"
+    rejected.mkdir()
+    blocked = _prepare(rejected, authorization=authorization, required=True)
+    assert blocked.returncode == 2
+    assert "Gateway/OPC UA cloud E2E additionally requires" in blocked.stderr
+    assert not (rejected / "phase231-cloud-env.sh").exists()
+    blocked_report_path = rejected / "gateway-offline-recovery-report.json"
+    assert blocked_report_path.is_file()
+    blocked_report = json.loads(blocked_report_path.read_text())
+    assert blocked_report["failure_category"] == "opcua_authorization_missing_or_disabled"
+    assert blocked_report["startup_guard_checks"]["opcua_authorized"] is False
+    assert blocked_report["workload_started"] is False
+    assert blocked_report["workload_duration_seconds"] is None
+    assert SYNTHETIC_TOKEN not in blocked_report_path.read_text()
+    assert SYNTHETIC_PASSWORD not in blocked_report_path.read_text()
+
+    # Exercise the real startup guard against a fresh environment file produced by the actual
+    # builder. No authorization is injected into the shell after sourcing that file.
+    unrequired = tmp_path / "guard"
+    unrequired.mkdir()
+    prepared = _prepare(unrequired, authorization=authorization, required=False)
+    assert prepared.returncode == 0, prepared.stderr
+    code, report, output = _fresh_shell_guard(unrequired / "phase231-cloud-env.sh")
+    assert code == 1
+    assert report["startup_guard_checks"]["opcua_authorized"] is False
+    assert "opcua_authorization_missing_or_disabled" in report["failed_conditions"]
+    assert report["failure_category"] == "opcua_authorization_missing_or_disabled"
+    assert "postgresql://" not in output and SYNTHETIC_TOKEN not in output
+
+
+def test_disabled_recovery_profile_and_other_profiles_keep_their_budget_contract(tmp_path):
+    disabled_dir = tmp_path / "disabled-recovery"
+    disabled_dir.mkdir()
+    result = _prepare(disabled_dir, recovery_selected=False, required=False)
+    assert result.returncode == 0, result.stderr
+    code, report, output = _fresh_shell_guard(disabled_dir / "phase231-cloud-env.sh")
+    assert code == 1
+    assert report["startup_guard_checks"]["offline_recovery_profile_enabled"] is False
+    assert "offline_recovery_profile_missing_or_disabled" in report["failed_conditions"]
+    assert "postgresql://" not in output
+    protected_dir = tmp_path / "protected-disabled-profile"
+    protected_dir.mkdir()
+    blocked = _prepare(protected_dir, recovery_selected=False, required=True)
+    assert blocked.returncode == 2
+    blocked_report = json.loads((protected_dir / "gateway-offline-recovery-report.json").read_text())
+    assert blocked_report["failure_category"] == "offline_recovery_profile_missing_or_disabled"
+
+    expected = {"benchmark": ("3", "0"), "burst": ("2", "0"),
+                "opcua": ("2", "1"), "backlog": ("3", "0"),
+                "recovery": ("3", "0")}
+    for profile, (pool, additional) in expected.items():
+        profile_dir = tmp_path / profile
+        profile_dir.mkdir()
+        prepared = _prepare(profile_dir, profile=profile, required=True)
+        assert prepared.returncode == 0, (profile, prepared.stderr)
+        contents = (profile_dir / "phase231-cloud-env.sh").read_text()
+        assert f"ERPSON_DB_POOL_SIZE={pool}" in contents
+        assert "ERPSON_DB_MAX_OVERFLOW=0" in contents
+        assert "ERPSON_DB_RESERVED_CONNECTIONS=1" in contents
+        assert f"ERPSON_DB_ADDITIONAL_RUNTIME_POOL_BUDGET={additional}" in contents
+        if profile in {"opcua", "backlog", "recovery"}:
+            assert "ERPSON_CLOUD_OPCUA_E2E_ENABLED=true" in contents
+
+
+def test_startup_guard_reports_fixed_failures_without_exposing_values(tmp_path):
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "ERPSON_CLOUD_TEST_ENABLE": "0",
+        "ERPSON_SUPABASE_PROJECT_REF": "wrong-synthetic-project",
+        "ERPSON_CLOUD_OPCUA_E2E_ENABLED": "no",
+        "ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_E2E_ENABLED": "0",
+        "GATEWAY_TOKEN": "synthetic-never-output-with-enough-length-0000",
+        "DATABASE_URL": "postgresql://synthetic-runtime-dsn",
+        "ERPSON_FIXTURE_DATABASE_URL": "postgresql://synthetic-private-dsn",
+        "ERPSON_DB_POOL_SIZE": "2", "ERPSON_DB_MAX_OVERFLOW": "0",
+        "ERPSON_DB_RESERVED_CONNECTIONS": "1", "ERPSON_DB_ADDITIONAL_RUNTIME_POOL_BUDGET": "1",
+    }
+    result = subprocess.run([sys.executable, str(RECOVERY), "--check-startup-guard"], cwd=ROOT,
+                            env=env, capture_output=True, text=True, check=False)
+    assert result.returncode == 1
+    diagnostic = json.loads(result.stdout)
+    assert diagnostic["failed_conditions"] == [
+        "cloud_execution_disabled", "project_scope_mismatch",
+        "opcua_authorization_missing_or_disabled", "offline_recovery_profile_missing_or_disabled",
+        "connection_budget_mismatch",
+    ]
+    assert diagnostic["startup_guard_checks"]["required_credentials_available"] is True
+    assert "synthetic-never-output" not in result.stdout + result.stderr
+    assert "postgresql://" not in result.stdout + result.stderr
+
+    env.pop("GATEWAY_TOKEN")
+    env.pop("ERPSON_FIXTURE_DATABASE_URL")
+    result = subprocess.run([sys.executable, str(RECOVERY), "--check-startup-guard"], cwd=ROOT,
+                            env=env, capture_output=True, text=True, check=False)
+    diagnostic = json.loads(result.stdout)
+    assert "required_credential_unavailable" in diagnostic["failed_conditions"]
+
+
+def test_general_report_integrates_selected_recovery_and_fails_missing_report(tmp_path):
+    good = tmp_path / "recovery.json"
+    good.write_text(json.dumps({
+        "status": "passed", "passed": True, "failure_category": None,
+        "failed_conditions": [], "workload_started": True, "workload_duration_seconds": 37.5,
+        "scenario_a": {"status": "passed"}, "scenario_b": {"status": "passed"},
+        "scenario_c": {"status": "passed"}, "independent_source_read_count": 81,
+        "durable_generated_count": 81, "acknowledged_count": 81,
+        "persisted_telemetry_count": 81, "persisted_receipt_count": 81,
+        "missing_telemetry_ids": 0, "missing_receipt_ids": 0, "unknown_persisted_ids": 0,
+        "duplicate_telemetry_rows": 0, "queue_empty": True,
+        "sqlite_integrity": {"scenario_a": "ok", "scenario_b": "ok", "scenario_c": "ok"},
+        "cleanup_attempted": True, "cleanup_succeeded": True,
+    }))
+    output = tmp_path / "good"
+    command = [sys.executable, str(ROOT / "scripts/cloud_integration_report.py"),
+        "--workflow-status", "success", "--gateway-offline-recovery", str(good),
+        "--gateway-offline-recovery-requested", "--output-dir", str(output)]
+    passed = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=False)
+    assert passed.returncode == 0, passed.stderr
+    report = json.loads((output / "cloud-integration-report.json").read_text())
+    recovery = report["gateway_offline_recovery"]
+    assert report["selected_checks_passed"] is True
+    assert recovery["profile_selected"] is True and recovery["status"] == "passed"
+    assert recovery["workload_duration_seconds"] == 37.5
+    assert [recovery[key]["status"] for key in ("scenario_a", "scenario_b", "scenario_c")] == ["passed"] * 3
+    assert recovery["durable_reconciliation"]["matched"] is True
+    assert recovery["cleanup_succeeded"] is True
+    assert "Gateway SQLite queue restart/recovery" not in report["not_measured_in_this_cloud_workflow"]
+    markdown = (output / "cloud-integration-report.md").read_text()
+    assert "actual workload duration: 37.5 s" in markdown
+
+    missing_output = tmp_path / "missing"
+    missing = subprocess.run([sys.executable, str(ROOT / "scripts/cloud_integration_report.py"),
+        "--workflow-status", "success", "--gateway-offline-recovery", str(tmp_path / "absent.json"),
+        "--gateway-offline-recovery-requested", "--output-dir", str(missing_output)],
+        cwd=ROOT, capture_output=True, text=True, check=False)
+    assert missing.returncode == 1
+    missing_report = json.loads((missing_output / "cloud-integration-report.json").read_text())
+    assert missing_report["selected_checks_passed"] is False
+    assert missing_report["gateway_offline_recovery"]["status"] == "report missing"
+    assert missing_report["gateway_offline_recovery"]["workload_duration_seconds"] is None
+    assert "gateway_offline_recovery_report_missing" in missing_report["metrics"]["failed_tests"]
+
+
+def test_selected_blocked_recovery_is_not_measured_as_completed_and_category_is_sanitized(tmp_path):
+    blocked = tmp_path / "blocked.json"
+    blocked.write_text(json.dumps({
+        "status": "blocked", "passed": False, "failure_category": "secret=do-not-print",
+        "failed_conditions": ["cloud_execution_disabled", "secret=do-not-print"],
+        "workload_started": False, "workload_duration_seconds": None,
+        "scenario_a": {"status": "blocked"}, "scenario_b": {"status": "blocked"},
+        "scenario_c": {"status": "blocked"}, "cleanup_attempted": False,
+        "cleanup_succeeded": None,
+    }))
+    output = tmp_path / "blocked-report"
+    result = subprocess.run([sys.executable, str(ROOT / "scripts/cloud_integration_report.py"),
+        "--workflow-status", "failure", "--gateway-offline-recovery", str(blocked),
+        "--gateway-offline-recovery-requested", "--output-dir", str(output)],
+        cwd=ROOT, capture_output=True, text=True, check=False)
+    assert result.returncode == 1
+    data = (output / "cloud-integration-report.json").read_text()
+    report = json.loads(data)
+    recovery = report["gateway_offline_recovery"]
+    assert recovery["status"] == "blocked" and recovery["passed"] is False
+    assert recovery["workload_duration_seconds"] is None
+    assert recovery["failure_category"] == "other"
+    assert recovery["failed_conditions"] == ["cloud_execution_disabled"]
+    assert "do-not-print" not in data
+    assert report["metrics"]["gateway_offline_recovery_workload_duration_seconds"] is None

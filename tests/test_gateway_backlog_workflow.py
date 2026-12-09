@@ -40,6 +40,15 @@ def test_backlog_input_is_opt_in_main_only_environment_gated_and_exclusive():
     assert "inputs.run_gateway_cloud_offline_recovery_e2e" in overlap["if"]
     assert "run_gateway_cloud_offline_recovery_e2e" in workflow_text
     assert "scripts/cloud_gateway_offline_recovery_e2e.py" in workflow_text
+    validate_step = next(step for step in workflow["jobs"]["cloud-integration"]["steps"]
+        if step.get("name") == "Validate secrets and write temporary TLS CA")
+    assert validate_step["env"]["ERPSON_CLOUD_OPCUA_E2E_ENABLED"] == "${{ vars.ERPSON_CLOUD_OPCUA_E2E_ENABLED }}"
+    assert validate_step["env"]["ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT"] == "${{ runner.temp }}/gateway-offline-recovery-report.json"
+    recovery_step = next(step for step in workflow["jobs"]["cloud-integration"]["steps"]
+        if step.get("name") == "Run Phase 2.4.1 Gateway offline and crash recovery E2E")
+    assert recovery_step["env"]["ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT"] == "${{ runner.temp }}/gateway-offline-recovery-report.json"
+    assert recovery_step["env"]["ERPSON_API_URL"] == "http://127.0.0.1:8000"
+    assert "source \"$RUNNER_TEMP/phase231-cloud-env.sh\"" in recovery_step["run"]
     assert "Upload standalone Gateway offline recovery JSON and Markdown report" in workflow_text
     assert "inputs.run_600s_http_benchmark" in overlap["if"]
     assert "inputs.run_http_burst_diagnostic" in overlap["if"]
@@ -49,6 +58,15 @@ def test_backlog_input_is_opt_in_main_only_environment_gated_and_exclusive():
     assert "run_gateway_cloud_backlog_e2e" in workflow_text
     assert "ERPSON_CLOUD_GATEWAY_BACKLOG_REPORT" in workflow_text
     assert "Upload standalone Gateway backlog JSON and Markdown report" in workflow_text
+    assert "ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT" in workflow_text
+    assert "--gateway-offline-recovery-requested" in workflow_text
+    assert "--gateway-offline-recovery \"$ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT\"" in workflow_text
+    steps = workflow["jobs"]["cloud-integration"]["steps"]
+    recovery_fallback_index = next(i for i, step in enumerate(steps)
+        if step.get("name") == "Ensure an offline recovery report exists when preflight blocks the run")
+    general_report_index = next(i for i, step in enumerate(steps)
+        if step.get("name") == "Create credential-free JSON and Markdown run reports")
+    assert recovery_fallback_index < general_report_index
     secret_names = set(re.findall(r"secrets\.([A-Z0-9_]+)", workflow_text))
     assert secret_names <= {"ERPSON_CLOUD_RUNTIME_DATABASE_URL", "ERPSON_CLOUD_CLEANUP_DATABASE_URL",
         "ERPSON_CLOUD_TEST_GATEWAY_TOKEN", "ERPSON_CLOUD_TEST_A_EMAIL", "ERPSON_CLOUD_TEST_A_PASSWORD",
@@ -171,6 +189,10 @@ def test_blocked_offline_recovery_run_always_writes_sanitized_reports(tmp_path, 
     assert report["scenario_a"]["status"] == "blocked"
     assert report["scenario_b"]["status"] == "blocked"
     assert report["scenario_c"]["status"] == "blocked"
+    assert report["workload_started"] is False
+    assert report["workload_duration_seconds"] is None
+    assert report["startup_guard_checks"]["cloud_execution_enabled"] is False
+    assert "cloud_execution_disabled" in report["failed_conditions"]
     assert "must-not-appear" not in json_path.read_text() + markdown + capsys.readouterr().out
     assert "postgresql://" not in json_path.read_text() + markdown
 

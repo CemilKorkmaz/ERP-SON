@@ -55,8 +55,8 @@ REPORT_FIELDS = (
     "committed_inflight_at_kill", "recovered_lease_count", "restart_to_first_source_seconds",
     "restart_to_first_ack_seconds", "gateway_restarted_with_same_database_and_config",
     "sampling_during_gateway_downtime", "lost_ack_ids_retained", "same_id_retried",
-    "idempotent_one_telemetry_one_receipt", "connection_budget", "cleanup_attempted",
-    "cleanup_succeeded", "secret_free",
+    "idempotent_one_telemetry_one_receipt", "connection_budget", "startup_guard_checks",
+    "workload_started", "workload_duration_seconds", "cleanup_attempted", "cleanup_succeeded", "secret_free",
 )
 
 
@@ -117,6 +117,10 @@ def _write_report(report: dict) -> None:
         ("cleanup_succeeded", "Scoped cleanup"),
     ):
         md.append(f"- {label}: `{safe.get(key)}`")
+    md += ["", "## Startup guard", ""]
+    guard = safe.get("startup_guard_checks") if isinstance(safe.get("startup_guard_checks"), dict) else {}
+    for key in STARTUP_GUARD_REASONS:
+        md.append(f"- {key}: `{guard.get(key)}`")
     md += ["", "## Scenario status", ""]
     for key in ("scenario_a", "scenario_b", "scenario_c"):
         md.append(f"- {key.upper()}: `{(safe.get(key) or {}).get('status', 'blocked')}`")
@@ -268,6 +272,45 @@ def _post_recovery_live_latencies(snapshot: dict, restored_at: float) -> list[fl
 def _runtime_pool_report() -> dict:
     from cloud_gateway_backlog_e2e import _runtime_budget_report
     return _runtime_budget_report()
+
+
+STARTUP_GUARD_REASONS = {
+    "cloud_execution_enabled": "cloud_execution_disabled",
+    "project_scope_matches": "project_scope_mismatch",
+    "opcua_authorized": "opcua_authorization_missing_or_disabled",
+    "offline_recovery_profile_enabled": "offline_recovery_profile_missing_or_disabled",
+    "required_credentials_available": "required_credential_unavailable",
+    "connection_budget_matches": "connection_budget_mismatch",
+}
+
+
+def startup_guard_diagnostics() -> dict:
+    """Return only fixed, non-secret authorization and connection-budget diagnostics."""
+    checks = {
+        "cloud_execution_enabled": os.getenv("ERPSON_CLOUD_TEST_ENABLE") == "1",
+        "project_scope_matches": os.getenv("ERPSON_SUPABASE_PROJECT_REF") == PROJECT_REF,
+        "opcua_authorized": os.getenv("ERPSON_CLOUD_OPCUA_E2E_ENABLED") == "true",
+        "offline_recovery_profile_enabled": (
+            os.getenv("ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_E2E_ENABLED") == "1"),
+        "required_credentials_available": (
+            len(os.getenv("GATEWAY_TOKEN", "")) >= 32
+            and bool(os.getenv("DATABASE_URL", ""))
+            and bool(os.getenv("ERPSON_FIXTURE_DATABASE_URL", ""))),
+    }
+    budget = None
+    try:
+        budget = _runtime_pool_report()
+        checks["connection_budget_matches"] = (
+            budget.get("role_limit") == 4 and budget.get("api_pool_size") == 3
+            and budget.get("max_overflow") == 0 and budget.get("reserved_connections") == 1
+            and budget.get("other_runtime_clients") == 0 and budget.get("planned") == 4
+            and budget.get("within_role_limit") is not False)
+    except Exception:
+        checks["connection_budget_matches"] = False
+    failures = [reason for key, reason in STARTUP_GUARD_REASONS.items() if checks.get(key) is not True]
+    return {"checks": checks, "failed_conditions": failures,
+            "failure_category": failures[0] if failures else None,
+            "runtime_connection_budget": budget}
 
 
 async def _scenario_a(temp: Path, proxy: GatewayFaultProxy, token: str, cleanup) -> tuple[dict, set[str], str]:
@@ -623,25 +666,30 @@ def main() -> int:
     report = {"test": "phase241_gateway_offline_recovery", "status": "blocked", "passed": False,
         "failure_category": None, "failed_conditions": [], "cloud_project_ref": PROJECT_REF,
         "real_supabase_execution": None, "runtime_connection_budget": None,
+        "startup_guard_checks": None, "workload_started": False, "workload_duration_seconds": None,
         "scenario_a": {"status": "blocked"}, "scenario_b": {"status": "blocked"},
         "scenario_c": {"status": "blocked"}, "secret_free": True,
         "cleanup_attempted": False, "cleanup_succeeded": None}
     started = time.monotonic()
     cleanup = None
+    workload_started_at = None
     run_started_at = None
     current_scenario = None
     settled_run_ids: set[str] = set()
+    guard = startup_guard_diagnostics()
+    report["startup_guard_checks"] = guard["checks"]
+    report["runtime_connection_budget"] = guard["runtime_connection_budget"]
+    if guard["failed_conditions"]:
+        report["failure_category"] = guard["failure_category"]
+        report["failed_conditions"] = guard["failed_conditions"]
+        report["duration_seconds"] = round(time.monotonic() - started, 3)
+        _write_report(report)
+        print(json.dumps({key: report.get(key) for key in REPORT_FIELDS}, sort_keys=True, allow_nan=False))
+        return 1
     try:
-        if (os.getenv("ERPSON_CLOUD_TEST_ENABLE") != "1"
-                or os.getenv("ERPSON_SUPABASE_PROJECT_REF") != PROJECT_REF
-                or os.getenv("ERPSON_CLOUD_OPCUA_E2E_ENABLED") != "true"
-                or os.getenv("ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_E2E_ENABLED") != "1"):
-            raise RuntimeError("preflight_scope_blocked")
         token = os.getenv("GATEWAY_TOKEN", "")
-        if len(token) < 32 or not os.getenv("ERPSON_FIXTURE_DATABASE_URL"):
-            raise RuntimeError("cloud_credentials_missing")
         report["real_supabase_execution"] = ".supabase." in os.getenv("ERPSON_FIXTURE_DATABASE_URL", "")
-        budget = _runtime_pool_report()
+        budget = guard["runtime_connection_budget"]
         report["runtime_connection_budget"] = budget
         report["recovery_limits"] = {"gateway_connect_timeout_seconds": 3,
             "gateway_read_timeout_seconds": 8, "gateway_write_timeout_seconds": 3,
@@ -649,14 +697,12 @@ def main() -> int:
             "configured_lease_seconds": max(45, 3 + 8 + 3 + 2 + 10),
             "sender_retry_backoff_cap_seconds": 300,
             "interpretation": "The maximum persisted retry wait and remaining lease are separate configured bounds; actual recovery/drain durations are measured and are not guaranteed by this limit summary."}
-        if (budget.get("api_pool_size") != 3 or budget.get("max_overflow") != 0
-                or budget.get("reserved_connections") != 1 or budget.get("planned") != 4
-                or budget.get("other_runtime_clients") != 0):
-            raise RuntimeError("connection_budget_profile_mismatch")
         from phase231_mac_benchmark import FixtureCleanup
         fixture_config = {"tenant_id": TENANT_A, "factory_id": FACTORY, "gateway_id": GATEWAY,
                           "machines": [{"machine_id": mid, "tags": []} for mid in MACHINES]}
         cleanup = FixtureCleanup(fixture_config, token, "phase231_ci")
+        report["workload_started"] = True
+        workload_started_at = time.monotonic()
         report["status"] = "running"
         run_started_at = datetime.now(timezone.utc)
         proxy = GatewayFaultProxy(os.getenv("ERPSON_API_URL", "http://127.0.0.1:8000"),
@@ -812,6 +858,8 @@ def main() -> int:
         report["failed_conditions"] = [] if report["passed"] else ["recovery_acceptance_conditions_failed"]
         report["failure_category"] = None if report["passed"] else "recovery_acceptance_conditions_failed"
         report["duration_seconds"] = round(time.monotonic() - started, 3)
+        report["workload_duration_seconds"] = (round(time.monotonic() - workload_started_at, 3)
+            if workload_started_at is not None else None)
         _write_report(report)
         report["cleanup_succeeded"] = bool(cleanup.cleanup())
         if report["cleanup_succeeded"] is not True:
@@ -823,8 +871,7 @@ def main() -> int:
         report["duration_seconds"] = round(time.monotonic() - started, 3)
         _write_report(report)
     except Exception as exc:
-        category = str(exc) if str(exc) in {"preflight_scope_blocked", "cloud_credentials_missing",
-            "connection_budget_profile_mismatch", "server_settlement_unconfirmed",
+        category = str(exc) if str(exc) in {"server_settlement_unconfirmed",
             "abrupt_scenario_no_committed_inflight_row", "manifest_changed_while_gateway_stopped",
             "restart_database_or_config_identity_changed", "lost_ack_fault_not_observed",
             "lost_ack_server_commit_status_not_success"} else type(exc).__name__
@@ -836,6 +883,8 @@ def main() -> int:
         report["passed"] = False
         report["cleanup_attempted"] = cleanup is not None
         report["duration_seconds"] = round(time.monotonic() - started, 3)
+        report["workload_duration_seconds"] = (round(time.monotonic() - workload_started_at, 3)
+            if workload_started_at is not None else None)
         _write_report(report)
         # Failure paths still settle each known run and reconcile its bounded fixture rows before
         # any compensation. If settlement or independent-ID inventory is uncertain, do not delete.
@@ -870,9 +919,22 @@ def main() -> int:
                 cleanup.close()
             except Exception:
                 pass
+        report["workload_duration_seconds"] = (round(time.monotonic() - workload_started_at, 3)
+            if workload_started_at is not None else None)
+        _write_report(report)
     print(json.dumps({key: report.get(key) for key in REPORT_FIELDS}, sort_keys=True, allow_nan=False))
     return 0 if report.get("passed") is True else 1
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--check-startup-guard"]:
+        diagnostic = startup_guard_diagnostics()
+        print(json.dumps({"startup_guard_checks": diagnostic["checks"],
+                          "failed_conditions": diagnostic["failed_conditions"],
+                          "failure_category": diagnostic["failure_category"],
+                          "runtime_connection_budget": diagnostic["runtime_connection_budget"]},
+                         sort_keys=True, allow_nan=False))
+        raise SystemExit(0 if not diagnostic["failed_conditions"] else 1)
+    if sys.argv[1:]:
+        raise SystemExit("unsupported command-line arguments")
     raise SystemExit(main())

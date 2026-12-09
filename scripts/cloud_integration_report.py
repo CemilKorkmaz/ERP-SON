@@ -87,6 +87,86 @@ GATEWAY_BACKLOG_BOOL_KEYS = ("passed", "server_settlement", "real_supabase_execu
 GATEWAY_BACKLOG_STR_KEYS = ("test", "profile", "status", "failure_category", "timing_coverage_notes")
 
 
+RECOVERY_FAILURE_CATEGORIES = {
+    "cloud_execution_disabled", "project_scope_mismatch", "opcua_authorization_missing_or_disabled",
+    "offline_recovery_profile_missing_or_disabled", "required_credential_unavailable",
+    "preparation_configuration_invalid",
+    "connection_budget_mismatch", "preflight_or_environment_blocked", "recovery_acceptance_conditions_failed",
+    "server_settlement_unconfirmed", "abrupt_scenario_no_committed_inflight_row",
+    "manifest_changed_while_gateway_stopped", "restart_database_or_config_identity_changed",
+    "lost_ack_fault_not_observed", "lost_ack_server_commit_status_not_success",
+    "scoped_cleanup_failed", "cleanup_inventory_not_reconciled", "workload_failed",
+    "RuntimeError", "TimeoutError", "OSError", "OperationalError", "InterfaceError",
+}
+RECOVERY_SCENARIOS = ("scenario_a", "scenario_b", "scenario_c")
+RECOVERY_SCENARIO_NUMERIC = {
+    "scenario_a": ("outage_seconds", "source_ids", "generated_ids", "acknowledged_ids",
+        "offline_queue_initial", "offline_queue_peak", "offline_queue_growth", "retry_count",
+        "expected_transport_failure_count", "unexpected_transport_failure_count", "drain_after_minimum_sampling_seconds"),
+    "scenario_b": ("source_ids", "generated_ids", "acknowledged_count", "committed_inflight_at_kill",
+        "recovered_lease_count", "gateway_downtime_seconds", "gateway_restart_startup_seconds",
+        "lease_recovery_seconds", "restart_to_first_ack_seconds", "expected_transport_failure_count",
+        "unexpected_transport_failure_count"),
+    "scenario_c": ("source_ids", "generated_ids", "acknowledged_count", "retry_count",
+        "committed_ack_lost_count", "lost_ack_ids_retained_before_retry", "same_ids_retried"),
+}
+
+
+def sanitize_gateway_offline_recovery(raw, requested=False):
+    if not isinstance(raw, dict):
+        return {"status": "report missing" if requested else "not selected",
+                "profile_selected": bool(requested), "report_missing": bool(requested),
+                "passed": False if requested else None, "workload_duration_seconds": None,
+                "failure_category": "report_missing" if requested else None,
+                "failed_conditions": ["recovery_report_missing"] if requested else [],
+                "scenario_a": {"status": "blocked"}, "scenario_b": {"status": "blocked"},
+                "scenario_c": {"status": "blocked"}, "durable_reconciliation": None,
+                "cleanup_attempted": None, "cleanup_succeeded": None}
+    status = raw.get("status")
+    status = status if isinstance(status, str) and status in {"blocked", "failed", "passed", "running"} else "failed"
+    failure = raw.get("failure_category")
+    failure = failure if isinstance(failure, str) and failure in RECOVERY_FAILURE_CATEGORIES else (
+        "other" if failure else None)
+    allowed_conditions = RECOVERY_FAILURE_CATEGORIES | {"recovery_report_missing", "recovery_acceptance_conditions_failed"}
+    conditions = raw.get("failed_conditions")
+    conditions = [v for v in conditions if isinstance(v, str) and v in allowed_conditions] if isinstance(conditions, list) else []
+    scenarios = {}
+    for key in RECOVERY_SCENARIOS:
+        value = raw.get(key) if isinstance(raw.get(key), dict) else {}
+        item_status = value.get("status")
+        item_failure = value.get("failure_category")
+        scenarios[key] = {"status": item_status if isinstance(item_status, str) and item_status in {"blocked", "failed", "passed", "running"} else "blocked",
+            "failure_category": item_failure if isinstance(item_failure, str) and item_failure in RECOVERY_FAILURE_CATEGORIES else None,
+            **{metric: _safe_number(value.get(metric)) for metric in RECOVERY_SCENARIO_NUMERIC[key]},
+            **{flag: value.get(flag) if isinstance(value.get(flag), bool) else None for flag in (
+                "queue_empty", "sqlite_integrity_ok", "same_sqlite_and_config_reused", "retry_ids_match")}}
+    reconciliation_keys = ("independent_source_read_count", "durable_generated_count", "acknowledged_count",
+        "persisted_telemetry_count", "persisted_receipt_count", "missing_telemetry_ids",
+        "missing_receipt_ids", "unknown_persisted_ids", "duplicate_telemetry_rows",
+        "source_manifest_witness_mismatch_count", "read_to_enqueue_gap_count")
+    reconciliation = {key: _safe_number(raw.get(key)) for key in reconciliation_keys}
+    known_counts = [reconciliation[k] for k in ("durable_generated_count", "acknowledged_count",
+        "persisted_telemetry_count", "persisted_receipt_count")]
+    reconciliation["matched"] = (all(isinstance(n, (int, float)) for n in known_counts)
+        and len(set(known_counts)) == 1 and reconciliation.get("missing_telemetry_ids") == 0
+        and reconciliation.get("missing_receipt_ids") == 0 and reconciliation.get("duplicate_telemetry_rows") == 0)
+    duration = _safe_number(raw.get("workload_duration_seconds"))
+    if raw.get("workload_started") is not True:
+        duration = None
+    return {"status": status, "profile_selected": bool(requested), "report_missing": False,
+        "passed": raw.get("passed") is True and status == "passed",
+        "workload_started": raw.get("workload_started") is True,
+        "workload_duration_seconds": duration, "failure_category": failure,
+        "failed_conditions": conditions, "scenario_a": scenarios["scenario_a"],
+        "scenario_b": scenarios["scenario_b"], "scenario_c": scenarios["scenario_c"],
+        "durable_reconciliation": reconciliation,
+        "queue_empty": raw.get("queue_empty") if isinstance(raw.get("queue_empty"), bool) else None,
+        "sqlite_integrity": ({k: v if v == "ok" else None for k, v in raw.get("sqlite_integrity", {}).items()}
+            if isinstance(raw.get("sqlite_integrity"), dict) else None),
+        "cleanup_attempted": raw.get("cleanup_attempted") if isinstance(raw.get("cleanup_attempted"), bool) else None,
+        "cleanup_succeeded": raw.get("cleanup_succeeded") if isinstance(raw.get("cleanup_succeeded"), bool) else None}
+
+
 def sanitize_gateway_backlog(raw):
     if not isinstance(raw, dict):
         return {}
@@ -616,6 +696,8 @@ def main():
     parser.add_argument("--opcua-e2e-requested", action="store_true")
     parser.add_argument("--gateway-backlog")
     parser.add_argument("--gateway-backlog-requested", action="store_true")
+    parser.add_argument("--gateway-offline-recovery")
+    parser.add_argument("--gateway-offline-recovery-requested", action="store_true")
     parser.add_argument("--benchmark-requested", action="store_true")
     parser.add_argument("--burst-diagnostic-requested", action="store_true")
     parser.add_argument("--auth-requested", action="store_true")
@@ -629,8 +711,8 @@ def main():
     args = parser.parse_args()
     if args.burst_diagnostic_requested and (args.benchmark_requested or args.opcua_e2e_requested):
         parser.error("The burst-only diagnostic cannot share a run with full benchmark or OPC UA fixture writes.")
-    benchmark, auth, browser, opcua_e2e, gateway_backlog = (load(args.benchmark), load(args.auth),
-        load(args.browser), load(args.opcua_e2e), load(args.gateway_backlog))
+    benchmark, auth, browser, opcua_e2e, gateway_backlog, gateway_offline_recovery = (load(args.benchmark), load(args.auth),
+        load(args.browser), load(args.opcua_e2e), load(args.gateway_backlog), load(args.gateway_offline_recovery))
     sanitized_benchmark = sanitize_benchmark(benchmark)
     api_database_diagnostics = sanitize_api_database_diagnostics(args.api_diagnostics)
     connection_budget = sanitize_connection_budget(args.connection_budget)
@@ -638,6 +720,8 @@ def main():
     sanitized_browser = {key: browser[key] for key in BROWSER_KEYS if browser and key in browser}
     sanitized_e2e = {key: opcua_e2e[key] for key in E2E_KEYS if opcua_e2e and key in E2E_KEYS and key in opcua_e2e}
     sanitized_gateway_backlog = sanitize_gateway_backlog(gateway_backlog)
+    sanitized_gateway_offline_recovery = sanitize_gateway_offline_recovery(
+        gateway_offline_recovery, requested=args.gateway_offline_recovery_requested)
     if opcua_e2e is not None:
         sanitized_e2e["shutdown_stages"] = sanitize_shutdown_stages(opcua_e2e.get("shutdown_stages"))
         failure_stage = opcua_e2e.get("shutdown_failure_stage")
@@ -649,6 +733,19 @@ def main():
     browser_tested = browser is not None
     e2e_tested = opcua_e2e is not None
     gateway_backlog_tested = bool(gateway_backlog) and gateway_backlog.get("status") not in {"report missing", "not selected"}
+    gateway_offline_recovery_tested = gateway_offline_recovery is not None
+    recovery_reconciliation = sanitized_gateway_offline_recovery.get("durable_reconciliation") or {}
+    recovery_acceptance_passed = (gateway_offline_recovery_tested
+        and sanitized_gateway_offline_recovery.get("status") == "passed"
+        and sanitized_gateway_offline_recovery.get("passed") is True
+        and sanitized_gateway_offline_recovery.get("workload_started") is True
+        and sanitized_gateway_offline_recovery.get("workload_duration_seconds") is not None
+        and sanitized_gateway_offline_recovery.get("cleanup_attempted") is True
+        and sanitized_gateway_offline_recovery.get("cleanup_succeeded") is True
+        and sanitized_gateway_offline_recovery.get("queue_empty") is True
+        and recovery_reconciliation.get("matched") is True
+        and all(sanitized_gateway_offline_recovery[key].get("status") == "passed"
+                for key in RECOVERY_SCENARIOS))
     budget_blocked = (connection_budget.get("available") is True
         and connection_budget.get("within_role_limit") is False and benchmark is None
         and (args.burst_diagnostic_requested or args.benchmark_requested or args.opcua_e2e_requested))
@@ -670,7 +767,8 @@ def main():
         not args.browser_requested or (browser_tested and browser.get("passed") is True)) and (
         not args.opcua_e2e_requested or (e2e_tested and opcua_e2e.get("e2e_passed", opcua_e2e.get("passed")) is True
             and opcua_e2e.get("message_id_integrity") is True and opcua_e2e.get("cleanup_succeeded") is True)) and (
-        not args.gateway_backlog_requested or (gateway_backlog_tested and gateway_backlog.get("passed") is True))
+        not args.gateway_backlog_requested or (gateway_backlog_tested and gateway_backlog.get("passed") is True)) and (
+        not args.gateway_offline_recovery_requested or recovery_acceptance_passed)
     generated = (int(benchmark_report.get("total_generated_including_burst") or 0) if run_tested else
                  (int(sanitized_benchmark.get("total_generated_including_burst") or 0) if diagnostic_tested else
                   (int(opcua_e2e.get("total_generated_messages", 0)) if e2e_tested else None)))
@@ -693,6 +791,10 @@ def main():
         failed_tests.append("gateway_backlog_report_missing")
     if gateway_backlog_tested and gateway_backlog.get("passed") is not True:
         failed_tests.append("gateway_backlog_e2e")
+    if args.gateway_offline_recovery_requested and not gateway_offline_recovery_tested:
+        failed_tests.append("gateway_offline_recovery_report_missing")
+    if args.gateway_offline_recovery_requested and gateway_offline_recovery_tested and not recovery_acceptance_passed:
+        failed_tests.append("gateway_offline_recovery")
     if e2e_tested and not (opcua_e2e.get("e2e_passed", opcua_e2e.get("passed"))
                            and opcua_e2e.get("message_id_integrity")):
         failed_tests.append("opcua_gateway_e2e")
@@ -715,9 +817,12 @@ def main():
         failed_tests.append("benchmark_acceptance_target")
     if auth_tested and not auth.get("passed"): failed_tests.append("auth_tenant_isolation")
     if browser_tested and not browser.get("passed"): failed_tests.append("playwright_browser_smoke")
+    recovery_duration_object = ({"duration_seconds": sanitized_gateway_offline_recovery.get("workload_duration_seconds")}
+        if gateway_offline_recovery_tested and sanitized_gateway_offline_recovery.get("workload_duration_seconds") is not None else None)
     durations = [float(item.get("duration_seconds", 0)) for item in
         (benchmark_report if run_tested else sanitized_benchmark if diagnostic_tested else None,
-         auth, browser, opcua_e2e, gateway_backlog if gateway_backlog_tested else None) if isinstance(item, dict)]
+         auth, browser, opcua_e2e, gateway_backlog if gateway_backlog_tested else None,
+         recovery_duration_object) if isinstance(item, dict)]
     ack = benchmark_report.get("api_ack_ms", {}) if run_tested else {}
     e2e_ack = sanitized_e2e if e2e_tested else {}
     workflow_elapsed = None
@@ -752,7 +857,16 @@ def main():
         "http_burst_server_settled": diagnostic_data.get("server_transactions_settled") if diagnostic_tested else None,
         "http_burst_cleanup_succeeded": diagnostic_data.get("cleanup_succeeded") if diagnostic_tested else None,
         "workflow_test_duration_seconds": workflow_elapsed,
-        "selected_test_duration_seconds": round(sum(durations), 3),
+        "selected_test_duration_seconds": (round(sum(durations), 3) if durations else
+            (None if args.gateway_offline_recovery_requested else 0)),
+        "gateway_offline_recovery_selected": args.gateway_offline_recovery_requested,
+        "gateway_offline_recovery_status": sanitized_gateway_offline_recovery.get("status"),
+        "gateway_offline_recovery_workload_duration_seconds": sanitized_gateway_offline_recovery.get("workload_duration_seconds"),
+        "gateway_offline_recovery_failure_category": sanitized_gateway_offline_recovery.get("failure_category"),
+        "gateway_offline_recovery_scenario_status": {key: sanitized_gateway_offline_recovery[key]["status"]
+            for key in RECOVERY_SCENARIOS},
+        "gateway_offline_recovery_durable_reconciliation": sanitized_gateway_offline_recovery.get("durable_reconciliation"),
+        "gateway_offline_recovery_cleanup_succeeded": sanitized_gateway_offline_recovery.get("cleanup_succeeded"),
         "gateway_backlog_test_duration_seconds": gateway_backlog.get("duration_seconds") if gateway_backlog_tested else None,
         "gateway_backlog_historical_acknowledged": gateway_backlog.get("historical_acknowledged") if gateway_backlog_tested else None,
         "gateway_backlog_live_acknowledged": gateway_backlog.get("live_acknowledged") if gateway_backlog_tested else None,
@@ -850,8 +964,9 @@ def main():
         "failed_tests": failed_tests,
         "cleanup_result": (benchmark_report.get("cleanup_succeeded") if run_tested else
             (e2e_ack.get("cleanup_succeeded") if e2e_tested else
-             ("not completed; no benchmark report" if args.benchmark_requested or args.opcua_e2e_requested
-              else "not applicable / benchmark not selected"))),
+             (sanitized_gateway_offline_recovery.get("cleanup_succeeded") if args.gateway_offline_recovery_requested else
+              ("not completed; no benchmark report" if args.benchmark_requested or args.opcua_e2e_requested
+               else "not applicable / benchmark not selected")))),
     }
     not_measured = [
         "OPC UA simulator to Gateway to Supabase full path (unless optional E2E selected)",
@@ -867,6 +982,9 @@ def main():
         not_measured[1] = ("Real Gateway backlog workload ran; this does not prove Supavisor routing/behavior unless independently verified"
                             if sanitized_gateway_backlog.get("real_supabase_execution") else
                             "Real Supabase Gateway backlog workload not run; only local/disposable PostgreSQL evidence exists")
+    if args.gateway_offline_recovery_requested:
+        not_measured = [item for item in not_measured
+            if item != "Gateway SQLite queue restart/recovery and connection-interruption backlog drain"]
     summary = {
         "report_version": 1,
         "workflow_status": args.workflow_status,
@@ -885,6 +1003,7 @@ def main():
         "opcua_gateway_supabase_e2e": sanitized_e2e if e2e_tested else {"status": "report missing" if args.opcua_e2e_requested else "not selected"},
         "gateway_backlog_e2e": sanitized_gateway_backlog if gateway_backlog_tested else
             {"status": "report missing" if args.gateway_backlog_requested else "not selected"},
+        "gateway_offline_recovery": sanitized_gateway_offline_recovery,
         "metrics": summary_metrics,
         "queue_counts": {"starting": e2e_ack.get("gateway_sqlite_queue_start") if e2e_tested else None,
                          "ending": e2e_ack.get("gateway_sqlite_queue_end") if e2e_tested else None,
@@ -917,6 +1036,17 @@ def main():
     elif args.gateway_backlog_requested:
         rows += ["", "## Gateway historical backlog and live telemetry",
                  "- Selected Gateway backlog workload report missing."]
+    if args.gateway_offline_recovery_requested:
+        r = sanitized_gateway_offline_recovery
+        reconciliation = r.get("durable_reconciliation") or {}
+        rows += ["", "## Phase 2.4.1 Gateway offline recovery",
+            f"- Selected: {r.get('profile_selected')}; status: **{r.get('status')}**; workload started: {r.get('workload_started')}; actual workload duration: {r.get('workload_duration_seconds')} s",
+            f"- Sanitized failure category / fixed reasons: {r.get('failure_category')} / {', '.join(r.get('failed_conditions') or []) or 'none'}",
+            f"- Scenario A/B/C: {r['scenario_a'].get('status')} / {r['scenario_b'].get('status')} / {r['scenario_c'].get('status')}",
+            f"- Source / durable generated / acknowledged / telemetry / receipts: {reconciliation.get('independent_source_read_count')} / {reconciliation.get('durable_generated_count')} / {reconciliation.get('acknowledged_count')} / {reconciliation.get('persisted_telemetry_count')} / {reconciliation.get('persisted_receipt_count')}; reconciliation matched: {reconciliation.get('matched')}",
+            f"- Missing telemetry/receipt / unknown persisted / duplicate telemetry: {reconciliation.get('missing_telemetry_ids')} / {reconciliation.get('missing_receipt_ids')} / {reconciliation.get('unknown_persisted_ids')} / {reconciliation.get('duplicate_telemetry_rows')}",
+            f"- Final queues empty / SQLite integrity: {r.get('queue_empty')} / {r.get('sqlite_integrity')}",
+            f"- Scoped cleanup attempted / succeeded: {r.get('cleanup_attempted')} / {r.get('cleanup_succeeded')}"]
     if run_tested:
         rows += [
             f"- Duration: {b.get('duration_seconds', 'n/a')} s",

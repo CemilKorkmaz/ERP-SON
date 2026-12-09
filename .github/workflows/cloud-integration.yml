@@ -131,6 +131,7 @@ jobs:
           ERPSON_CLOUD_OPCUA_E2E_ENABLED: ${{ vars.ERPSON_CLOUD_OPCUA_E2E_ENABLED }}
           ERPSON_CLOUD_CONNECTION_BUDGET_REPORT: ${{ runner.temp }}/cloud-connection-budget.json
           ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE: ${{ runner.temp }}/cloud-runtime-connections.jsonl
+          ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT: ${{ runner.temp }}/gateway-offline-recovery-report.json
           RUN_BENCHMARK: ${{ inputs.run_600s_http_benchmark }}
           RUN_BURST_DIAGNOSTIC: ${{ inputs.run_http_burst_diagnostic }}
           RUN_OPCUA_E2E: ${{ inputs.run_opcua_gateway_supabase_e2e }}
@@ -343,45 +344,6 @@ jobs:
             fi
             rm -f "$RUNNER_TEMP/erp-api.pid"
           fi
-      - name: Create credential-free JSON and Markdown run reports
-        if: always()
-        env:
-          ERPSON_WORKFLOW_STATUS: ${{ job.status }}
-          ERPSON_CLOUD_BENCHMARK_REPORT: ${{ runner.temp }}/phase231-benchmark.json
-          ERPSON_CLOUD_AUTH_REPORT: ${{ runner.temp }}/cloud-auth-report.json
-          ERPSON_CLOUD_BROWSER_REPORT: ${{ runner.temp }}/cloud-browser-report.json
-          ERPSON_CLOUD_E2E_REPORT: ${{ runner.temp }}/cloud-opcua-e2e.json
-          ERPSON_CLOUD_GATEWAY_BACKLOG_REPORT: ${{ runner.temp }}/gateway-backlog-report.json
-          ERPSON_CLOUD_API_DIAGNOSTICS: ${{ runner.temp }}/api-database-diagnostics.jsonl
-          ERPSON_CLOUD_CONNECTION_BUDGET_REPORT: ${{ runner.temp }}/cloud-connection-budget.json
-          RUN_BENCHMARK: ${{ inputs.run_600s_http_benchmark }}
-          RUN_BURST_DIAGNOSTIC: ${{ inputs.run_http_burst_diagnostic }}
-          RUN_AUTH: ${{ inputs.run_auth_tenant_smoke }}
-          RUN_BROWSER: ${{ inputs.run_playwright_browser_smoke }}
-          RUN_OPCUA_E2E: ${{ inputs.run_opcua_gateway_supabase_e2e }}
-          RUN_GATEWAY_BACKLOG: ${{ inputs.run_gateway_cloud_backlog_e2e }}
-          ERPSON_WORKFLOW_STARTED_AT: ${{ runner.temp }}/cloud-integration-start.epoch
-          ERPSON_CLOUD_PREFLIGHT_PASSED: ${{ runner.temp }}/cloud-preflight-passed
-        run: |
-          args=()
-          if [[ "$RUN_BENCHMARK" == "true" ]]; then args+=(--benchmark-requested); fi
-          if [[ "$RUN_BURST_DIAGNOSTIC" == "true" ]]; then args+=(--burst-diagnostic-requested); fi
-          if [[ "$RUN_AUTH" == "true" ]]; then args+=(--auth-requested); fi
-          if [[ "$RUN_BROWSER" == "true" ]]; then args+=(--browser-requested); fi
-          if [[ "$RUN_OPCUA_E2E" == "true" ]]; then args+=(--opcua-e2e-requested); fi
-          if [[ "$RUN_GATEWAY_BACKLOG" == "true" ]]; then args+=(--gateway-backlog-requested); fi
-          python scripts/cloud_integration_report.py \
-            --benchmark "$ERPSON_CLOUD_BENCHMARK_REPORT" \
-            --auth "$ERPSON_CLOUD_AUTH_REPORT" \
-            --browser "$ERPSON_CLOUD_BROWSER_REPORT" \
-            --opcua-e2e "$ERPSON_CLOUD_E2E_REPORT" \
-            --gateway-backlog "$ERPSON_CLOUD_GATEWAY_BACKLOG_REPORT" \
-            --workflow-status "$ERPSON_WORKFLOW_STATUS" \
-            --started-at-file "$ERPSON_WORKFLOW_STARTED_AT" \
-            --preflight-passed-file "$ERPSON_CLOUD_PREFLIGHT_PASSED" \
-            --api-diagnostics "$ERPSON_CLOUD_API_DIAGNOSTICS" \
-            --connection-budget "$ERPSON_CLOUD_CONNECTION_BUDGET_REPORT" \
-            --output-dir "$RUNNER_TEMP/cloud-integration-artifacts" "${args[@]}"
       - name: Ensure an offline recovery report exists when preflight blocks the run
         if: always() && inputs.run_gateway_cloud_offline_recovery_e2e
         env:
@@ -401,6 +363,49 @@ jobs:
           path.with_suffix('.md').write_text('# Phase 2.4.1 Gateway Recovery\n\n- Status: **BLOCKED**\n- Reason: workflow preflight or protected Environment did not start the recovery runner.\n',encoding='utf-8')
           PY
           fi
+      - name: Create credential-free JSON and Markdown run reports
+        if: always()
+        env:
+          ERPSON_WORKFLOW_STATUS: ${{ job.status }}
+          ERPSON_CLOUD_BENCHMARK_REPORT: ${{ runner.temp }}/phase231-benchmark.json
+          ERPSON_CLOUD_AUTH_REPORT: ${{ runner.temp }}/cloud-auth-report.json
+          ERPSON_CLOUD_BROWSER_REPORT: ${{ runner.temp }}/cloud-browser-report.json
+          ERPSON_CLOUD_E2E_REPORT: ${{ runner.temp }}/cloud-opcua-e2e.json
+          ERPSON_CLOUD_GATEWAY_BACKLOG_REPORT: ${{ runner.temp }}/gateway-backlog-report.json
+          ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT: ${{ runner.temp }}/gateway-offline-recovery-report.json
+          ERPSON_CLOUD_API_DIAGNOSTICS: ${{ runner.temp }}/api-database-diagnostics.jsonl
+          ERPSON_CLOUD_CONNECTION_BUDGET_REPORT: ${{ runner.temp }}/cloud-connection-budget.json
+          RUN_BENCHMARK: ${{ inputs.run_600s_http_benchmark }}
+          RUN_BURST_DIAGNOSTIC: ${{ inputs.run_http_burst_diagnostic }}
+          RUN_AUTH: ${{ inputs.run_auth_tenant_smoke }}
+          RUN_BROWSER: ${{ inputs.run_playwright_browser_smoke }}
+          RUN_OPCUA_E2E: ${{ inputs.run_opcua_gateway_supabase_e2e }}
+          RUN_GATEWAY_BACKLOG: ${{ inputs.run_gateway_cloud_backlog_e2e }}
+          RUN_GATEWAY_OFFLINE_RECOVERY: ${{ inputs.run_gateway_cloud_offline_recovery_e2e }}
+          ERPSON_WORKFLOW_STARTED_AT: ${{ runner.temp }}/cloud-integration-start.epoch
+          ERPSON_CLOUD_PREFLIGHT_PASSED: ${{ runner.temp }}/cloud-preflight-passed
+        run: |
+          args=()
+          if [[ "$RUN_BENCHMARK" == "true" ]]; then args+=(--benchmark-requested); fi
+          if [[ "$RUN_BURST_DIAGNOSTIC" == "true" ]]; then args+=(--burst-diagnostic-requested); fi
+          if [[ "$RUN_AUTH" == "true" ]]; then args+=(--auth-requested); fi
+          if [[ "$RUN_BROWSER" == "true" ]]; then args+=(--browser-requested); fi
+          if [[ "$RUN_OPCUA_E2E" == "true" ]]; then args+=(--opcua-e2e-requested); fi
+          if [[ "$RUN_GATEWAY_BACKLOG" == "true" ]]; then args+=(--gateway-backlog-requested); fi
+          if [[ "$RUN_GATEWAY_OFFLINE_RECOVERY" == "true" ]]; then args+=(--gateway-offline-recovery-requested); fi
+          python scripts/cloud_integration_report.py \
+            --benchmark "$ERPSON_CLOUD_BENCHMARK_REPORT" \
+            --auth "$ERPSON_CLOUD_AUTH_REPORT" \
+            --browser "$ERPSON_CLOUD_BROWSER_REPORT" \
+            --opcua-e2e "$ERPSON_CLOUD_E2E_REPORT" \
+            --gateway-backlog "$ERPSON_CLOUD_GATEWAY_BACKLOG_REPORT" \
+            --gateway-offline-recovery "$ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT" \
+            --workflow-status "$ERPSON_WORKFLOW_STATUS" \
+            --started-at-file "$ERPSON_WORKFLOW_STARTED_AT" \
+            --preflight-passed-file "$ERPSON_CLOUD_PREFLIGHT_PASSED" \
+            --api-diagnostics "$ERPSON_CLOUD_API_DIAGNOSTICS" \
+            --connection-budget "$ERPSON_CLOUD_CONNECTION_BUDGET_REPORT" \
+            --output-dir "$RUNNER_TEMP/cloud-integration-artifacts" "${args[@]}"
       - name: Upload standalone Gateway offline recovery JSON and Markdown report
         if: always() && inputs.run_gateway_cloud_offline_recovery_e2e
         uses: actions/upload-artifact@v7
