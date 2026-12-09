@@ -1181,8 +1181,9 @@ uvicorn.run(main.app, host='127.0.0.1', port=int(os.environ['PHASE242_API_PORT']
         "process_resources_full_run": {name: {metric: resource_report[name].get(metric)
             for metric in process_resource_fields} for name in ("gateway", "api")},
         "sqlite_bytes": queue["sqlite_bytes"], "sqlite_wal_bytes": queue["wal_bytes"],
-        "final_queue": {key: queue[key] for key in
-            ("pending", "history", "live", "in_flight", "blocked", "failed")},
+        "final_queue": {"pending": queue["pending"], "history": queue["history_pending"],
+            "live": queue["live_pending"], "in_flight": queue["in_flight"],
+            "blocked": queue["blocked_pending"], "failed": queue["failed"]},
         "sqlite_integrity": queue["sqlite_integrity"],
         "connection_budget": {"role_limit": 4, "api_pool_size": 3,
             "max_overflow": 0, "reserved_connections": 1, "planned": 4},
