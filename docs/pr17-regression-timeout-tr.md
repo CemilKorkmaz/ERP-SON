@@ -16,8 +16,9 @@
 
 ## Doğrulama durumu
 
-- Son SHA `b957e563cb7893b2e230e40796bd780b87a39874` için gizli bilgi içermeyen push CI (`48283596234`) ve PR CI (`48283623050`) başarılı.
-- PostgreSQL 17 içeren PR CI test adımı 15 dk 45 sn; push CI eşdeğer adımı 16 dk sürdü. Bu CI adımı `pytest -q -s --tb=short` çalıştırır ve ek olarak CI rol test değişkenleri tanımlar. Dolayısıyla bunlar gerçek tam PostgreSQL suite süreleridir; fakat `local-regression` içindeki `pytest -q --tb=short` komutu/ortamının birebir ölçümü değildir.
+- İlk uygulama SHA `b957e563cb7893b2e230e40796bd780b87a39874` üzerindeki gizli bilgi içermeyen push CI (`48283596234`) ve PR CI (`48283623050`) başarılı; PostgreSQL 17 suite adımı sırasıyla 16:00 ve 15:45 sürdü.
+- Dokümantasyon güncellemesini içeren sonraki SHA `e8ef69f68dfcc5d190d482128858b2c8109ea6d2` üzerindeki push CI (`48287616195`) ve PR CI (`48287628068`) da başarılı; PostgreSQL suite sırasıyla 16:08 ve 16:02 sürdü.
+- Bu CI adımları `pytest -q -s --tb=short` çalıştırır ve ek CI rol değişkenleri tanımlar. Bunlar gerçek tam PostgreSQL suite süreleridir; fakat `local-regression` içindeki `pytest -q --tb=short` komutu/ortamının birebir ölçümü değildir.
 - Bu çalışma alanında Docker/Podman veya yerel PostgreSQL hizmeti bulunmadığından, exact cloud-regression komutu burada çalıştırılamadı. 45 dakika seçimi, yeni CI suite ölçümleri ve tarihsel yavaş-regresyon süresiyle sınırlandırılmıştır.
 - Gerçek bulut iş akışı çalıştırılmadı ve dispatch edilmedi.
 
