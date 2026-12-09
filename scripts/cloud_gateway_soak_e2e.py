@@ -14,21 +14,106 @@ PROFILE = os.getenv("ERPSON_GATEWAY_SOAK_PROFILE", "long")
 REPORT_ENV = "ERPSON_CLOUD_GATEWAY_SOAK_REPORT"
 
 
+def _report_json_safe(value, depth=0):
+    if depth > 8:
+        return None
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        import math
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        return value[:256]
+    if isinstance(value, dict):
+        return {str(key)[:96]: _report_json_safe(item, depth+1)
+            for key, item in list(value.items())[:512] if isinstance(key, str)}
+    if isinstance(value, (list, tuple)):
+        return [_report_json_safe(item, depth+1) for item in value[:2048]]
+    return None
+
+
 def _write(report: dict) -> None:
     path = Path(os.getenv(REPORT_ENV, "/tmp/gateway-soak-report.json"))
     path.parent.mkdir(parents=True, exist_ok=True)
-    safe = dict(report)
+    safe = _report_json_safe(report)
+    if not isinstance(safe, dict):
+        safe = _blocked("report_sanitization_failed")
     safe["secret_free"] = True
     safe["profile"] = PROFILE
     path.write_text(json.dumps(safe, sort_keys=True, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     path.chmod(0o600)
+    validation = safe.get("resource_measurement_validation") if isinstance(safe.get("resource_measurement_validation"), dict) else {}
+    resource = safe.get("resource_report") if isinstance(safe.get("resource_report"), dict) else {}
+    final_queue = safe.get("final_queue") if isinstance(safe.get("final_queue"), dict) else {}
     lines = ["# Phase 2.4.2 Gateway soak", "", f"- Profile: **{PROFILE}**",
         f"- Status: **{str(safe.get('status', 'blocked')).upper()}**",
-        f"- Generation: `{safe.get('generation_measured_seconds')}` seconds",
+        f"- Generation measured / target: `{safe.get('generation_measured_seconds')}` / `{safe.get('generation_target_seconds')}` seconds",
+        f"- Machines / poll interval: `{safe.get('machine_count')}` / `{safe.get('poll_interval_seconds')}` seconds",
         f"- Cloud workload started: `{str(bool(safe.get('workload_started'))).lower()}`",
-        f"- Failure category: `{safe.get('failure_category') or 'none'}`", "",
-        "This report distinguishes requested fault schedules from measured fault windows. "
-        "RSS increase alone is not classified as a leak; backlog-period and post-drain trends are separate.", ""]
+        f"- Failure category / conditions: `{safe.get('failure_category') or 'none'}` / `{', '.join(safe.get('failed_conditions') or []) or 'none'}`", "",
+        "## Reconciliation and final state",
+        f"- Source / independent manifest / durable generated / attempted / ACKed / telemetry / receipts: "
+        f"{safe.get('source_read_ids_count')} / {safe.get('independent_manifest_ids_count')} / "
+        f"{safe.get('generated_ids_count')} / {safe.get('attempted_ids_count')} / "
+        f"{safe.get('acknowledged_ids_count')} / {safe.get('persisted_telemetry_ids_count')} / "
+        f"{safe.get('persisted_receipt_ids_count')}",
+        f"- Missing / unknown / duplicates / unresolved queue IDs: {safe.get('missing_ids_count')} / "
+        f"{safe.get('unknown_ids_count')} / {safe.get('duplicate_rows')} / {safe.get('unresolved_queue_ids_count')}",
+        f"- Final pending/history/live/in-flight/blocked/failed: {json.dumps(final_queue, sort_keys=True)}",
+        f"- SQLite integrity / DB bytes / WAL bytes: {safe.get('sqlite_integrity')} / {safe.get('sqlite_bytes')} / {safe.get('sqlite_wal_bytes')}",
+        f"- Gateway graceful shutdown / exit code: {json.dumps(safe.get('gateway_shutdown'), sort_keys=True)}",
+        f"- Settlement / cleanup succeeded: {json.dumps(safe.get('settlement'), sort_keys=True)} / {safe.get('cleanup_succeeded')}", "",
+        "## Resource evidence and acceptance",
+        f"- Resource measurement availability: `{validation.get('available')}`; invalid/missing measurements: "
+        f"{', '.join(validation.get('failed_measurements') or []) or 'none'}",
+        f"- Post-drain queue growth zero criterion: "
+        f"{json.dumps((validation.get('performance_criteria') or {}).get('post_drain_growth_zero'), sort_keys=True)}",
+        f"- Queue growth during generation / drain / post-drain: "
+        f"{json.dumps({key: (resource.get('queue') or {}).get(key) for key in ('backlog_growth_during_generation', 'drain_growth_after_generation_end', 'post_drain_growth')}, sort_keys=True)}",
+        f"- Gateway/API resource sample counts: {json.dumps({name: (resource.get(name) or {}).get('sample_count') for name in ('gateway', 'api')}, sort_keys=True)}",
+        f"- Post-drain process sample before Gateway exit: "
+        f"{json.dumps(resource.get('post_drain_process_observation'), sort_keys=True)}",
+        "- Process CPU/RSS/thread/FD summaries (p95/max/end; trends use measured elapsed timestamps):"]
+    for name in ("gateway", "api"):
+        process = resource.get(name) if isinstance(resource.get(name), dict) else {}
+        rows = {metric: {stat: (((process.get(metric) or {}).get('full_run') or {}).get(stat))
+                    for stat in ('p95', 'max', 'end', 'trend_per_hour', 'trend_elapsed_seconds')}
+                for metric in ('cpu_percent', 'rss_bytes', 'thread_count', 'fd_count')}
+        lines.append(f"- {name}: `{json.dumps(rows, sort_keys=True)}`")
+    sampling = safe.get("sampling_metrics") if isinstance(safe.get("sampling_metrics"), dict) else {}
+    nominal_count = int(float(safe.get("generation_target_seconds") or 0) / float(safe.get("poll_interval_seconds") or 1))
+    source_counts = sampling.get("source_read_count_by_machine")
+    lines += ["", "## Faults, recovery and latency populations"]
+    for index, fault in enumerate(safe.get("interruptions") or [], 1):
+        proof = next((item for item in safe.get("recovery_proofs", [])
+                      if item.get("fault_index") == fault.get("index")), {})
+        lines.append(f"- Fault {index}: duration {fault.get('measured_duration_seconds')}s; blocked HTTP "
+            f"{fault.get('blocked_requests')} ({fault.get('blocked_http_requests_per_second')} req/s); "
+            f"queue {fault.get('queue_depth_at_start')}→{fault.get('queue_depth_before_recovery')} "
+            f"(growth {fault.get('queue_growth_during_fault')}); first fresh live ACK "
+            f"{proof.get('recovery_latency_seconds')}s; offline-origin count/ACK/completion "
+            f"{fault.get('offline_origin_source_count')}/{fault.get('offline_origin_acknowledged_count')}/"
+            f"{fault.get('offline_origin_backlog_completion_seconds')}s")
+    latencies = safe.get("live_latency_populations_ms") if isinstance(safe.get("live_latency_populations_ms"), dict) else {}
+    for name in ("steady_healthy_source_read_to_ack", "recovery_period_source_read_to_ack",
+                 "unclassified_healthy_source_read_to_ack", "healthy_source_read_to_ack",
+                 "interruption_origin_source_read_to_ack"):
+        if name in latencies:
+            lines.append(f"- {name}: `{json.dumps(latencies[name], sort_keys=True)}`")
+    retry = safe.get("retry_populations") if isinstance(safe.get("retry_populations"), dict) else {}
+    lines += ["", "## Sampling, retries and scope",
+        f"- Nominal sample count per machine (target/poll) / observed counts: {nominal_count} / {json.dumps(source_counts, sort_keys=True)}",
+        f"- Sampling interval P95 / delay P95 / reference delay target (not a formal gate): "
+        f"{(sampling.get('interval_seconds') or {}).get('p95')} s / {(sampling.get('delay_ms') or {}).get('p95')} ms / {sampling.get('reference_delay_p95_ms')} ms",
+        f"- Retry populations: `{json.dumps(retry, sort_keys=True)}`",
+        f"- Proposed resource targets (owner review; non-gating): `{json.dumps(safe.get('resource_targets'), sort_keys=True)}`",
+        f"- Runtime connection budget: `{json.dumps(safe.get('runtime_connection_budget'), sort_keys=True)}`", "",
+        "This report distinguishes measurement availability from resource stability and formal acceptance. "
+        "Proposed RSS/thread/FD targets are owner-review proposals, not gates. RSS increase alone is not classified as a leak; resource trends use observed elapsed timestamps. "
+        "Unclassified healthy latency samples are those captured inside an open recovery interval whose end was not observed; they are kept out of the steady/recovery populations. "
+        "The legacy healthy ACK population retains its non-fault definition and may include recovery-period messages; steady healthy and recovery-period distributions are also reported.", ""]
     path.with_suffix(".md").write_text("\n".join(lines), encoding="utf-8")
     path.with_suffix(".md").chmod(0o600)
 
@@ -40,6 +125,10 @@ def _blocked(reason: str) -> dict:
         "generation_target_seconds": 180 if PROFILE == "short" else 3600,
         "generation_measured_seconds": None, "machine_count": 3,
         "poll_interval_seconds": 2, "resource_report": None,
+        "resource_measurement_validation": {"available": False,
+            "failed_measurements": ["workload_not_started"], "measurements": {},
+            "performance_criteria": {"post_drain_growth_zero": {"passed": False,
+                "value": None, "reason": "measurement_unavailable_or_invalid"}}},
         "source_read_ids_count": None, "generated_ids_count": None,
         "attempted_ids_count": None, "acknowledged_ids_count": None,
         "persisted_telemetry_ids_count": None, "persisted_receipt_ids_count": None,
@@ -175,31 +264,14 @@ def main() -> int:
             queue_summary = {k: queue.get(k) for k in
                 ("pending", "history_pending", "live_pending", "in_flight", "blocked_pending", "failed")}
             resource = run["resource_report"]
-            required_measurements = [resource.get("gateway", {}).get("availability"),
-                resource.get("api", {}).get("availability"),
-                resource.get("queue", {}).get("backlog_growth_during_generation"),
-                resource.get("queue", {}).get("drain_growth_after_generation_end"),
-                resource.get("queue", {}).get("post_drain_growth"),
-                queue.get("sqlite_integrity") == "ok", queue.get("sqlite_bytes") is not None,
-                queue.get("wal_bytes") is not None, run.get("opcua_metrics", {}).get("available") is True,
-                run.get("scheduling_metrics", {}).get("available") is True,
-                run.get("sampling_metrics", {}).get("available") is True,
-                run.get("sampling_metrics", {}).get("machine_count") == 3,
-                run.get("sampling_metrics", {}).get("clock_anomaly_count") == 0,
-                run.get("sampling_metrics", {}).get("interval_seconds", {}).get("p95") is not None,
-                run.get("sampling_metrics", {}).get("delay_ms", {}).get("p95") is not None,
-                (run.get("http_metrics", {}).get("response_latency_ms", {}).get("count", 0) or 0) > 0,
-                run.get("gateway_timing_aggregates", {}).get("clock_or_stamp_anomaly_count") == 0,
-                run.get("live_latency_populations_ms", {}).get("populations_are_disjoint") is True,
-                (run.get("live_latency_populations_ms", {}).get("healthy_source_read_to_ack", {}).get("count", 0) or 0) > 0,
-                (run.get("live_latency_populations_ms", {}).get("interruption_origin_source_read_to_ack", {}).get("count", 0) or 0) > 0]
-            from gateway_soak_harness import evaluate_acceptance
+            from gateway_soak_harness import evaluate_acceptance, validate_required_resource_measurements
+            resource_validation = validate_required_resource_measurements(run)
             failures = evaluate_acceptance(run, generated_ids=generated, source_ids=source_ids,
                 manifest_ids=manifest_ids, attempted_ids=attempted, acknowledged_ids=acked,
                 persisted_ids=persisted, receipt_ids=set(receipt_ids), unknown_ids=unknown,
                 missing_ids=missing, duplicate_rows=duplicate_rows,
                 snapshot_ordering_verified=snapshot_ok, settlement_confirmed=True,
-                resource_measurements_available=all(required_measurements))
+                resource_validation=resource_validation)
             if unknown or missing or unknown_receipts or missing_receipts:
                 failures.append("database_missing_or_unknown_ids")
             if missing_attempted or unknown_attempted or missing_acked or unknown_acked or pending_queue_ids:
@@ -232,7 +304,8 @@ def main() -> int:
                 "machine_snapshot_count": len(snapshots), "generated_machine_latest_ids_count": len(snapshot_latest),
                 "database_health_rows_count": len(health_ids),
                 "cleanup_attempted": True, "server_settlement": settlement,
-                "resource_report": resource, "resource_report_available": all(required_measurements),
+                "resource_report": resource, "resource_report_available": resource_validation["available"],
+                "resource_measurement_validation": resource_validation,
                 "resource_targets": {"status": "proposal_for_owner_review",
                     "process_rss_growth_after_drain_bytes_max": 33554432,
                     "gateway_thread_count_max": 32, "gateway_fd_count_max": 128,

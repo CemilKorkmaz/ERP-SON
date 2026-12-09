@@ -1094,24 +1094,14 @@ uvicorn.run(main.app, host='127.0.0.1', port=int(os.environ['PHASE242_API_PORT']
         and all(str(snapshots[mid].message_id) == latest_ids[mid] for mid in ctx["machine_ids"]))
     persisted, receipts = set(persisted_ids), set(receipt_ids)
     unknown, missing = set(run_window_ids) - generated, generated - persisted
-    resources_available = (run["resource_report"]["gateway"]["availability"]
-        and run["resource_report"]["api"]["availability"]
-        and run["resource_report"]["queue"]["backlog_growth_during_generation"] is not None
-        and run["resource_report"]["queue"]["post_drain_growth"] is not None
-        and run["opcua_metrics"]["available"] and run["scheduling_metrics"]["available"]
-        and run["sampling_metrics"]["available"] and run["sampling_metrics"]["machine_count"] == 3
-        and run["sampling_metrics"]["interval_seconds"]["p95"] is not None
-        and run["http_metrics"]["response_latency_ms"]["count"] > 0
-        and run["gateway_timing_aggregates"]["clock_or_stamp_anomaly_count"] == 0
-        and run["live_latency_populations_ms"]["populations_are_disjoint"]
-        and run["live_latency_populations_ms"]["healthy_source_read_to_ack"]["count"] > 0
-        and run["live_latency_populations_ms"]["interruption_origin_source_read_to_ack"]["count"] > 0)
+    from gateway_soak_harness import validate_required_resource_measurements
+    resource_validation = validate_required_resource_measurements(run)
     failures = evaluate_acceptance(run, generated_ids=generated,
         source_ids=set(queue["source_read_ids"]), manifest_ids=set(queue["manifest_ids"]),
         attempted_ids=set(queue["attempted_ids"]), acknowledged_ids=set(queue["acknowledged_ids"]),
         persisted_ids=persisted, receipt_ids=receipts, unknown_ids=unknown, missing_ids=missing,
         duplicate_rows=duplicate_rows, snapshot_ordering_verified=snapshot_ok,
-        settlement_confirmed=settlement["settled"], resource_measurements_available=resources_available)
+        settlement_confirmed=settlement["settled"], resource_validation=resource_validation)
     assert not failures, {"failures": failures, "run": {k:v for k,v in run.items() if k != "observations"}}
     assert run["generation_measured_seconds"] >= 176.4
     assert run["source_reads_continue_during_fault"] is True
@@ -1120,6 +1110,8 @@ uvicorn.run(main.app, host='127.0.0.1', port=int(os.environ['PHASE242_API_PORT']
     assert run["resource_report"]["queue"]["backlog_growth_during_generation"] is not None
     assert run["resource_report"]["queue"]["drain_growth_after_generation_end"] is not None
     assert run["resource_report"]["queue"]["post_drain_growth"] == 0
+    assert resource_validation["available"] is True, resource_validation
+    assert resource_validation["performance_criteria"]["post_drain_growth_zero"]["passed"] is True
     assert queue["sqlite_integrity"] == "ok"
     assert queue["pending"] == queue["in_flight"] == queue["blocked_pending"] == queue["failed"] == 0
 
@@ -1185,6 +1177,7 @@ uvicorn.run(main.app, host='127.0.0.1', port=int(os.environ['PHASE242_API_PORT']
             "live": queue["live_pending"], "in_flight": queue["in_flight"],
             "blocked": queue["blocked_pending"], "failed": queue["failed"]},
         "sqlite_integrity": queue["sqlite_integrity"],
+        "resource_measurement_validation": resource_validation,
         "connection_budget": {"role_limit": 4, "api_pool_size": 3,
             "max_overflow": 0, "reserved_connections": 1, "planned": 4},
         "scoped_database_cleanup_transaction_succeeded": True,
