@@ -75,8 +75,27 @@ def _write_blocked_recovery_report() -> None:
     markdown.chmod(0o600)
 
 
+def _write_blocked_soak_report() -> None:
+    if "--require-gateway-soak" not in sys.argv:
+        return
+    path_value = os.getenv("ERPSON_CLOUD_GATEWAY_SOAK_REPORT", "")
+    if not path_value:
+        return
+    report = {"test": "phase242_gateway_soak", "profile": "long", "status": "blocked",
+        "passed": False, "failure_category": "cloud_preparation_blocked",
+        "failed_conditions": ["cloud_preparation_blocked"], "workload_started": False,
+        "generation_target_seconds": 3600, "generation_measured_seconds": None,
+        "resource_report": None, "secret_free": True}
+    path = Path(path_value); path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    path.chmod(0o600)
+    path.with_suffix(".md").write_text("# Phase 2.4.2 Gateway soak\n\n- Status: **BLOCKED**\n- Cloud preparation did not pass; the workload did not start.\n", encoding="utf-8")
+    path.with_suffix(".md").chmod(0o600)
+
+
 def stop(message: str) -> None:
     _write_blocked_recovery_report()
+    _write_blocked_soak_report()
     print(f"Configuration blocked: {message}", file=sys.stderr)
     raise SystemExit(2)
 
@@ -88,6 +107,7 @@ def main() -> int:
     parser.add_argument("--require-opcua-e2e", action="store_true")
     parser.add_argument("--require-gateway-backlog", action="store_true")
     parser.add_argument("--require-gateway-offline-recovery", action="store_true")
+    parser.add_argument("--require-gateway-soak", action="store_true")
     required_args = parser.parse_args()
     root = Path(os.environ.get("RUNNER_TEMP", "/tmp")).resolve()
     expected_host = os.environ.get("ERPSON_EXPECTED_DB_HOST", "").strip()
@@ -98,9 +118,12 @@ def main() -> int:
     run_opcua_e2e = os.environ.get("RUN_OPCUA_E2E", "false").lower() == "true"
     run_gateway_backlog = os.environ.get("RUN_GATEWAY_BACKLOG", "false").lower() == "true"
     run_gateway_offline_recovery = os.environ.get("RUN_GATEWAY_OFFLINE_RECOVERY", "false").lower() == "true"
+    run_gateway_soak = os.environ.get("RUN_GATEWAY_SOAK", "false").lower() == "true"
     run_burst_diagnostic = os.environ.get("RUN_BURST_DIAGNOSTIC", "false").lower() == "true"
     if required_args.require_gateway_offline_recovery and not run_gateway_offline_recovery:
         stop("offline recovery authorization input must be enabled for the selected protected profile")
+    if required_args.require_gateway_soak and not run_gateway_soak:
+        stop("Gateway soak authorization input must be enabled for the selected protected profile")
     connection_budget_report = os.environ.get("ERPSON_CLOUD_CONNECTION_BUDGET_REPORT", "").strip()
     runtime_connections_file = os.environ.get("ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE", "").strip()
     if os.environ.get("ERPSON_CLOUD_TEST_ENABLED") != "true":
@@ -109,9 +132,9 @@ def main() -> int:
         stop("configured Supabase project ref does not match the authorized project")
     if not expected_host or not ca_b64 or not runtime_raw:
         stop("runtime DSN, expected host, or CA bundle is missing")
-    if (required_args.require_benchmark or required_args.require_burst_diagnostic or required_args.require_opcua_e2e or required_args.require_gateway_backlog or required_args.require_gateway_offline_recovery) and (not cleanup_raw or not gateway_token):
+    if (required_args.require_benchmark or required_args.require_burst_diagnostic or required_args.require_opcua_e2e or required_args.require_gateway_backlog or required_args.require_gateway_offline_recovery or required_args.require_gateway_soak) and (not cleanup_raw or not gateway_token):
         stop("cloud write test requires the dedicated scoped cleanup DSN and CI Gateway token")
-    if (required_args.require_opcua_e2e or required_args.require_gateway_backlog or required_args.require_gateway_offline_recovery) and os.environ.get("ERPSON_CLOUD_OPCUA_E2E_ENABLED") != "true":
+    if (required_args.require_opcua_e2e or required_args.require_gateway_backlog or required_args.require_gateway_offline_recovery or required_args.require_gateway_soak) and os.environ.get("ERPSON_CLOUD_OPCUA_E2E_ENABLED") != "true":
         stop("Gateway/OPC UA cloud E2E additionally requires ERPSON_CLOUD_OPCUA_E2E_ENABLED=true")
     if gateway_token and (len(gateway_token) < 32 or "\n" in gateway_token or "\r" in gateway_token):
         stop("test gateway token must be a single-line random value of at least 32 characters")
@@ -164,6 +187,8 @@ def main() -> int:
         "APP_ENV": "cloud_test",
         "ERPSON_CLOUD_GATEWAY_BACKLOG_E2E_ENABLED": "1" if run_gateway_backlog else "0",
         "ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_E2E_ENABLED": "1" if run_gateway_offline_recovery else "0",
+        "ERPSON_CLOUD_GATEWAY_SOAK_E2E_ENABLED": "1" if run_gateway_soak else "0",
+        "ERPSON_GATEWAY_SOAK_PROFILE": "long" if run_gateway_soak else "",
         # Preserve the validated owner authorization exactly; protected Gateway profiles above
         # require the value to be literal "true" before an env file can be materialized.
         "ERPSON_CLOUD_OPCUA_E2E_ENABLED": os.environ.get("ERPSON_CLOUD_OPCUA_E2E_ENABLED", ""),

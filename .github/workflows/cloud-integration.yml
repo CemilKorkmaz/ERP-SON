@@ -38,6 +38,11 @@ on:
         required: false
         type: boolean
         default: false
+      run_gateway_cloud_soak_e2e:
+        description: Run authorized Phase 2.4.2 one-hour production Gateway soak with planned 30/120/300-second transport interruptions; requires protected Environment approval
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -82,19 +87,28 @@ jobs:
       - name: Install backend dependencies
         run: python -m pip install -r backend/requirements.txt
       - name: Run local PostgreSQL, OPC UA simulator, SQLite queue, MQTT ACK and unit regressions
-        run: pytest -q --tb=short
+        run: pytest -q --tb=short --durations=30
       - name: State scope clearly
         if: always()
         run: echo "These tests use disposable CI PostgreSQL and local simulation fixtures; they do not contact Supabase, a factory PLC, or a production MQTT broker." >> "$GITHUB_STEP_SUMMARY"
 
   cloud-integration:
     needs: local-regression
-    if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/arena/4f3d5417-erp-son' || github.ref == 'refs/heads/main') && (!inputs.run_gateway_cloud_backlog_e2e || github.ref == 'refs/heads/main') && (!inputs.run_gateway_cloud_offline_recovery_e2e || github.ref == 'refs/heads/main') && vars.ERPSON_CLOUD_TEST_ENABLED == 'true' && needs.local-regression.result == 'success' }}
+    outputs:
+      gateway_soak_runner_started: ${{ steps.mark-gateway-soak-started.outputs.started }}
+    if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/arena/4f3d5417-erp-son' || github.ref == 'refs/heads/main') && (!inputs.run_gateway_cloud_backlog_e2e || github.ref == 'refs/heads/main') && (!inputs.run_gateway_cloud_offline_recovery_e2e || github.ref == 'refs/heads/main') && (!inputs.run_gateway_cloud_soak_e2e || github.ref == 'refs/heads/main') && vars.ERPSON_CLOUD_TEST_ENABLED == 'true' && needs.local-regression.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Long-soak-only override: the 3,600s generation window includes all 450s of planned
+    # interruptions and recovery windows; 90 min leaves 30 min for setup, bounded drain,
+    # settlement, reconciliation and cleanup. Existing profiles stay at 45 min.
+    timeout-minutes: ${{ inputs.run_gateway_cloud_soak_e2e && 90 || 45 }}
     environment: supabase-integration-test
     steps:
       - uses: actions/checkout@v7
+      - name: Mark protected soak runner start
+        id: mark-gateway-soak-started
+        if: ${{ inputs.run_gateway_cloud_soak_e2e }}
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
       - name: Start workflow timer
         run: date +%s > "$RUNNER_TEMP/cloud-integration-start.epoch"
       - uses: actions/setup-python@v7
@@ -105,9 +119,9 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r backend/requirements.txt
       - name: Reject concurrent fixture-writing profiles
-        if: ${{ (inputs.run_gateway_cloud_backlog_e2e && (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_offline_recovery_e2e)) || (inputs.run_gateway_cloud_offline_recovery_e2e && (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e)) || (inputs.run_http_burst_diagnostic && (inputs.run_600s_http_benchmark || inputs.run_opcua_gateway_supabase_e2e)) || (inputs.run_600s_http_benchmark && inputs.run_opcua_gateway_supabase_e2e) }}
+        if: ${{ (inputs.run_gateway_cloud_backlog_e2e && (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_offline_recovery_e2e || inputs.run_gateway_cloud_soak_e2e)) || (inputs.run_gateway_cloud_offline_recovery_e2e && (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_soak_e2e)) || (inputs.run_gateway_cloud_soak_e2e && (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e)) || (inputs.run_http_burst_diagnostic && (inputs.run_600s_http_benchmark || inputs.run_opcua_gateway_supabase_e2e)) || (inputs.run_600s_http_benchmark && inputs.run_opcua_gateway_supabase_e2e) }}
         run: |
-          echo "Select exactly one fixture-writing profile per dispatch: full HTTP, HTTP burst, short OPC UA E2E, Gateway backlog, or Gateway offline recovery." >&2
+          echo "Select exactly one fixture-writing profile per dispatch: full HTTP, HTTP burst, short OPC UA E2E, Gateway backlog, Gateway offline recovery, or Gateway long soak." >&2
           exit 2
       - uses: actions/setup-node@v7
         if: ${{ inputs.run_playwright_browser_smoke }}
@@ -128,17 +142,19 @@ jobs:
           ERPSON_EXPECTED_DB_HOST: ${{ vars.ERPSON_EXPECTED_DB_HOST }}
           ERPSON_SUPABASE_CA_B64: ${{ vars.ERPSON_SUPABASE_CA_B64 }}
           ERPSON_CLOUD_RUNTIME_DATABASE_URL: ${{ secrets.ERPSON_CLOUD_RUNTIME_DATABASE_URL }}
-          ERPSON_CLOUD_CLEANUP_DATABASE_URL: ${{ (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_backlog_e2e || inputs.run_gateway_cloud_offline_recovery_e2e) && secrets.ERPSON_CLOUD_CLEANUP_DATABASE_URL || '' }}
-          ERPSON_CLOUD_TEST_GATEWAY_TOKEN: ${{ (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_backlog_e2e || inputs.run_gateway_cloud_offline_recovery_e2e) && secrets.ERPSON_CLOUD_TEST_GATEWAY_TOKEN || '' }}
+          ERPSON_CLOUD_CLEANUP_DATABASE_URL: ${{ (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_backlog_e2e || inputs.run_gateway_cloud_offline_recovery_e2e || inputs.run_gateway_cloud_soak_e2e) && secrets.ERPSON_CLOUD_CLEANUP_DATABASE_URL || '' }}
+          ERPSON_CLOUD_TEST_GATEWAY_TOKEN: ${{ (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_backlog_e2e || inputs.run_gateway_cloud_offline_recovery_e2e || inputs.run_gateway_cloud_soak_e2e) && secrets.ERPSON_CLOUD_TEST_GATEWAY_TOKEN || '' }}
           ERPSON_CLOUD_OPCUA_E2E_ENABLED: ${{ vars.ERPSON_CLOUD_OPCUA_E2E_ENABLED }}
           ERPSON_CLOUD_CONNECTION_BUDGET_REPORT: ${{ runner.temp }}/cloud-connection-budget.json
           ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE: ${{ runner.temp }}/cloud-runtime-connections.jsonl
           ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT: ${{ runner.temp }}/gateway-offline-recovery-report.json
+          ERPSON_CLOUD_GATEWAY_SOAK_REPORT: ${{ runner.temp }}/gateway-soak-report.json
           RUN_BENCHMARK: ${{ inputs.run_600s_http_benchmark }}
           RUN_BURST_DIAGNOSTIC: ${{ inputs.run_http_burst_diagnostic }}
           RUN_OPCUA_E2E: ${{ inputs.run_opcua_gateway_supabase_e2e }}
           RUN_GATEWAY_BACKLOG: ${{ inputs.run_gateway_cloud_backlog_e2e }}
           RUN_GATEWAY_OFFLINE_RECOVERY: ${{ inputs.run_gateway_cloud_offline_recovery_e2e }}
+          RUN_GATEWAY_SOAK: ${{ inputs.run_gateway_cloud_soak_e2e }}
         run: |
           args=()
           if [[ "$RUN_BENCHMARK" == "true" ]]; then args+=(--require-benchmark); fi
@@ -146,16 +162,17 @@ jobs:
           if [[ "$RUN_OPCUA_E2E" == "true" ]]; then args+=(--require-opcua-e2e); fi
           if [[ "$RUN_GATEWAY_BACKLOG" == "true" ]]; then args+=(--require-gateway-backlog); fi
           if [[ "$RUN_GATEWAY_OFFLINE_RECOVERY" == "true" ]]; then args+=(--require-gateway-offline-recovery); fi
+          if [[ "$RUN_GATEWAY_SOAK" == "true" ]]; then args+=(--require-gateway-soak); fi
           python scripts/prepare_cloud_ci_env.py "${args[@]}"
       - name: Verify project, TLS, runtime role and application schema (read-only)
-        if: ${{ !inputs.run_auth_tenant_smoke && !inputs.run_600s_http_benchmark && !inputs.run_http_burst_diagnostic && !inputs.run_playwright_browser_smoke && !inputs.run_opcua_gateway_supabase_e2e && !inputs.run_gateway_cloud_backlog_e2e && !inputs.run_gateway_cloud_offline_recovery_e2e }}
+        if: ${{ !inputs.run_auth_tenant_smoke && !inputs.run_600s_http_benchmark && !inputs.run_http_burst_diagnostic && !inputs.run_playwright_browser_smoke && !inputs.run_opcua_gateway_supabase_e2e && !inputs.run_gateway_cloud_backlog_e2e && !inputs.run_gateway_cloud_offline_recovery_e2e && !inputs.run_gateway_cloud_soak_e2e }}
         shell: bash
         run: |
           source "$RUNNER_TEMP/phase231-cloud-env.sh"
           python backend/scripts/cloud_preflight.py
           touch "$RUNNER_TEMP/cloud-preflight-passed"
       - name: Verify read-only and start API with the same bounded connection pool
-        if: ${{ inputs.run_auth_tenant_smoke || inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_playwright_browser_smoke || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_backlog_e2e || inputs.run_gateway_cloud_offline_recovery_e2e }}
+        if: ${{ inputs.run_auth_tenant_smoke || inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_playwright_browser_smoke || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_backlog_e2e || inputs.run_gateway_cloud_offline_recovery_e2e || inputs.run_gateway_cloud_soak_e2e }}
         shell: bash
         run: |
           set -euo pipefail
@@ -318,6 +335,17 @@ jobs:
           set -euo pipefail
           source "$RUNNER_TEMP/phase231-cloud-env.sh"
           python scripts/cloud_gateway_backlog_e2e.py >/dev/null
+      - name: Run authorized Phase 2.4.2 one-hour Gateway long soak
+        if: ${{ inputs.run_gateway_cloud_soak_e2e }}
+        shell: bash
+        env:
+          ERPSON_GATEWAY_SOAK_PROFILE: long
+          ERPSON_CLOUD_GATEWAY_SOAK_REPORT: ${{ runner.temp }}/gateway-soak-report.json
+          ERPSON_API_URL: http://127.0.0.1:8000
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/phase231-cloud-env.sh"
+          python scripts/cloud_gateway_soak_e2e.py >/dev/null
       - name: Run Phase 2.4.1 Gateway offline and crash recovery E2E
         if: ${{ inputs.run_gateway_cloud_offline_recovery_e2e }}
         shell: bash
@@ -365,6 +393,25 @@ jobs:
           path.with_suffix('.md').write_text('# Phase 2.4.1 Gateway Recovery\n\n- Status: **BLOCKED**\n- Reason: workflow preflight or protected Environment did not start the recovery runner.\n',encoding='utf-8')
           PY
           fi
+      - name: Ensure a sanitized soak report exists when preparation blocks
+        if: always() && inputs.run_gateway_cloud_soak_e2e
+        env:
+          ERPSON_CLOUD_GATEWAY_SOAK_REPORT: ${{ runner.temp }}/gateway-soak-report.json
+        run: |
+          if [[ ! -f "$ERPSON_CLOUD_GATEWAY_SOAK_REPORT" ]]; then
+            python - <<'PYREPORT'
+          import json, os
+          from pathlib import Path
+          path=Path(os.environ['ERPSON_CLOUD_GATEWAY_SOAK_REPORT'])
+          path.parent.mkdir(parents=True, exist_ok=True)
+          report={'test':'phase242_gateway_soak','profile':'long','status':'blocked','passed':False,
+                  'failure_category':'preflight_or_environment_blocked','failed_conditions':['preflight_or_environment_blocked'],
+                  'workload_started':False,'generation_target_seconds':3600,'generation_measured_seconds':None,
+                  'resource_report':None,'cleanup_attempted':False,'cleanup_succeeded':None,'secret_free':True}
+          path.write_text(json.dumps(report,indent=2,sort_keys=True)+'\n',encoding='utf-8'); path.chmod(0o600)
+          path.with_suffix('.md').write_text('# Phase 2.4.2 Gateway soak\n\n- Status: **BLOCKED**\n- The protected workload did not start.\n',encoding='utf-8')
+          PYREPORT
+          fi
       - name: Create credential-free JSON and Markdown run reports
         if: always()
         env:
@@ -375,6 +422,7 @@ jobs:
           ERPSON_CLOUD_E2E_REPORT: ${{ runner.temp }}/cloud-opcua-e2e.json
           ERPSON_CLOUD_GATEWAY_BACKLOG_REPORT: ${{ runner.temp }}/gateway-backlog-report.json
           ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT: ${{ runner.temp }}/gateway-offline-recovery-report.json
+          ERPSON_CLOUD_GATEWAY_SOAK_REPORT: ${{ runner.temp }}/gateway-soak-report.json
           ERPSON_CLOUD_API_DIAGNOSTICS: ${{ runner.temp }}/api-database-diagnostics.jsonl
           ERPSON_CLOUD_CONNECTION_BUDGET_REPORT: ${{ runner.temp }}/cloud-connection-budget.json
           RUN_BENCHMARK: ${{ inputs.run_600s_http_benchmark }}
@@ -384,6 +432,7 @@ jobs:
           RUN_OPCUA_E2E: ${{ inputs.run_opcua_gateway_supabase_e2e }}
           RUN_GATEWAY_BACKLOG: ${{ inputs.run_gateway_cloud_backlog_e2e }}
           RUN_GATEWAY_OFFLINE_RECOVERY: ${{ inputs.run_gateway_cloud_offline_recovery_e2e }}
+          RUN_GATEWAY_SOAK: ${{ inputs.run_gateway_cloud_soak_e2e }}
           ERPSON_WORKFLOW_STARTED_AT: ${{ runner.temp }}/cloud-integration-start.epoch
           ERPSON_CLOUD_PREFLIGHT_PASSED: ${{ runner.temp }}/cloud-preflight-passed
         run: |
@@ -395,6 +444,7 @@ jobs:
           if [[ "$RUN_OPCUA_E2E" == "true" ]]; then args+=(--opcua-e2e-requested); fi
           if [[ "$RUN_GATEWAY_BACKLOG" == "true" ]]; then args+=(--gateway-backlog-requested); fi
           if [[ "$RUN_GATEWAY_OFFLINE_RECOVERY" == "true" ]]; then args+=(--gateway-offline-recovery-requested); fi
+          if [[ "$RUN_GATEWAY_SOAK" == "true" ]]; then args+=(--gateway-soak-requested); fi
           python scripts/cloud_integration_report.py \
             --benchmark "$ERPSON_CLOUD_BENCHMARK_REPORT" \
             --auth "$ERPSON_CLOUD_AUTH_REPORT" \
@@ -402,6 +452,7 @@ jobs:
             --opcua-e2e "$ERPSON_CLOUD_E2E_REPORT" \
             --gateway-backlog "$ERPSON_CLOUD_GATEWAY_BACKLOG_REPORT" \
             --gateway-offline-recovery "$ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT" \
+            --gateway-soak "$ERPSON_CLOUD_GATEWAY_SOAK_REPORT" \
             --workflow-status "$ERPSON_WORKFLOW_STATUS" \
             --started-at-file "$ERPSON_WORKFLOW_STARTED_AT" \
             --preflight-passed-file "$ERPSON_CLOUD_PREFLIGHT_PASSED" \
@@ -416,6 +467,16 @@ jobs:
           path: |
             ${{ runner.temp }}/gateway-offline-recovery-report.json
             ${{ runner.temp }}/gateway-offline-recovery-report.md
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload standalone Phase 2.4.2 soak report
+        if: always() && inputs.run_gateway_cloud_soak_e2e
+        uses: actions/upload-artifact@v7
+        with:
+          name: gateway-soak-report-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/gateway-soak-report.json
+            ${{ runner.temp }}/gateway-soak-report.md
           if-no-files-found: warn
           retention-days: 14
       - name: Upload sanitized integration report
@@ -447,6 +508,45 @@ jobs:
       - name: Report that cloud credentials were not exposed to normal CI
         if: always()
         run: echo "This job is workflow_dispatch-only and environment-gated. Push/PR CI never receives the Supabase secrets." >> "$GITHUB_STEP_SUMMARY"
+
+  gateway-soak-blocked-report:
+    needs: [local-regression, cloud-integration]
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.run_gateway_cloud_soak_e2e && (github.ref != 'refs/heads/main' || vars.ERPSON_CLOUD_TEST_ENABLED != 'true' || needs.local-regression.result != 'success' || needs.cloud-integration.result == 'skipped' || needs.cloud-integration.result == 'cancelled' || (needs.cloud-integration.result == 'failure' && needs.cloud-integration.outputs.gateway_soak_runner_started != 'true')) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Write sanitized blocked Phase 2.4.2 report
+        env:
+          ERPSON_CLOUD_GATEWAY_SOAK_REPORT: ${{ runner.temp }}/gateway-soak-report.json
+          ERPSON_SOAK_BLOCK_REASON: ${{ github.ref != 'refs/heads/main' && 'main_branch_only' || vars.ERPSON_CLOUD_TEST_ENABLED != 'true' && 'cloud_environment_disabled' || needs.local-regression.result == 'cancelled' && 'local_regression_cancelled' || needs.local-regression.result == 'skipped' && 'local_regression_skipped' || needs.local-regression.result != 'success' && 'local_regression_failed' || needs.cloud-integration.result == 'cancelled' && 'approval_or_cloud_job_cancelled' || needs.cloud-integration.result == 'skipped' && 'protected_cloud_job_skipped' || (needs.cloud-integration.result == 'failure' && needs.cloud-integration.outputs.gateway_soak_runner_started != 'true') && 'approval_or_cloud_job_failed_before_runner' || 'preflight_blocked' }}
+          ERPSON_LOCAL_REGRESSION_RESULT: ${{ needs.local-regression.result }}
+        run: |
+          python - <<'PYREPORT'
+          import json, os
+          from pathlib import Path
+          path=Path(os.environ['ERPSON_CLOUD_GATEWAY_SOAK_REPORT'])
+          path.parent.mkdir(parents=True, exist_ok=True)
+          reason=os.environ['ERPSON_SOAK_BLOCK_REASON']
+          result=os.environ.get('ERPSON_LOCAL_REGRESSION_RESULT','unknown')
+          if result not in {'success','failure','cancelled','skipped','unknown'}: result='unknown'
+          report={'test':'phase242_gateway_soak','profile':'long','status':'blocked','passed':False,
+                  'failure_category':reason,'failed_conditions':[reason],
+                  'upstream_local_regression_result':result,'workload_started':False,
+                  'generation_target_seconds':3600,'generation_measured_seconds':None,
+                  'resource_report':None,'cleanup_attempted':False,'cleanup_succeeded':None,'secret_free':True}
+          path.write_text(json.dumps(report,indent=2,sort_keys=True)+'\n',encoding='utf-8'); path.chmod(0o600)
+          path.with_suffix('.md').write_text('# Phase 2.4.2 Gateway soak\n\n- Status: **BLOCKED**\n- Reason: `'+reason+'`\n- Upstream local regression: `'+result+'`\n- Cloud workload started: `false`\n',encoding='utf-8')
+          PYREPORT
+      - name: Upload blocked soak report
+        uses: actions/upload-artifact@v7
+        with:
+          name: gateway-soak-blocked-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/gateway-soak-report.json
+            ${{ runner.temp }}/gateway-soak-report.md
+          if-no-files-found: error
+          retention-days: 14
 
   offline-recovery-blocked-report:
     needs: [local-regression, cloud-integration]
