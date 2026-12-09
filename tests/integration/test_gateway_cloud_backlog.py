@@ -831,6 +831,89 @@ def test_production_gateway_120s_offline_and_abrupt_same_file_restart(real_api_p
 
 
 @pytest.mark.integration
+def test_shared_recovery_acceptance_all_a_b_c_on_disposable_postgres17(
+        real_api_postgres, tmp_path, monkeypatch):
+    """Exercise the actual cloud A/B/C harness and report writer on disposable PostgreSQL 17."""
+    from cloud_gateway_offline_recovery_e2e import (
+        _scenario_a, _scenario_b, _scenario_c, _write_report,
+    )
+    from gateway_recovery_harness import GatewayFaultProxy
+    from backend.scripts.cloud_ci_roles import FACTORY, GATEWAY, MACHINES, TENANT_A
+
+    ctx = real_api_postgres
+    proxy = GatewayFaultProxy(ctx["api_url"], lost_ack_delay_seconds=35)
+
+    class RunEvidence:
+        Session = ctx["RuntimeSession"]
+
+        def __init__(self):
+            self.recorded_ids = set()
+
+        def record(self, rows):
+            self.recorded_ids.update(str(row["message_id"]) for row in rows)
+
+    evidence = RunEvidence()
+
+    async def execute_all():
+        await proxy.start()
+        results, run_ids = {}, []
+        try:
+            for name, scenario in (("scenario_a", _scenario_a),
+                                   ("scenario_b", _scenario_b),
+                                   ("scenario_c", _scenario_c)):
+                case_dir = tmp_path / name
+                case_dir.mkdir()
+                outcome, _ids, _committed, run_id = await scenario(
+                    case_dir, proxy, ctx["token"], evidence)
+                results[name] = outcome
+                run_ids.append(run_id)
+                assert outcome["status"] == "passed", outcome.get("acceptance_failed_conditions")
+                assert outcome["queue_measurement_available"] is True
+                assert outcome["acceptance_failed_conditions"] == []
+                assert outcome["final_queue_measurements"] == {
+                    "total": 0, "history": 0, "live": 0, "blocked": 0,
+                    "in_flight": 0, "failed": 0}
+            assert results["scenario_b"]["source_observed_while_transport_blocked"] is True
+            assert results["scenario_c"]["targeted_telemetry_exactly_one"] == 1
+            assert results["scenario_c"]["targeted_receipt_exactly_one"] == 1
+            from cloud_gateway_backlog_e2e import _settle_api
+            for run_id in run_ids:
+                settlement = await _settle_api(ctx["api_url"], ctx["token"], run_id, timeout=30)
+                assert settlement["settled"] is True, settlement
+            return results
+        finally:
+            await proxy.close()
+
+    results = asyncio.run(execute_all())
+    report_path = tmp_path / "phase241-postgres-report.json"
+    monkeypatch.setenv("ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT", str(report_path))
+    report = {
+        "status": "passed", "queue_empty": True,
+        "scenario_a": results["scenario_a"],
+        "scenario_b": results["scenario_b"],
+        "scenario_c": results["scenario_c"],
+        "scenario_final_queue_measurements": {
+            name: results[name]["final_queue_measurements"]
+            for name in ("scenario_a", "scenario_b", "scenario_c")},
+        "scenario_acceptance_failed_conditions": {
+            name: results[name]["acceptance_failed_conditions"]
+            for name in ("scenario_a", "scenario_b", "scenario_c")},
+        "blocked_proxy_http_response_count": proxy.blocked_request_count,
+        "lost_ack_request_count": proxy.dropped_ack_count,
+    }
+    _write_report(report)
+    saved = json.loads(report_path.read_text(encoding="utf-8"))
+    assert saved["scenario_final_queue_measurements"] == report["scenario_final_queue_measurements"]
+    assert all(saved["scenario_acceptance_failed_conditions"][name] == []
+               for name in ("scenario_a", "scenario_b", "scenario_c"))
+    assert results["scenario_a"]["outage_seconds"] >= 120
+    assert results["scenario_a"]["retry_count"] > 0
+    assert results["scenario_b"]["source_observed_while_transport_blocked"] is True
+    assert results["scenario_c"]["targeted_idempotency"]["passed"] is True
+    assert evidence.recorded_ids
+
+
+@pytest.mark.integration
 def test_late_older_gateway_history_keeps_newer_machine_snapshot(real_api_postgres, tmp_path):
     from gateway.core import HttpDelivery, StoreAndForward
     from backend.app.models import MachineLatestValue, Telemetry, TelemetryIngestionReceipt
