@@ -52,7 +52,9 @@ jobs:
   local-regression:
     if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/arena/4f3d5417-erp-son' || github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Bounded headroom above the observed PostgreSQL suite (15m41s) and the
+    # separate slow-success regression (5m49s); the full suite remains mandatory.
+    timeout-minutes: 45
     env:
       ERPSON_PG_TEST_ENABLE: '1'
       ERPSON_PG_TEST_LOAD: '0'
@@ -456,7 +458,8 @@ jobs:
       - name: Write sanitized blocked Phase 2.4.1 report
         env:
           ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT: ${{ runner.temp }}/gateway-offline-recovery-report.json
-          ERPSON_OFFLINE_RECOVERY_BLOCK_REASON: ${{ github.ref != 'refs/heads/main' && 'main_branch_only' || vars.ERPSON_CLOUD_TEST_ENABLED != 'true' && 'cloud_environment_disabled' || needs.local-regression.result != 'success' && 'local_regression_failed' || 'preflight_blocked' }}
+          ERPSON_OFFLINE_RECOVERY_BLOCK_REASON: ${{ github.ref != 'refs/heads/main' && 'main_branch_only' || vars.ERPSON_CLOUD_TEST_ENABLED != 'true' && 'cloud_environment_disabled' || needs.local-regression.result == 'cancelled' && 'local_regression_cancelled' || needs.local-regression.result == 'skipped' && 'local_regression_skipped' || needs.local-regression.result != 'success' && 'local_regression_failed' || 'preflight_blocked' }}
+          ERPSON_LOCAL_REGRESSION_RESULT: ${{ needs.local-regression.result }}
         run: |
           python - <<'PY'
           import json, os
@@ -464,13 +467,21 @@ jobs:
           path=Path(os.environ['ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT'])
           path.parent.mkdir(parents=True, exist_ok=True)
           reason=os.environ['ERPSON_OFFLINE_RECOVERY_BLOCK_REASON']
+          upstream_result=os.environ.get('ERPSON_LOCAL_REGRESSION_RESULT','unknown')
+          if upstream_result not in {'success','failure','cancelled','skipped','unknown'}:
+              upstream_result='unknown'
           report={'test':'phase241_gateway_offline_recovery','status':'blocked','passed':False,
                   'failure_category':reason,'failed_conditions':[reason],
+                  'upstream_local_regression_result':upstream_result,
+                  'cloud_workload_started':False,'workload_started':False,
+                  'workload_duration_seconds':None,
+                  'metrics':{'workload_duration_seconds':None,'scenario_a':None,
+                             'scenario_b':None,'scenario_c':None,'durable_reconciliation':None},
                   'scenario_a':{'status':'blocked'},'scenario_b':{'status':'blocked'},
                   'scenario_c':{'status':'blocked'},'secret_free':True}
           path.write_text(json.dumps(report,indent=2,sort_keys=True)+'\n',encoding='utf-8'); path.chmod(0o600)
           md=path.with_suffix('.md')
-          md.write_text('# Phase 2.4.1 Gateway Recovery\n\n- Status: **BLOCKED**\n- Reason: `'+reason+'`\n',encoding='utf-8'); md.chmod(0o600)
+          md.write_text('# Phase 2.4.1 Gateway Recovery\n\n- Status: **BLOCKED**\n- Reason: `'+reason+'`\n- Upstream local regression: `'+upstream_result+'`\n- Cloud workload started: `false`\n- Workload duration: `n/a`\n',encoding='utf-8'); md.chmod(0o600)
           PY
       - name: Upload blocked Phase 2.4.1 report
         uses: actions/upload-artifact@v7

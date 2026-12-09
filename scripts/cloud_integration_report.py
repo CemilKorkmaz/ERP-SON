@@ -96,8 +96,11 @@ RECOVERY_FAILURE_CATEGORIES = {
     "manifest_changed_while_gateway_stopped", "restart_database_or_config_identity_changed",
     "lost_ack_fault_not_observed", "lost_ack_server_commit_status_not_success",
     "scoped_cleanup_failed", "cleanup_inventory_not_reconciled", "workload_failed",
+    "local_regression_failed", "local_regression_cancelled", "local_regression_skipped",
+    "main_branch_only", "cloud_environment_disabled", "preflight_blocked",
     "RuntimeError", "TimeoutError", "OSError", "OperationalError", "InterfaceError",
 }
+UPSTREAM_JOB_RESULTS = {"success", "failure", "cancelled", "skipped", "unknown"}
 RECOVERY_SCENARIOS = ("scenario_a", "scenario_b", "scenario_c")
 RECOVERY_SCENARIO_NUMERIC = {
     "scenario_a": ("outage_seconds", "source_ids", "generated_ids", "acknowledged_ids",
@@ -147,16 +150,22 @@ def sanitize_gateway_offline_recovery(raw, requested=False):
     reconciliation = {key: _safe_number(raw.get(key)) for key in reconciliation_keys}
     known_counts = [reconciliation[k] for k in ("durable_generated_count", "acknowledged_count",
         "persisted_telemetry_count", "persisted_receipt_count")]
-    reconciliation["matched"] = (all(isinstance(n, (int, float)) for n in known_counts)
+    workload_started = raw.get("workload_started") is True
+    reconciliation["matched"] = ((all(isinstance(n, (int, float)) for n in known_counts)
         and len(set(known_counts)) == 1 and reconciliation.get("missing_telemetry_ids") == 0
         and reconciliation.get("missing_receipt_ids") == 0 and reconciliation.get("duplicate_telemetry_rows") == 0)
+        if workload_started else None)
     duration = _safe_number(raw.get("workload_duration_seconds"))
-    if raw.get("workload_started") is not True:
+    if not workload_started:
         duration = None
     return {"status": status, "profile_selected": bool(requested), "report_missing": False,
         "passed": raw.get("passed") is True and status == "passed",
-        "workload_started": raw.get("workload_started") is True,
+        "workload_started": workload_started,
         "workload_duration_seconds": duration, "failure_category": failure,
+        "upstream_local_regression_result": (raw.get("upstream_local_regression_result")
+            if raw.get("upstream_local_regression_result") in UPSTREAM_JOB_RESULTS else None),
+        "cloud_workload_started": (raw.get("cloud_workload_started")
+            if isinstance(raw.get("cloud_workload_started"), bool) else None),
         "failed_conditions": conditions, "scenario_a": scenarios["scenario_a"],
         "scenario_b": scenarios["scenario_b"], "scenario_c": scenarios["scenario_c"],
         "durable_reconciliation": reconciliation,
@@ -863,6 +872,8 @@ def main():
         "gateway_offline_recovery_status": sanitized_gateway_offline_recovery.get("status"),
         "gateway_offline_recovery_workload_duration_seconds": sanitized_gateway_offline_recovery.get("workload_duration_seconds"),
         "gateway_offline_recovery_failure_category": sanitized_gateway_offline_recovery.get("failure_category"),
+        "gateway_offline_recovery_upstream_local_regression_result": sanitized_gateway_offline_recovery.get("upstream_local_regression_result"),
+        "gateway_offline_recovery_cloud_workload_started": sanitized_gateway_offline_recovery.get("cloud_workload_started"),
         "gateway_offline_recovery_scenario_status": {key: sanitized_gateway_offline_recovery[key]["status"]
             for key in RECOVERY_SCENARIOS},
         "gateway_offline_recovery_durable_reconciliation": sanitized_gateway_offline_recovery.get("durable_reconciliation"),
@@ -1041,6 +1052,7 @@ def main():
         reconciliation = r.get("durable_reconciliation") or {}
         rows += ["", "## Phase 2.4.1 Gateway offline recovery",
             f"- Selected: {r.get('profile_selected')}; status: **{r.get('status')}**; workload started: {r.get('workload_started')}; actual workload duration: {r.get('workload_duration_seconds')} s",
+            f"- Upstream local regression / cloud workload started: {r.get('upstream_local_regression_result')} / {r.get('cloud_workload_started')}",
             f"- Sanitized failure category / fixed reasons: {r.get('failure_category')} / {', '.join(r.get('failed_conditions') or []) or 'none'}",
             f"- Scenario A/B/C: {r['scenario_a'].get('status')} / {r['scenario_b'].get('status')} / {r['scenario_c'].get('status')}",
             f"- Source / durable generated / acknowledged / telemetry / receipts: {reconciliation.get('independent_source_read_count')} / {reconciliation.get('durable_generated_count')} / {reconciliation.get('acknowledged_count')} / {reconciliation.get('persisted_telemetry_count')} / {reconciliation.get('persisted_receipt_count')}; reconciliation matched: {reconciliation.get('matched')}",

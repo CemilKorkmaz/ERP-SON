@@ -8,6 +8,7 @@ import re
 import shlex
 import stat
 import subprocess
+import textwrap
 import sys
 
 import certifi
@@ -286,3 +287,77 @@ def test_selected_blocked_recovery_is_not_measured_as_completed_and_category_is_
     assert recovery["failed_conditions"] == ["cloud_execution_disabled"]
     assert "do-not-print" not in data
     assert report["metrics"]["gateway_offline_recovery_workload_duration_seconds"] is None
+
+
+def test_cloud_workflow_regression_timeout_is_bounded_and_success_gates_cloud_job():
+    workflow = (ROOT / ".github/workflows/cloud-integration.yml").read_text()
+    local = re.search(r"(?ms)^  local-regression:\n(?P<body>.*?)(?=^  cloud-integration:)", workflow)
+    cloud = re.search(r"(?ms)^  cloud-integration:\n(?P<body>.*?)(?=^  offline-recovery-blocked-report:)", workflow)
+    assert local and cloud
+    local_timeout = re.search(r"(?m)^    timeout-minutes: (\d+)\s*$", local["body"])
+    cloud_timeout = re.search(r"(?m)^    timeout-minutes: (\d+)\s*$", cloud["body"])
+    assert local_timeout and int(local_timeout[1]) == 45
+    assert cloud_timeout and int(cloud_timeout[1]) == 45
+    assert "needs: local-regression" in cloud["body"]
+    assert "needs.local-regression.result == 'success'" in cloud["body"]
+    assert "pytest -q --tb=short" in local["body"]
+
+    blocked_step = re.search(
+        r"(?ms)^      - name: Write sanitized blocked Phase 2.4.1 report\n.*?^        run: \|\n(?P<body>(?:          .*\n)*?          PY\n)",
+        workflow,
+    )
+    assert blocked_step
+    script_lines = blocked_step["body"].splitlines()[1:-1]
+    script = textwrap.dedent("\n".join(line[10:] for line in script_lines))
+    report_path = ROOT / ".pytest-tmp-blocked-report.json"
+    env = {**os.environ,
+        "ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT": str(report_path),
+        "ERPSON_OFFLINE_RECOVERY_BLOCK_REASON": "local_regression_cancelled",
+        "ERPSON_LOCAL_REGRESSION_RESULT": "cancelled",
+    }
+    try:
+        generated = subprocess.run([sys.executable, "-c", script], cwd=ROOT, env=env,
+            capture_output=True, text=True, check=False)
+        assert generated.returncode == 0, generated.stderr
+        report = json.loads(report_path.read_text())
+        assert report["status"] == "blocked"
+        assert report["upstream_local_regression_result"] == "cancelled"
+        assert report["cloud_workload_started"] is False and report["workload_started"] is False
+        assert report["failure_category"] == "local_regression_cancelled"
+        assert report["workload_duration_seconds"] is None
+        assert all(value is None for value in report["metrics"].values())
+    finally:
+        report_path.unlink(missing_ok=True)
+        report_path.with_suffix(".md").unlink(missing_ok=True)
+
+
+def test_blocked_report_preserves_upstream_result_and_null_unexecuted_metrics(tmp_path):
+    blocked = tmp_path / "blocked.json"
+    blocked.write_text(json.dumps({
+        "status": "blocked", "passed": False, "failure_category": "local_regression_cancelled",
+        "failed_conditions": ["local_regression_cancelled"],
+        "upstream_local_regression_result": "cancelled", "cloud_workload_started": False,
+        "workload_started": False, "workload_duration_seconds": None,
+        "scenario_a": {"status": "blocked"}, "scenario_b": {"status": "blocked"},
+        "scenario_c": {"status": "blocked"},
+    }))
+    output = tmp_path / "blocked-report"
+    result = subprocess.run([sys.executable, str(ROOT / "scripts/cloud_integration_report.py"),
+        "--workflow-status", "failure", "--gateway-offline-recovery", str(blocked),
+        "--gateway-offline-recovery-requested", "--output-dir", str(output)],
+        cwd=ROOT, capture_output=True, text=True, check=False)
+    assert result.returncode == 1
+    report = json.loads((output / "cloud-integration-report.json").read_text())
+    recovery = report["gateway_offline_recovery"]
+    assert recovery["upstream_local_regression_result"] == "cancelled"
+    assert recovery["cloud_workload_started"] is False
+    assert recovery["failure_category"] == "local_regression_cancelled"
+    assert recovery["workload_duration_seconds"] is None
+    assert all(recovery[key]["status"] == "blocked" for key in ("scenario_a", "scenario_b", "scenario_c"))
+    assert recovery["durable_reconciliation"]["matched"] is None
+    assert all(value is None for key, value in recovery["durable_reconciliation"].items() if key != "matched")
+    metrics = report["metrics"]
+    assert metrics["gateway_offline_recovery_upstream_local_regression_result"] == "cancelled"
+    assert metrics["gateway_offline_recovery_cloud_workload_started"] is False
+    assert metrics["gateway_offline_recovery_workload_duration_seconds"] is None
+    assert metrics["selected_test_duration_seconds"] is None
