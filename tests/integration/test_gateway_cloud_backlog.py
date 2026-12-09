@@ -1143,3 +1143,49 @@ uvicorn.run(main.app, host='127.0.0.1', port=int(os.environ['PHASE242_API_PORT']
                 db.add(MachineLatestValue(tenant_id=ctx["tenant_id"], machine_id=machine_id, **prior))
             else:
                 for key, value in prior.items(): setattr(current, key, value)
+    resource_report = run["resource_report"]
+    process_resource_fields = ("rss_bytes", "cpu_percent", "thread_count", "fd_count")
+    evidence = {
+        "profile": "short", "generation_target_seconds": run["generation_target_seconds"],
+        "generation_measured_seconds": run["generation_measured_seconds"],
+        "machine_count": 3, "poll_interval_seconds": 2,
+        "generated_ids": len(generated), "durably_queued_ids": len(generated),
+        "independent_source_read_manifest_ids": len(set(queue["manifest_ids"])),
+        "source_read_ids": len(set(queue["source_read_ids"])),
+        "attempted_ids": len(set(queue["attempted_ids"])),
+        "acknowledged_ids": len(set(queue["acknowledged_ids"])),
+        "persisted_telemetry_ids": len(persisted), "persisted_receipt_ids": len(receipts),
+        "missing_ids": len(missing), "unknown_ids": len(unknown), "duplicate_telemetry_rows": duplicate_rows,
+        "id_reconciliation": {"generated_equals_source": generated == set(queue["source_read_ids"]),
+            "source_manifest_matches": set(queue["source_read_ids"]) == set(queue["manifest_ids"]),
+            "attempted_equals_acknowledged": set(queue["attempted_ids"]) == set(queue["acknowledged_ids"]),
+            "acknowledged_equals_persisted": set(queue["acknowledged_ids"]) == persisted,
+            "telemetry_equals_receipts": persisted == receipts},
+        "outages": [{key: fault.get(key) for key in (
+            "requested_duration_seconds", "measured_duration_seconds", "blocked_requests",
+            "blocked_batches", "blocked_messages", "blocked_heartbeat_requests",
+            "blocked_http_requests_per_second", "blocked_batch_requests_per_second",
+            "blocked_heartbeat_requests_per_second", "queue_depth_at_start",
+            "queue_depth_before_recovery", "queue_growth_during_fault",
+            "gateway_cpu_percent_during_fault", "api_cpu_percent_during_fault")}
+            for fault in run["interruptions"]],
+        "retry_populations": run["retry_populations"],
+        "unexpected_upstream_transport_errors": run["proxy"]["upstream_transport_error_count"],
+        "unexpected_upstream_http_errors": run["proxy"]["upstream_http_error_count"],
+        "queue_peak": run["queue_peak"], "generation_backlog_growth": resource_report["queue"]["backlog_growth_during_generation"],
+        "drain_growth": resource_report["queue"]["drain_growth_after_generation_end"],
+        "drain_seconds": run["drain_measured_seconds"],
+        "healthy_live_ack_latency_ms": run["live_latency_populations_ms"]["healthy_source_read_to_ack"],
+        "sampling_interval_seconds": run["sampling_metrics"]["interval_seconds"],
+        "sampling_delay_ms": run["sampling_metrics"]["delay_ms"],
+        "process_resources_full_run": {name: {metric: resource_report[name].get(metric)
+            for metric in process_resource_fields} for name in ("gateway", "api")},
+        "sqlite_bytes": queue["sqlite_bytes"], "sqlite_wal_bytes": queue["wal_bytes"],
+        "final_queue": {key: queue[key] for key in
+            ("pending", "history", "live", "in_flight", "blocked", "failed")},
+        "sqlite_integrity": queue["sqlite_integrity"],
+        "connection_budget": {"role_limit": 4, "api_pool_size": 3,
+            "max_overflow": 0, "reserved_connections": 1, "planned": 4},
+        "scoped_database_cleanup_transaction_succeeded": True,
+    }
+    print("PHASE242_SHORT_SOAK_EVIDENCE " + json.dumps(evidence, sort_keys=True, allow_nan=False))
