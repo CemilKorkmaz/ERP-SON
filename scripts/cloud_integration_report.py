@@ -248,6 +248,18 @@ def _safe_number(value):
     return value if isinstance(value, int) or math.isfinite(value) else None
 
 
+def _dict_or_empty(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _nonnegative_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _positive_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 def sanitize_metric_summary(raw):
     raw = raw if isinstance(raw, dict) else {}
     return {key: _safe_number(raw.get(key)) for key in BENCH_SUMMARY_KEYS}
@@ -637,6 +649,157 @@ def sanitize_connection_budget(path):
     return clean
 
 
+def _unavailable_soak_resource_report():
+    summary = {"count": 0, "p50": None, "p95": None, "p99": None,
+               "max": None, "end": None, "trend_per_hour": None}
+    def process_metrics():
+        metrics = {name: {"baseline": dict(summary), "warmup": dict(summary), "full_run": dict(summary)}
+                  for name in ("rss_bytes", "vms_bytes", "thread_count", "fd_count")}
+        metrics["cpu_percent"] = {"baseline": dict(summary), "warmup": dict(summary), "full_run": dict(summary)}
+        return metrics
+    return {"available": False, "availability_reason": "workload_not_started_or_metrics_unavailable",
+        "gateway": {"availability": False, "sample_count": 0, **process_metrics()},
+        "api": {"availability": False, "sample_count": 0, **process_metrics()},
+        "queue": {"availability": {"backlog_growth_during_generation": False,
+            "drain_growth_after_generation_end": False, "post_drain_growth": False},
+            "backlog_growth_during_generation": None, "drain_growth_after_generation_end": None,
+            "post_drain_growth": None},
+        "sampling": {"availability": False, "sample_count": 0}}
+
+
+def sanitize_gateway_soak(raw, requested=False):
+    if not isinstance(raw, dict):
+        return {"status": "report missing" if requested else "not selected",
+                "profile_selected": bool(requested), "passed": False if requested else None,
+                "generation_measured_seconds": None, "failure_category": "report_missing" if requested else None,
+                "failed_conditions": ["soak_report_missing"] if requested else [],
+                "cleanup_succeeded": None, "resource_report": _unavailable_soak_resource_report(),
+                "resource_report_available": False}
+    strings = {"test", "profile", "status", "failure_category"}
+    booleans = {"passed", "workload_started", "source_reads_continue_during_fault",
+                "snapshot_ordering_verified", "secret_free", "resource_report_available",
+                "gateway_process_terminated_by_harness"}
+    numbers = {"generation_target_seconds", "generation_measured_seconds", "machine_count",
+        "poll_interval_seconds", "drain_measured_seconds", "bounded_drain_seconds",
+        "source_read_ids_count", "independent_manifest_ids_count", "durably_queued_ids_count", "generated_ids_count",
+        "attempted_ids_count", "acknowledged_ids_count", "sqlite_deleted_ids_count", "persisted_telemetry_ids_count",
+        "persisted_receipt_ids_count", "missing_ids_count", "unknown_ids_count", "duplicate_rows",
+        "source_read_manifest_mismatch_count", "machine_snapshot_count", "generated_machine_latest_ids_count",
+        "database_health_rows_count", "duration_seconds", "sqlite_bytes", "sqlite_wal_bytes",
+        "missing_receipt_ids_count", "unknown_receipt_ids_count", "missing_attempted_ids_count",
+        "unknown_attempted_ids_count", "missing_acknowledged_ids_count", "unknown_acknowledged_ids_count",
+        "unresolved_queue_ids_count", "sampling_interval_seconds"}
+    clean = {"profile_selected": bool(requested), "failed_conditions": []}
+    safe_failures = {"cloud_soak_preflight_blocked", "unsupported_soak_profile",
+        "protected_cloud_scope_blocked", "gateway_soak_feature_gate_blocked",
+        "opcua_owner_authorization_missing", "cloud_credentials_missing",
+        "connection_budget_profile_mismatch", "connection_budget_preflight_blocked", "server_settlement_unconfirmed",
+        "source_manifest_enqueue_reconciliation_failed", "unexpected_transport_failure_observed",
+        "healthy_recovery_window_not_observed_before_next_fault",
+        "final_healthy_recovery_window_not_observed", "fault_window_exceeded_generation_boundary",
+        "generation_window_short", "gateway_attempt_ack_id_reconciliation_failed",
+        "database_telemetry_receipt_reconciliation_failed", "database_missing_or_unknown_ids",
+        "durable_queue_id_settlement_mismatch", "strict_final_queue_categories_not_empty_or_unavailable",
+        "sqlite_integrity_failed", "gateway_shutdown_not_graceful", "gateway_process_forced_termination",
+        "polling_or_live_recovery_not_proven", "latest_snapshot_ordering_not_verified",
+        "required_resource_measurement_unavailable", "fault_measurement_not_observed",
+        "minimum_generation_cardinality_not_met", "scoped_cleanup_failed",
+        "preflight_or_environment_blocked", "main_branch_only", "cloud_environment_disabled",
+        "local_regression_cancelled", "local_regression_skipped", "local_regression_failed",
+        "approval_or_cloud_job_cancelled", "approval_or_cloud_job_failed_before_runner",
+        "protected_cloud_job_skipped",
+        "preflight_blocked", "RuntimeError", "TimeoutError", "OSError", "OperationalError",
+        "InterfaceError", "other"}
+    for key in strings:
+        if not isinstance(raw.get(key), str): continue
+        value = raw[key]
+        if key == "profile": value = value if value in {"short", "long"} else "other"
+        elif key == "status": value = value if value in {"passed", "failed", "blocked", "running"} else "other"
+        elif key == "failure_category": value = value if value in safe_failures else "other"
+        elif key == "test": value = "phase242_gateway_soak"
+        if len(value) <= 128: clean[key] = value
+    for key in booleans:
+        if isinstance(raw.get(key), bool): clean[key] = raw[key]
+    for key in numbers:
+        value = _safe_number(raw.get(key))
+        if value is not None: clean[key] = value
+    failures = raw.get("failed_conditions")
+    if isinstance(failures, list):
+        clean["failed_conditions"] = [x if isinstance(x, str) and x in safe_failures else "other"
+                                       for x in failures[:30]]
+        if raw.get("status") == "passed" and len(failures) != len(clean["failed_conditions"]):
+            clean["failed_conditions"].append("other")
+    else:
+        clean["failed_conditions"] = ["other"] if raw.get("status") == "passed" else []
+    for key in ("cleanup_attempted", "cleanup_succeeded"):
+        clean[key] = raw.get(key) if isinstance(raw.get(key), bool) else None
+    queue = raw.get("final_queue")
+    queue_keys = ("pending", "history_pending", "live_pending", "in_flight", "blocked_pending", "failed")
+    clean["final_queue"] = {key: _safe_number(queue.get(key)) if isinstance(queue, dict) else None for key in queue_keys}
+    clean["sqlite_integrity"] = raw.get("sqlite_integrity") if raw.get("sqlite_integrity") in {"ok", "failed"} else None
+    for key in ("settlement", "queue_id_reconciliation", "runtime_connection_budget", "resource_report",
+                "retry_populations", "proxy", "resource_targets", "resource_samples", "queue_peak",
+                "http_metrics", "opcua_metrics", "scheduling_metrics", "sampling_metrics", "gateway_timing_aggregates",
+                "post_drain_queue_observation", "live_latency_populations_ms", "queue_initial",
+                "gateway_shutdown"):
+        value = raw.get(key)
+        if key == "resource_samples" and isinstance(value, list) and len(value) <= 800:
+            clean[key] = [{k: item.get(k) for k in ("elapsed_seconds", "phase", "queue_depth", "gateway", "api")
+                           if k in item} for item in value if isinstance(item, dict)]
+        elif isinstance(value, dict) and key in {"settlement", "queue_id_reconciliation", "runtime_connection_budget",
+                "resource_report", "retry_populations", "proxy", "resource_targets", "queue_peak",
+                "http_metrics", "opcua_metrics", "scheduling_metrics", "sampling_metrics", "gateway_timing_aggregates",
+                "post_drain_queue_observation", "live_latency_populations_ms", "queue_initial",
+                "gateway_shutdown"}:
+            clean[key] = _sanitize_numeric_tree(value)
+    sampling = raw.get("sampling_metrics")
+    if isinstance(sampling, dict):
+        counts = sampling.get("source_read_count_by_machine")
+        clean["sampling_metrics"] = {key: _sanitize_numeric_tree(sampling.get(key)) for key in (
+            "available", "machine_count", "interval_seconds", "delay_ms", "clock_anomaly_count",
+            "reference_delay_p95_ms", "reference_is_acceptance_gate") if key in sampling}
+        if isinstance(counts, dict) and len(counts) <= 3:
+            clean["sampling_metrics"]["source_read_count_by_machine"] = {
+                f"machine_{index+1}": _safe_number(value) for index, value in enumerate(counts.values())}
+    if not isinstance(clean.get("resource_report"), dict):
+        clean["resource_report"] = _unavailable_soak_resource_report()
+    plan = raw.get("interruption_plan")
+    if isinstance(plan, list) and len(plan) <= 10:
+        clean["interruption_plan"] = [{k: _safe_number(item.get(k)) for k in
+            ("scheduled_generation_second", "requested_duration_seconds") if k in item}
+            for item in plan if isinstance(item, dict)]
+    for key in ("interruptions", "recovery_proofs"):
+        values = raw.get(key)
+        if isinstance(values, list) and len(values) <= 10:
+            allowed = {"index", "requested_start_seconds", "requested_duration_seconds", "started_elapsed_seconds",
+                "first_blocked_request_seconds", "blocked_requests", "blocked_batches",
+                "blocked_heartbeat_requests", "blocked_other_requests", "blocked_messages",
+                "blocked_http_requests_per_second", "blocked_batch_requests_per_second",
+                "blocked_heartbeat_requests_per_second", "gateway_cpu_percent_during_fault",
+                "api_cpu_percent_during_fault",
+                "ended_elapsed_seconds", "measured_duration_seconds", "queue_depth_at_start",
+                "queue_depth_before_recovery", "queue_growth_during_fault",
+                "healthy_window_target_seconds", "healthy_window_observed_seconds", "recovery_observed",
+                "recovery_latency_seconds", "successful_live_response_count"}
+            clean[key] = [{k: (_sanitize_numeric_tree(item.get(k))
+                    if k in {"gateway_cpu_percent_during_fault", "api_cpu_percent_during_fault"}
+                    else item.get(k) if k == "recovery_observed" else _safe_number(item.get(k)))
+                for k in allowed if k in item and (k != "recovery_observed" or isinstance(item.get(k), bool))}
+                for item in values if isinstance(item, dict)]
+    return clean
+
+
+def _sanitize_numeric_tree(value, depth=0):
+    if depth > 6: return None
+    if isinstance(value, dict):
+        return {str(k)[:64]: _sanitize_numeric_tree(v, depth+1) for k, v in list(value.items())[:100]
+                if isinstance(k, str) and k.replace("_", "").isalnum()}
+    if isinstance(value, list): return [_sanitize_numeric_tree(v, depth+1) for v in value[:800]]
+    if isinstance(value, bool) or value is None or isinstance(value, (int, float, str)):
+        return value if not isinstance(value, str) or len(value) <= 128 else None
+    return None
+
+
 def load(path):
     if not path or not Path(path).is_file():
         return None
@@ -707,6 +870,8 @@ def main():
     parser.add_argument("--gateway-backlog-requested", action="store_true")
     parser.add_argument("--gateway-offline-recovery")
     parser.add_argument("--gateway-offline-recovery-requested", action="store_true")
+    parser.add_argument("--gateway-soak")
+    parser.add_argument("--gateway-soak-requested", action="store_true")
     parser.add_argument("--benchmark-requested", action="store_true")
     parser.add_argument("--burst-diagnostic-requested", action="store_true")
     parser.add_argument("--auth-requested", action="store_true")
@@ -720,8 +885,8 @@ def main():
     args = parser.parse_args()
     if args.burst_diagnostic_requested and (args.benchmark_requested or args.opcua_e2e_requested):
         parser.error("The burst-only diagnostic cannot share a run with full benchmark or OPC UA fixture writes.")
-    benchmark, auth, browser, opcua_e2e, gateway_backlog, gateway_offline_recovery = (load(args.benchmark), load(args.auth),
-        load(args.browser), load(args.opcua_e2e), load(args.gateway_backlog), load(args.gateway_offline_recovery))
+    benchmark, auth, browser, opcua_e2e, gateway_backlog, gateway_offline_recovery, gateway_soak = (load(args.benchmark), load(args.auth),
+        load(args.browser), load(args.opcua_e2e), load(args.gateway_backlog), load(args.gateway_offline_recovery), load(args.gateway_soak))
     sanitized_benchmark = sanitize_benchmark(benchmark)
     api_database_diagnostics = sanitize_api_database_diagnostics(args.api_diagnostics)
     connection_budget = sanitize_connection_budget(args.connection_budget)
@@ -731,6 +896,8 @@ def main():
     sanitized_gateway_backlog = sanitize_gateway_backlog(gateway_backlog)
     sanitized_gateway_offline_recovery = sanitize_gateway_offline_recovery(
         gateway_offline_recovery, requested=args.gateway_offline_recovery_requested)
+    sanitized_gateway_soak = sanitize_gateway_soak(gateway_soak,
+        requested=args.gateway_soak_requested)
     if opcua_e2e is not None:
         sanitized_e2e["shutdown_stages"] = sanitize_shutdown_stages(opcua_e2e.get("shutdown_stages"))
         failure_stage = opcua_e2e.get("shutdown_failure_stage")
@@ -744,6 +911,106 @@ def main():
     gateway_backlog_tested = bool(gateway_backlog) and gateway_backlog.get("status") not in {"report missing", "not selected"}
     gateway_offline_recovery_tested = gateway_offline_recovery is not None
     recovery_reconciliation = sanitized_gateway_offline_recovery.get("durable_reconciliation") or {}
+    gateway_soak_tested = gateway_soak is not None
+    soak_counts = ("source_read_ids_count", "independent_manifest_ids_count", "durably_queued_ids_count",
+        "attempted_ids_count",
+        "acknowledged_ids_count", "sqlite_deleted_ids_count", "persisted_telemetry_ids_count",
+        "persisted_receipt_ids_count")
+    soak_generated = sanitized_gateway_soak.get("generated_ids_count")
+    soak_interruptions = sanitized_gateway_soak.get("interruptions", [])
+    soak_recoveries = sanitized_gateway_soak.get("recovery_proofs", [])
+    soak_resources = _dict_or_empty(sanitized_gateway_soak.get("resource_report"))
+    soak_resource_queue = _dict_or_empty(soak_resources.get("queue"))
+    soak_resource_queue_availability = _dict_or_empty(soak_resource_queue.get("availability"))
+    soak_sampling = _dict_or_empty(sanitized_gateway_soak.get("sampling_metrics"))
+    soak_sampling_intervals = _dict_or_empty(soak_sampling.get("interval_seconds"))
+    soak_sampling_delays = _dict_or_empty(soak_sampling.get("delay_ms"))
+    soak_latency = _dict_or_empty(sanitized_gateway_soak.get("live_latency_populations_ms"))
+    soak_healthy_latency = _dict_or_empty(soak_latency.get("healthy_source_read_to_ack"))
+    soak_fault_latency = _dict_or_empty(soak_latency.get("interruption_origin_source_read_to_ack"))
+    soak_queue_reconciliation = _dict_or_empty(sanitized_gateway_soak.get("queue_id_reconciliation"))
+    soak_retry_populations = _dict_or_empty(sanitized_gateway_soak.get("retry_populations"))
+    soak_retry_request_populations = _dict_or_empty(soak_retry_populations.get("request_count_by_population"))
+    soak_proxy = _dict_or_empty(sanitized_gateway_soak.get("proxy"))
+    soak_settlement = _dict_or_empty(sanitized_gateway_soak.get("settlement"))
+    soak_shutdown = _dict_or_empty(sanitized_gateway_soak.get("gateway_shutdown"))
+    soak_http_metrics = _dict_or_empty(sanitized_gateway_soak.get("http_metrics"))
+    soak_http_latency = _dict_or_empty(soak_http_metrics.get("response_latency_ms"))
+    soak_timing = _dict_or_empty(sanitized_gateway_soak.get("gateway_timing_aggregates"))
+    soak_final_queue = _dict_or_empty(sanitized_gateway_soak.get("final_queue"))
+    soak_acceptance_passed = (gateway_soak_tested
+        and sanitized_gateway_soak.get("status") == "passed"
+        and sanitized_gateway_soak.get("passed") is True
+        and sanitized_gateway_soak.get("failure_category") is None
+        and sanitized_gateway_soak.get("profile") == "long"
+        and sanitized_gateway_soak.get("workload_started") is True
+        and (_safe_number(sanitized_gateway_soak.get("generation_measured_seconds")) or 0) >= 3528
+        and sanitized_gateway_soak.get("cleanup_attempted") is True
+        and sanitized_gateway_soak.get("cleanup_succeeded") is True
+        and not sanitized_gateway_soak.get("failed_conditions")
+        and isinstance(soak_generated, int) and not isinstance(soak_generated, bool) and soak_generated > 0
+        and all(sanitized_gateway_soak.get(key) == soak_generated for key in soak_counts)
+        and all(sanitized_gateway_soak.get(key) == 0 for key in (
+            "missing_ids_count", "unknown_ids_count", "duplicate_rows", "missing_receipt_ids_count",
+            "unknown_receipt_ids_count", "missing_attempted_ids_count", "unknown_attempted_ids_count",
+            "missing_acknowledged_ids_count", "unknown_acknowledged_ids_count", "unresolved_queue_ids_count",
+            "source_read_manifest_mismatch_count"))
+        and all(soak_queue_reconciliation.get(key) is True for key in (
+            "generated_equals_source", "independent_manifest_matches_source", "attempted_equals_acknowledged",
+            "acked_equals_persisted", "telemetry_equals_receipts"))
+        and soak_settlement.get("settled") is True
+        and sanitized_gateway_soak.get("snapshot_ordering_verified") is True
+        and sanitized_gateway_soak.get("sqlite_integrity") == "ok"
+        and sanitized_gateway_soak.get("sqlite_bytes") is not None
+        and sanitized_gateway_soak.get("sqlite_wal_bytes") is not None
+        and all(_safe_number(soak_final_queue.get(key)) == 0
+                for key in ("pending", "history_pending", "live_pending", "in_flight", "blocked_pending", "failed"))
+        and sanitized_gateway_soak.get("source_reads_continue_during_fault") is True
+        and soak_shutdown.get("graceful") is True
+        and sanitized_gateway_soak.get("gateway_process_terminated_by_harness") is False
+        and len(soak_interruptions) == 3 and len(soak_recoveries) == 3
+        and all(item.get("requested_duration_seconds") == target
+                and (_safe_number(item.get("blocked_requests")) or 0) > 0
+                and (_safe_number(item.get("blocked_batches")) or 0) > 0
+                and (_safe_number(item.get("blocked_messages")) or 0) > 0
+                and (_safe_number(item.get("measured_duration_seconds")) or 0) >= target
+                and _safe_number(item.get("queue_depth_at_start")) is not None
+                and _safe_number(item.get("queue_depth_before_recovery")) is not None
+                and _safe_number(item.get("queue_growth_during_fault")) is not None
+                and (_safe_number(item.get("blocked_http_requests_per_second")) or 0) > 0
+                and (_safe_number(item.get("blocked_batch_requests_per_second")) or 0) > 0
+                and _safe_number(item.get("blocked_heartbeat_requests_per_second")) is not None
+                for item, target in zip(soak_interruptions, (30, 120, 300)))
+        and all(item.get("recovery_observed") is True
+                and (_safe_number(item.get("healthy_window_observed_seconds")) or 0) >= 30
+                for item in soak_recoveries)
+        and sanitized_gateway_soak.get("resource_report_available") is True
+        and _dict_or_empty(soak_resources.get("gateway")).get("availability") is True
+        and _dict_or_empty(soak_resources.get("api")).get("availability") is True
+        and all(soak_resource_queue_availability.get(key) is True
+                for key in ("backlog_growth_during_generation", "drain_growth_after_generation_end", "post_drain_growth"))
+        and all(_safe_number(soak_resource_queue.get(key)) is not None
+                for key in ("backlog_growth_during_generation", "drain_growth_after_generation_end"))
+        and _safe_number(soak_resource_queue.get("post_drain_growth")) == 0
+        and soak_sampling.get("available") is True and soak_sampling.get("machine_count") == 3
+        and _safe_number(soak_sampling.get("clock_anomaly_count")) == 0
+        and _safe_number(soak_sampling_intervals.get("p95")) is not None
+        and _safe_number(soak_sampling_delays.get("p95")) is not None
+        and _positive_int(soak_http_latency.get("count"))
+        and _safe_number(soak_timing.get("clock_or_stamp_anomaly_count")) == 0
+        and soak_latency.get("populations_are_disjoint") is True
+        and _positive_int(soak_healthy_latency.get("count"))
+        and _positive_int(soak_fault_latency.get("count"))
+        and all(_nonnegative_int(soak_retry_populations.get(key)) for key in (
+            "retry_message_attempt_events", "unique_messages_retried", "attempted_message_ids",
+            "http_batch_request_count", "healthy_forwarded_batch_count",
+            "http_request_count_including_heartbeat", "heartbeat_request_count",
+            "fault_http_response_count", "fault_batch_attempt_count", "fault_heartbeat_request_count",
+            "fault_other_request_count", "fault_message_attempt_count"))
+        and _nonnegative_int(soak_retry_request_populations.get("batch"))
+        and _nonnegative_int(soak_retry_request_populations.get("heartbeat"))
+        and _safe_number(soak_proxy.get("upstream_transport_error_count")) == 0
+        and _safe_number(soak_proxy.get("upstream_http_error_count")) == 0)
     recovery_acceptance_passed = (gateway_offline_recovery_tested
         and sanitized_gateway_offline_recovery.get("status") == "passed"
         and sanitized_gateway_offline_recovery.get("passed") is True
@@ -777,13 +1044,16 @@ def main():
         not args.opcua_e2e_requested or (e2e_tested and opcua_e2e.get("e2e_passed", opcua_e2e.get("passed")) is True
             and opcua_e2e.get("message_id_integrity") is True and opcua_e2e.get("cleanup_succeeded") is True)) and (
         not args.gateway_backlog_requested or (gateway_backlog_tested and gateway_backlog.get("passed") is True)) and (
-        not args.gateway_offline_recovery_requested or recovery_acceptance_passed)
+        not args.gateway_offline_recovery_requested or recovery_acceptance_passed) and (
+        not args.gateway_soak_requested or soak_acceptance_passed)
     generated = (int(benchmark_report.get("total_generated_including_burst") or 0) if run_tested else
                  (int(sanitized_benchmark.get("total_generated_including_burst") or 0) if diagnostic_tested else
-                  (int(opcua_e2e.get("total_generated_messages", 0)) if e2e_tested else None)))
+                  (int(opcua_e2e.get("total_generated_messages", 0)) if e2e_tested else
+                   (int(sanitized_gateway_soak.get("generated_ids_count", 0)) if args.gateway_soak_requested else None))))
     recorded = (int(benchmark_report.get("inserted") or 0) if run_tested else
                 (int(sanitized_benchmark.get("persisted_telemetry_ids_count") or 0) if diagnostic_tested else
-                 (int(opcua_e2e.get("unique_telemetry_ids", 0)) if e2e_tested else None)))
+                 (int(opcua_e2e.get("unique_telemetry_ids", 0)) if e2e_tested else
+                  (int(sanitized_gateway_soak.get("persisted_telemetry_ids_count", 0)) if args.gateway_soak_requested else None))))
     preflight_passed = bool(args.preflight_passed_file and Path(args.preflight_passed_file).is_file())
     failed_tests = []
     if args.workflow_status != "success" and not preflight_passed:
@@ -804,6 +1074,10 @@ def main():
         failed_tests.append("gateway_offline_recovery_report_missing")
     if args.gateway_offline_recovery_requested and gateway_offline_recovery_tested and not recovery_acceptance_passed:
         failed_tests.append("gateway_offline_recovery")
+    if args.gateway_soak_requested and not gateway_soak_tested:
+        failed_tests.append("gateway_soak_report_missing")
+    if args.gateway_soak_requested and gateway_soak_tested and not soak_acceptance_passed:
+        failed_tests.append("gateway_soak_acceptance")
     if e2e_tested and not (opcua_e2e.get("e2e_passed", opcua_e2e.get("passed"))
                            and opcua_e2e.get("message_id_integrity")):
         failed_tests.append("opcua_gateway_e2e")
@@ -828,10 +1102,12 @@ def main():
     if browser_tested and not browser.get("passed"): failed_tests.append("playwright_browser_smoke")
     recovery_duration_object = ({"duration_seconds": sanitized_gateway_offline_recovery.get("workload_duration_seconds")}
         if gateway_offline_recovery_tested and sanitized_gateway_offline_recovery.get("workload_duration_seconds") is not None else None)
+    soak_duration_object = ({"duration_seconds": sanitized_gateway_soak.get("generation_measured_seconds")}
+        if gateway_soak_tested and sanitized_gateway_soak.get("generation_measured_seconds") is not None else None)
     durations = [float(item.get("duration_seconds", 0)) for item in
         (benchmark_report if run_tested else sanitized_benchmark if diagnostic_tested else None,
          auth, browser, opcua_e2e, gateway_backlog if gateway_backlog_tested else None,
-         recovery_duration_object) if isinstance(item, dict)]
+         recovery_duration_object, soak_duration_object) if isinstance(item, dict)]
     ack = benchmark_report.get("api_ack_ms", {}) if run_tested else {}
     e2e_ack = sanitized_e2e if e2e_tested else {}
     workflow_elapsed = None
@@ -878,6 +1154,22 @@ def main():
             for key in RECOVERY_SCENARIOS},
         "gateway_offline_recovery_durable_reconciliation": sanitized_gateway_offline_recovery.get("durable_reconciliation"),
         "gateway_offline_recovery_cleanup_succeeded": sanitized_gateway_offline_recovery.get("cleanup_succeeded"),
+        "gateway_soak_selected": args.gateway_soak_requested,
+        "gateway_soak_status": sanitized_gateway_soak.get("status"),
+        "gateway_soak_profile": sanitized_gateway_soak.get("profile"),
+        "gateway_soak_generation_seconds": sanitized_gateway_soak.get("generation_measured_seconds"),
+        "gateway_soak_fault_count": len(sanitized_gateway_soak.get("interruptions", [])),
+        "gateway_soak_cleanup_succeeded": sanitized_gateway_soak.get("cleanup_succeeded"),
+        "gateway_soak_resource_report": sanitized_gateway_soak.get("resource_report"),
+        "gateway_soak_final_queue": sanitized_gateway_soak.get("final_queue"),
+        "gateway_soak_retry_populations": sanitized_gateway_soak.get("retry_populations"),
+        "gateway_soak_latency_populations": sanitized_gateway_soak.get("live_latency_populations_ms"),
+        "gateway_soak_sampling_interval_p95_seconds": sanitized_gateway_soak.get("sampling_metrics", {}).get("interval_seconds", {}).get("p95"),
+        "gateway_soak_sampling_delay_p95_ms": sanitized_gateway_soak.get("sampling_metrics", {}).get("delay_ms", {}).get("p95"),
+        "gateway_soak_sqlite_deleted_ids_count": sanitized_gateway_soak.get("sqlite_deleted_ids_count"),
+        "gateway_soak_durably_queued_ids_count": sanitized_gateway_soak.get("durably_queued_ids_count"),
+        "gateway_soak_unexpected_transport_errors": sanitized_gateway_soak.get("proxy", {}).get("upstream_transport_error_count"),
+        "gateway_soak_unexpected_upstream_http_errors": sanitized_gateway_soak.get("proxy", {}).get("upstream_http_error_count"),
         "gateway_backlog_test_duration_seconds": gateway_backlog.get("duration_seconds") if gateway_backlog_tested else None,
         "gateway_backlog_historical_acknowledged": gateway_backlog.get("historical_acknowledged") if gateway_backlog_tested else None,
         "gateway_backlog_live_acknowledged": gateway_backlog.get("live_acknowledged") if gateway_backlog_tested else None,
@@ -993,7 +1285,7 @@ def main():
         not_measured[1] = ("Real Gateway backlog workload ran; this does not prove Supavisor routing/behavior unless independently verified"
                             if sanitized_gateway_backlog.get("real_supabase_execution") else
                             "Real Supabase Gateway backlog workload not run; only local/disposable PostgreSQL evidence exists")
-    if args.gateway_offline_recovery_requested:
+    if args.gateway_offline_recovery_requested or args.gateway_soak_requested:
         not_measured = [item for item in not_measured
             if item != "Gateway SQLite queue restart/recovery and connection-interruption backlog drain"]
     summary = {
@@ -1015,6 +1307,7 @@ def main():
         "gateway_backlog_e2e": sanitized_gateway_backlog if gateway_backlog_tested else
             {"status": "report missing" if args.gateway_backlog_requested else "not selected"},
         "gateway_offline_recovery": sanitized_gateway_offline_recovery,
+        "gateway_long_running_soak": sanitized_gateway_soak,
         "metrics": summary_metrics,
         "queue_counts": {"starting": e2e_ack.get("gateway_sqlite_queue_start") if e2e_tested else None,
                          "ending": e2e_ack.get("gateway_sqlite_queue_end") if e2e_tested else None,
@@ -1059,6 +1352,31 @@ def main():
             f"- Missing telemetry/receipt / unknown persisted / duplicate telemetry: {reconciliation.get('missing_telemetry_ids')} / {reconciliation.get('missing_receipt_ids')} / {reconciliation.get('unknown_persisted_ids')} / {reconciliation.get('duplicate_telemetry_rows')}",
             f"- Final queues empty / SQLite integrity: {r.get('queue_empty')} / {r.get('sqlite_integrity')}",
             f"- Scoped cleanup attempted / succeeded: {r.get('cleanup_attempted')} / {r.get('cleanup_succeeded')}"]
+    if args.gateway_soak_requested:
+        r = sanitized_gateway_soak
+        faults = r.get("interruptions", [])
+        fault_rates = [f"#{i+1}: total {item.get('blocked_http_requests_per_second')} / batch {item.get('blocked_batch_requests_per_second')} / heartbeat {item.get('blocked_heartbeat_requests_per_second')} req/s"
+            for i, item in enumerate(faults)]
+        fault_cpu = [f"#{i+1}: Gateway p95 {(item.get('gateway_cpu_percent_during_fault') or {}).get('p95')}% / API p95 {(item.get('api_cpu_percent_during_fault') or {}).get('p95')}%"
+            for i, item in enumerate(faults)]
+        latency = r.get("live_latency_populations_ms") or {}
+        healthy_latency = latency.get("healthy_source_read_to_ack") or {}
+        sampling = r.get("sampling_metrics") or {}
+        sampling_interval = sampling.get("interval_seconds") or {}
+        sampling_delay = sampling.get("delay_ms") or {}
+        rows += ["", "## Phase 2.4.2 Gateway one-hour soak",
+            f"- Status / profile / measured generation: **{r.get('status')}** / {r.get('profile')} / {r.get('generation_measured_seconds')} s",
+            f"- Fault windows / measured healthy recoveries: {len(faults)} / {sum(x.get('recovery_observed') is True for x in r.get('recovery_proofs', []))}",
+            f"- Generated / durably queued / source manifest / attempted / ACKed / telemetry / receipts: {r.get('generated_ids_count')} / {r.get('durably_queued_ids_count')} / {r.get('independent_manifest_ids_count')} / {r.get('attempted_ids_count')} / {r.get('acknowledged_ids_count')} / {r.get('persisted_telemetry_ids_count')} / {r.get('persisted_receipt_ids_count')}",
+            f"- Healthy live source-to-ACK p50/p95/max ms: {healthy_latency.get('p50')} / {healthy_latency.get('p95')} / {healthy_latency.get('max')}",
+            f"- Fault-window actual HTTP request rates: {'; '.join(fault_rates) or 'not measured'}",
+            f"- Fault-window Gateway/API CPU utilization p95: {'; '.join(fault_cpu) or 'not measured'}",
+            f"- Retry populations: {r.get('retry_populations')}; unexpected upstream transport/HTTP errors: {r.get('proxy', {}).get('upstream_transport_error_count')} / {r.get('proxy', {}).get('upstream_http_error_count')}",
+            f"- Sampling interval/delay p95: {sampling_interval.get('p95')} s / {sampling_delay.get('p95')} ms",
+            f"- Strict final numeric queue / SQLite integrity / DB+WAL bytes: {r.get('final_queue')} / {r.get('sqlite_integrity')} / {r.get('sqlite_bytes')} + {r.get('sqlite_wal_bytes')}",
+            f"- Drain seconds / scoped cleanup attempted / succeeded: {r.get('drain_measured_seconds')} / {r.get('cleanup_attempted')} / {r.get('cleanup_succeeded')}",
+            f"- Connection budget: {r.get('runtime_connection_budget')}",
+            "- Resource samples report Gateway and API separately; backlog growth, bounded drain, and post-drain growth are distinct. RSS movement alone is not called a leak."]
     if run_tested:
         rows += [
             f"- Duration: {b.get('duration_seconds', 'n/a')} s",

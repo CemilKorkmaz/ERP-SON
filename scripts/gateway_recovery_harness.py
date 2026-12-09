@@ -34,9 +34,24 @@ class GatewayFaultProxy:
         self.blocked = False
         self.drop_next_ack = False
         self.blocked_request_count = 0
+        self.blocked_batch_count = 0
+        self.blocked_heartbeat_count = 0
+        self.blocked_other_count = 0
+        self.blocked_message_count = 0
+        self.total_blocked_request_count = 0
+        self.total_blocked_batch_count = 0
+        self.total_blocked_heartbeat_count = 0
+        self.total_blocked_other_count = 0
+        self.total_blocked_message_count = 0
         self.first_blocked_request_at: float | None = None
         self.dropped_ack_count = 0
         self.forwarded_request_count = 0
+        self.request_count = 0
+        self.heartbeat_request_count = 0
+        self.request_count_by_population = {"batch": 0, "heartbeat": 0, "other": 0, "fault_response": 0}
+        self.successful_live_response_count = 0
+        self.successful_live_response_monotonic: float | None = None
+        self.response_observations: list[dict] = []
         self.upstream_transport_error_count = 0
         self.upstream_http_error_count = 0
         self.observed_ids: list[list[str]] = []
@@ -47,6 +62,14 @@ class GatewayFaultProxy:
         self._port: int | None = None
         self._client: httpx.AsyncClient | None = None
 
+    def reset_fault_window(self) -> None:
+        self.blocked_request_count = 0
+        self.blocked_batch_count = 0
+        self.blocked_heartbeat_count = 0
+        self.blocked_other_count = 0
+        self.blocked_message_count = 0
+        self.first_blocked_request_at = None
+
     @property
     def url(self) -> str:
         if self._port is None:
@@ -54,6 +77,7 @@ class GatewayFaultProxy:
         return f"http://127.0.0.1:{self._port}"
 
     async def __call__(self, scope, receive, send) -> None:
+        request_started = time.monotonic()
         if scope["type"] == "lifespan":
             while True:
                 message = await receive()
@@ -74,16 +98,43 @@ class GatewayFaultProxy:
                 break
         path = scope.get("path", "/")
         is_ingest = path == "/api/telemetry/ingest/batch"
+        is_heartbeat = path == "/api/gateway/heartbeat"
+        self.request_count += 1
+        self.request_count_by_population["batch" if is_ingest else "heartbeat" if is_heartbeat else "other"] += 1
+        self.heartbeat_request_count += int(is_heartbeat)
         if self.blocked:
             self.blocked_request_count += 1
+            self.total_blocked_request_count += 1
+            self.request_count_by_population["fault_response"] += 1
             if self.first_blocked_request_at is None:
-                self.first_blocked_request_at = time.time()
+                self.first_blocked_request_at = time.monotonic()
+            request_ids = []
+            if is_heartbeat:
+                self.blocked_heartbeat_count += 1
+                self.total_blocked_heartbeat_count += 1
+            elif not is_ingest:
+                self.blocked_other_count += 1
+                self.total_blocked_other_count += 1
+            if is_ingest:
+                try:
+                    body_json = json.loads(body)
+                    request_ids = [str(row.get("message_id")) for row in body_json.get("messages", [])
+                                   if isinstance(row, dict) and row.get("message_id")]
+                except (ValueError, TypeError, AttributeError):
+                    pass
+                self.blocked_batch_count += 1
+                self.blocked_message_count += len(request_ids)
+                self.total_blocked_batch_count += 1
+                self.total_blocked_message_count += len(request_ids)
             payload = json.dumps({"detail": "runner-local transport interruption"}, separators=(",", ":")).encode()
             await send({"type": "http.response.start", "status": 503,
                         "headers": [(b"content-type", b"application/json"),
                                     (b"content-length", str(len(payload)).encode()),
                                     (b"connection", b"close")]})
             await send({"type": "http.response.body", "body": payload})
+            self.response_observations.append({"path": "batch" if is_ingest else "heartbeat" if is_heartbeat else "other",
+                "status": 503, "message_count": len(request_ids),
+                "latency_ms": (time.monotonic()-request_started)*1000, "monotonic": time.monotonic()})
             return
         request_ids: list[str] = []
         if is_ingest:
@@ -112,12 +163,21 @@ class GatewayFaultProxy:
                                     (b"content-length", str(len(payload)).encode()),
                                     (b"connection", b"close")]})
             await send({"type": "http.response.body", "body": payload})
+            self.response_observations.append({"path": "batch" if is_ingest else "heartbeat" if is_heartbeat else "other",
+                "status": 502, "message_count": len(request_ids),
+                "latency_ms": (time.monotonic()-request_started)*1000, "monotonic": time.monotonic()})
             return
         self.forwarded_request_count += int(is_ingest)
         if not 200 <= response.status_code < 300:
             self.upstream_http_error_count += 1
         if is_ingest:
             self.observed_ids.append(request_ids)
+        self.response_observations.append({"path": "batch" if is_ingest else "heartbeat" if is_heartbeat else "other",
+            "status": int(response.status_code), "message_count": len(request_ids),
+            "latency_ms": (time.monotonic()-request_started)*1000, "monotonic": time.monotonic()})
+        if is_ingest and 200 <= response.status_code < 300:
+            self.successful_live_response_count += 1
+            self.successful_live_response_monotonic = time.monotonic()
         if is_ingest and self.drop_next_ack:
             self.drop_next_ack = False
             self.dropped_ack_count += 1
@@ -181,7 +241,8 @@ class ProductionGatewayRun:
     def __init__(self, *, workdir: Path, sqlite_path: Path, proxy_url: str, token: str,
                  run_id: str, tenant_id: str, factory_id: str, gateway_id: str,
                  machine_ids: tuple[str, ...], poll_interval_seconds: float = 2.0,
-                 read_timeout_seconds: float = 8.0, batch_size: int = 5):
+                 read_timeout_seconds: float = 8.0, batch_size: int = 5,
+                 shutdown_drain_timeout_seconds: int = 45):
         self.workdir = workdir
         self.sqlite_path = sqlite_path
         self.proxy_url = proxy_url
@@ -194,6 +255,7 @@ class ProductionGatewayRun:
         self.poll_interval_seconds = poll_interval_seconds
         self.read_timeout_seconds = read_timeout_seconds
         self.batch_size = batch_size
+        self.shutdown_drain_timeout_seconds = shutdown_drain_timeout_seconds
         self.process: subprocess.Popen | None = None
         self.startup_duration_seconds: float | None = None
         self.simulator = None
@@ -226,7 +288,8 @@ class ProductionGatewayRun:
                        "http_write_timeout_seconds": 3, "http_pool_timeout_seconds": 2,
                        "http_max_connections": 3, "http_max_keepalive_connections": 3,
                        "batch_size": self.batch_size, "max_concurrency": 3,
-                       "live_sender_workers": 2, "e2e_audit_enabled": True})
+                       "live_sender_workers": 2, "e2e_audit_enabled": True,
+                       "shutdown_drain_timeout_seconds": self.shutdown_drain_timeout_seconds})
         if not self.config_path.exists():
             write_private_json(self.config_path, config)
         else:

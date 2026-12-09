@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -207,14 +208,22 @@ def real_api_postgres(tmp_path_factory):
             time.sleep(.05)
     else:
         raise AssertionError("disposable actual FastAPI app did not become ready")
+    fixture_context = {"admin": admin, "admin_engine": admin_schema, "AdminSession": AdminSession,
+        "runtime_engine": runtime_engine, "RuntimeSession": RuntimeSession,
+        "role": role, "schema": schema, "token": token, "app_name": app_name,
+        "api_url": api_url, "state": state, "server": server, "server_thread": server_thread,
+        "registry": registry, "main": main, "runtime_url": runtime_url,
+        "machine_ids": tuple(MACHINES), "tenant_id": TENANT_A,
+        "factory_id": FACTORY, "gateway_id": GATEWAY}
     try:
-        yield {"admin": admin, "admin_engine": admin_schema, "AdminSession": AdminSession,
-               "runtime_engine": runtime_engine, "RuntimeSession": RuntimeSession,
-               "role": role, "schema": schema, "token": token, "app_name": app_name,
-               "api_url": api_url, "state": state, "server": server, "server_thread": server_thread,
-               "registry": registry, "main": main, "machine_ids": tuple(MACHINES),
-               "tenant_id": TENANT_A, "factory_id": FACTORY, "gateway_id": GATEWAY}
+        yield fixture_context
     finally:
+        soak_api = fixture_context.get("phase242_api_process")
+        if soak_api is not None and soak_api.poll() is None:
+            soak_api.terminate()
+            try: soak_api.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                soak_api.kill(); soak_api.wait(timeout=5)
         server.should_exit = True
         server_thread.join(timeout=10)
         runtime_engine.dispose()
@@ -987,3 +996,197 @@ def test_late_older_gateway_history_keeps_newer_machine_snapshot(real_api_postgr
                 if backup is None: db.delete(current)
                 else:
                     for field, value in backup.items(): setattr(current, field, value)
+
+
+@pytest.mark.integration
+def test_phase242_short_real_gateway_soak_on_disposable_postgres(real_api_postgres, tmp_path):
+    """180-second shared-acceptance regression; deliberately not a one-hour soak."""
+    from gateway_soak_harness import evaluate_acceptance, run_profile
+    from cloud_gateway_backlog_e2e import _database_reconcile, _settle_api
+    from backend.app.models import GatewayHealth, MachineLatestValue, Telemetry, TelemetryIngestionReceipt
+
+    ctx = real_api_postgres
+    run_id = "242" + uuid4().hex[:9]
+    started_at = datetime.now(timezone.utc)
+    with ctx["AdminSession"]() as db:
+        snapshot_backup = {}
+        for machine_id in ctx["machine_ids"]:
+            row = db.get(MachineLatestValue, (ctx["tenant_id"], machine_id))
+            snapshot_backup[machine_id] = None if row is None else {
+                key: getattr(row, key) for key in ("factory_id", "gateway_id", "timestamp",
+                    "message_id", "quality", "source", "values_json")}
+    # The fixture normally serves FastAPI in a thread for faster regressions. For the soak
+    # resource profile, run the same real app in a distinct subprocess so API RSS/threads/Fds
+    # are not conflated with pytest's process.
+    ctx["server"].should_exit = True
+    ctx["server_thread"].join(timeout=10)
+    ctx["runtime_engine"].dispose()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        api_port = int(sock.getsockname()[1])
+    api_script = tmp_path / "phase242_disposable_api.py"
+    api_script.write_text("""import os, uvicorn
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from backend.app import main
+engine=create_engine(os.environ['PHASE242_RUNTIME_DSN'],
+    connect_args={'options': '-csearch_path=' + os.environ['PHASE242_SCHEMA'],
+                  'application_name': os.environ['PHASE242_APP_NAME'], 'connect_timeout': 5},
+    pool_size=3, max_overflow=0, pool_timeout=20, pool_pre_ping=True,
+    pool_reset_on_return='rollback')
+main.engine=engine
+main.SessionLocal=sessionmaker(bind=engine, expire_on_commit=False)
+main.APP_ENV='cloud_test'
+main.GATEWAY_TOKEN=os.environ['PHASE242_GATEWAY_TOKEN']
+main._test_db_rtt_ms=0
+uvicorn.run(main.app, host='127.0.0.1', port=int(os.environ['PHASE242_API_PORT']),
+            log_level='error', access_log=False, lifespan='off')
+""", encoding="utf-8")
+    api_env = {**os.environ, "PYTHONPATH": str(ROOT), "APP_ENV": "cloud_test",
+        "PHASE242_RUNTIME_DSN": ctx["runtime_url"].render_as_string(hide_password=False),
+        "PHASE242_SCHEMA": ctx["schema"], "PHASE242_APP_NAME": ctx["app_name"],
+        "PHASE242_GATEWAY_TOKEN": ctx["token"], "PHASE242_API_PORT": str(api_port)}
+    api_log = (tmp_path / "phase242_api.log").open("wb")
+    api_process = subprocess.Popen([sys.executable, str(api_script)], cwd=ROOT,
+        env=api_env, stdin=subprocess.DEVNULL, stdout=api_log, stderr=subprocess.STDOUT)
+    api_log.close()
+    ctx["phase242_api_process"] = api_process
+    api_url = f"http://127.0.0.1:{api_port}"
+    import httpx
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if api_process.poll() is not None:
+            raise AssertionError("disposable soak API subprocess exited during startup")
+        try:
+            if httpx.get(api_url + "/ready", timeout=1).status_code == 200: break
+        except httpx.HTTPError:
+            time.sleep(.1)
+    else:
+        raise AssertionError("disposable soak API subprocess did not become ready")
+    run = asyncio.run(run_profile(profile="short", workdir=tmp_path / "phase242-short",
+        api_url=api_url, token=ctx["token"], run_id=run_id,
+        tenant_id=ctx["tenant_id"], factory_id=ctx["factory_id"], gateway_id=ctx["gateway_id"],
+        machine_ids=ctx["machine_ids"], api_pid=api_process.pid, generation_seconds=180,
+        fault_plan=((45, 30),), recovery_window_seconds=30))
+    settlement = asyncio.run(_settle_api(api_url, ctx["token"], run_id, timeout=60))
+    assert settlement["settled"] is True, settlement
+
+    class Recorder:
+        def __init__(self):
+            self.Session = ctx["AdminSession"]
+            self.ids, self.health_ids = set(), set()
+        def record(self, rows): self.ids.update(row["message_id"] for row in rows)
+        def record_health_ids(self, ids): self.health_ids.update(ids)
+
+    recorder = Recorder()
+    queue = run["final_queue"]
+    generated = set(queue["generated_ids"])
+    reconciled = _database_reconcile(recorder, generated, started_at)
+    telemetry_rows, receipt_ids, persisted_ids, run_window_ids, duplicate_rows, snapshots, health_ids = reconciled
+    latest_ids = {}
+    for machine_id in ctx["machine_ids"]:
+        rows = [row for row in telemetry_rows if row.machine_id == machine_id]
+        if rows:
+            latest = max(rows, key=lambda row: row.timestamp.replace(tzinfo=timezone.utc)
+                         if row.timestamp.tzinfo is None else row.timestamp.astimezone(timezone.utc))
+            latest_ids[machine_id] = str(latest.message_id)
+    snapshot_ok = (set(snapshots) == set(ctx["machine_ids"]) and set(latest_ids) == set(ctx["machine_ids"])
+        and all(str(snapshots[mid].message_id) == latest_ids[mid] for mid in ctx["machine_ids"]))
+    persisted, receipts = set(persisted_ids), set(receipt_ids)
+    unknown, missing = set(run_window_ids) - generated, generated - persisted
+    resources_available = (run["resource_report"]["gateway"]["availability"]
+        and run["resource_report"]["api"]["availability"]
+        and run["resource_report"]["queue"]["backlog_growth_during_generation"] is not None
+        and run["resource_report"]["queue"]["post_drain_growth"] is not None
+        and run["opcua_metrics"]["available"] and run["scheduling_metrics"]["available"]
+        and run["sampling_metrics"]["available"] and run["sampling_metrics"]["machine_count"] == 3
+        and run["sampling_metrics"]["interval_seconds"]["p95"] is not None
+        and run["http_metrics"]["response_latency_ms"]["count"] > 0
+        and run["gateway_timing_aggregates"]["clock_or_stamp_anomaly_count"] == 0
+        and run["live_latency_populations_ms"]["populations_are_disjoint"]
+        and run["live_latency_populations_ms"]["healthy_source_read_to_ack"]["count"] > 0
+        and run["live_latency_populations_ms"]["interruption_origin_source_read_to_ack"]["count"] > 0)
+    failures = evaluate_acceptance(run, generated_ids=generated,
+        source_ids=set(queue["source_read_ids"]), manifest_ids=set(queue["manifest_ids"]),
+        attempted_ids=set(queue["attempted_ids"]), acknowledged_ids=set(queue["acknowledged_ids"]),
+        persisted_ids=persisted, receipt_ids=receipts, unknown_ids=unknown, missing_ids=missing,
+        duplicate_rows=duplicate_rows, snapshot_ordering_verified=snapshot_ok,
+        settlement_confirmed=settlement["settled"], resource_measurements_available=resources_available)
+    assert not failures, {"failures": failures, "run": {k:v for k,v in run.items() if k != "observations"}}
+    assert run["generation_measured_seconds"] >= 176.4
+    assert run["source_reads_continue_during_fault"] is True
+    assert run["interruptions"][0]["measured_duration_seconds"] >= 30
+    assert run["recovery_proofs"][0]["healthy_window_observed_seconds"] >= 30
+    assert run["resource_report"]["queue"]["backlog_growth_during_generation"] is not None
+    assert run["resource_report"]["queue"]["drain_growth_after_generation_end"] is not None
+    assert run["resource_report"]["queue"]["post_drain_growth"] == 0
+    assert queue["sqlite_integrity"] == "ok"
+    assert queue["pending"] == queue["in_flight"] == queue["blocked_pending"] == queue["failed"] == 0
+
+    # Restricted fixture cleanup: delete only this run's telemetry/receipts/health and restore
+    # the exact pre-run latest snapshot values; the surrounding schema remains disposable.
+    from sqlalchemy import delete
+    recorder.record([{"message_id": value} for value in generated | set(run_window_ids)])
+    recorder.record_health_ids(health_ids)
+    with ctx["AdminSession"].begin() as db:
+        db.execute(delete(TelemetryIngestionReceipt).where(TelemetryIngestionReceipt.message_id.in_(recorder.ids)))
+        db.execute(delete(Telemetry).where(Telemetry.message_id.in_(recorder.ids)))
+        db.execute(delete(GatewayHealth).where(GatewayHealth.id.in_(recorder.health_ids),
+            GatewayHealth.tenant_id == ctx["tenant_id"], GatewayHealth.gateway_id == ctx["gateway_id"]))
+        for machine_id, prior in snapshot_backup.items():
+            current = db.get(MachineLatestValue, (ctx["tenant_id"], machine_id))
+            if current is not None and current.message_id not in generated:
+                continue
+            if prior is None:
+                if current is not None: db.delete(current)
+            elif current is None:
+                db.add(MachineLatestValue(tenant_id=ctx["tenant_id"], machine_id=machine_id, **prior))
+            else:
+                for key, value in prior.items(): setattr(current, key, value)
+    resource_report = run["resource_report"]
+    process_resource_fields = ("rss_bytes", "cpu_percent", "thread_count", "fd_count")
+    evidence = {
+        "profile": "short", "generation_target_seconds": run["generation_target_seconds"],
+        "generation_measured_seconds": run["generation_measured_seconds"],
+        "machine_count": 3, "poll_interval_seconds": 2,
+        "generated_ids": len(generated), "durably_queued_ids": len(generated),
+        "independent_source_read_manifest_ids": len(set(queue["manifest_ids"])),
+        "source_read_ids": len(set(queue["source_read_ids"])),
+        "attempted_ids": len(set(queue["attempted_ids"])),
+        "acknowledged_ids": len(set(queue["acknowledged_ids"])),
+        "persisted_telemetry_ids": len(persisted), "persisted_receipt_ids": len(receipts),
+        "missing_ids": len(missing), "unknown_ids": len(unknown), "duplicate_telemetry_rows": duplicate_rows,
+        "id_reconciliation": {"generated_equals_source": generated == set(queue["source_read_ids"]),
+            "source_manifest_matches": set(queue["source_read_ids"]) == set(queue["manifest_ids"]),
+            "attempted_equals_acknowledged": set(queue["attempted_ids"]) == set(queue["acknowledged_ids"]),
+            "acknowledged_equals_persisted": set(queue["acknowledged_ids"]) == persisted,
+            "telemetry_equals_receipts": persisted == receipts},
+        "outages": [{key: fault.get(key) for key in (
+            "requested_duration_seconds", "measured_duration_seconds", "blocked_requests",
+            "blocked_batches", "blocked_messages", "blocked_heartbeat_requests",
+            "blocked_http_requests_per_second", "blocked_batch_requests_per_second",
+            "blocked_heartbeat_requests_per_second", "queue_depth_at_start",
+            "queue_depth_before_recovery", "queue_growth_during_fault",
+            "gateway_cpu_percent_during_fault", "api_cpu_percent_during_fault")}
+            for fault in run["interruptions"]],
+        "retry_populations": run["retry_populations"],
+        "unexpected_upstream_transport_errors": run["proxy"]["upstream_transport_error_count"],
+        "unexpected_upstream_http_errors": run["proxy"]["upstream_http_error_count"],
+        "queue_peak": run["queue_peak"], "generation_backlog_growth": resource_report["queue"]["backlog_growth_during_generation"],
+        "drain_growth": resource_report["queue"]["drain_growth_after_generation_end"],
+        "drain_seconds": run["drain_measured_seconds"],
+        "healthy_live_ack_latency_ms": run["live_latency_populations_ms"]["healthy_source_read_to_ack"],
+        "sampling_interval_seconds": run["sampling_metrics"]["interval_seconds"],
+        "sampling_delay_ms": run["sampling_metrics"]["delay_ms"],
+        "process_resources_full_run": {name: {metric: resource_report[name].get(metric)
+            for metric in process_resource_fields} for name in ("gateway", "api")},
+        "sqlite_bytes": queue["sqlite_bytes"], "sqlite_wal_bytes": queue["wal_bytes"],
+        "final_queue": {"pending": queue["pending"], "history": queue["history_pending"],
+            "live": queue["live_pending"], "in_flight": queue["in_flight"],
+            "blocked": queue["blocked_pending"], "failed": queue["failed"]},
+        "sqlite_integrity": queue["sqlite_integrity"],
+        "connection_budget": {"role_limit": 4, "api_pool_size": 3,
+            "max_overflow": 0, "reserved_connections": 1, "planned": 4},
+        "scoped_database_cleanup_transaction_succeeded": True,
+    }
+    print("PHASE242_SHORT_SOAK_EVIDENCE " + json.dumps(evidence, sort_keys=True, allow_nan=False))
