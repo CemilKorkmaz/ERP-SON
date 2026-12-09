@@ -185,6 +185,7 @@ def main() -> int:
         "ERPSON_EXPECTED_RUNTIME_ROLE": "erp_cloud_ci_runtime",
         "ERPSON_CLOUD_CI_CA_PATH": str(ca_path),
         "APP_ENV": "cloud_test",
+        "ERPSON_API_URL": "http://127.0.0.1:8000",
         "ERPSON_CLOUD_GATEWAY_BACKLOG_E2E_ENABLED": "1" if run_gateway_backlog else "0",
         "ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_E2E_ENABLED": "1" if run_gateway_offline_recovery else "0",
         "ERPSON_CLOUD_GATEWAY_SOAK_E2E_ENABLED": "1" if run_gateway_soak else "0",

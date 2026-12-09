@@ -140,6 +140,7 @@ def test_soak_profile_propagates_existing_authorization_and_budget_through_fresh
     text = env_file.read_text()
     assert "ERPSON_CLOUD_GATEWAY_SOAK_E2E_ENABLED=1" in text
     assert "ERPSON_GATEWAY_SOAK_PROFILE=long" in text
+    assert "ERPSON_API_URL=http://127.0.0.1:8000" in text
     assert "ERPSON_CLOUD_OPCUA_E2E_ENABLED=true" in text
     assert "ERPSON_DB_POOL_SIZE=3" in text
     assert "ERPSON_DB_MAX_OVERFLOW=0" in text
