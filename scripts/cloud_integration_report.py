@@ -667,6 +667,45 @@ def _unavailable_soak_resource_report():
         "sampling": {"availability": False, "sample_count": 0}}
 
 
+def sanitize_resource_measurement_validation(raw):
+    if not isinstance(raw, dict):
+        return {"available": False, "failed_measurements": [], "measurements": {},
+                "performance_criteria": {}}
+    allowed_reasons = {"missing", "null", "not_boolean", "not_available", "boolean_not_numeric",
+        "not_numeric", "non_finite", "not_positive", "negative", "not_integer", "not_ok",
+        "wrong_machine_count", "sample_count_mismatch", "clock_anomaly_observed", "measurement_unavailable_or_invalid",
+        "nonzero_growth", "invalid_value"}
+    measurements = {}
+    source = raw.get("measurements") if isinstance(raw.get("measurements"), dict) else {}
+    for name, item in list(source.items())[:128]:
+        if (not isinstance(name, str) or len(name) > 96
+                or not all(char.isalnum() or char in "_." for char in name)
+                or not isinstance(item, dict)):
+            continue
+        value = item.get("value")
+        safe_value = value if isinstance(value, bool) else _safe_number(value)
+        reason = item.get("reason")
+        measurements[name] = {"valid": item.get("valid") is True, "value": safe_value,
+            "reason": reason if isinstance(reason, str) and reason in allowed_reasons else
+                (None if reason is None else "invalid_value")}
+    failed = raw.get("failed_measurements") if isinstance(raw.get("failed_measurements"), list) else []
+    failed_measurements = [name for name in failed if isinstance(name, str)
+        and name in measurements and measurements[name]["valid"] is False][:128]
+    raw_performance = raw.get("performance_criteria") if isinstance(raw.get("performance_criteria"), dict) else {}
+    zero_growth = raw_performance.get("post_drain_growth_zero")
+    performance = {}
+    if isinstance(zero_growth, dict):
+        value = zero_growth.get("value")
+        reason = zero_growth.get("reason")
+        performance["post_drain_growth_zero"] = {"passed": zero_growth.get("passed") is True,
+            "value": value if isinstance(value, bool) else _safe_number(value),
+            "reason": reason if isinstance(reason, str) and reason in allowed_reasons else
+                (None if reason is None else "invalid_value")}
+    return {"available": raw.get("available") is True,
+        "failed_measurements": failed_measurements, "measurements": measurements,
+        "performance_criteria": performance}
+
+
 def sanitize_gateway_soak(raw, requested=False):
     if not isinstance(raw, dict):
         return {"status": "report missing" if requested else "not selected",
@@ -702,7 +741,8 @@ def sanitize_gateway_soak(raw, requested=False):
         "durable_queue_id_settlement_mismatch", "strict_final_queue_categories_not_empty_or_unavailable",
         "sqlite_integrity_failed", "gateway_shutdown_not_graceful", "gateway_process_forced_termination",
         "polling_or_live_recovery_not_proven", "latest_snapshot_ordering_not_verified",
-        "required_resource_measurement_unavailable", "fault_measurement_not_observed",
+        "required_resource_measurement_unavailable", "post_drain_queue_growth_nonzero",
+        "fault_measurement_not_observed",
         "minimum_generation_cardinality_not_met", "scoped_cleanup_failed",
         "preflight_or_environment_blocked", "main_branch_only", "cloud_environment_disabled",
         "local_regression_cancelled", "local_regression_skipped", "local_regression_failed",
@@ -738,7 +778,7 @@ def sanitize_gateway_soak(raw, requested=False):
     clean["final_queue"] = {key: _safe_number(queue.get(key)) if isinstance(queue, dict) else None for key in queue_keys}
     clean["sqlite_integrity"] = raw.get("sqlite_integrity") if raw.get("sqlite_integrity") in {"ok", "failed"} else None
     for key in ("settlement", "queue_id_reconciliation", "runtime_connection_budget", "resource_report",
-                "retry_populations", "proxy", "resource_targets", "resource_samples", "queue_peak",
+                "resource_measurement_validation", "retry_populations", "proxy", "resource_targets", "resource_samples", "queue_peak",
                 "http_metrics", "opcua_metrics", "scheduling_metrics", "sampling_metrics", "gateway_timing_aggregates",
                 "post_drain_queue_observation", "live_latency_populations_ms", "queue_initial",
                 "gateway_shutdown"):
@@ -747,7 +787,7 @@ def sanitize_gateway_soak(raw, requested=False):
             clean[key] = [{k: item.get(k) for k in ("elapsed_seconds", "phase", "queue_depth", "gateway", "api")
                            if k in item} for item in value if isinstance(item, dict)]
         elif isinstance(value, dict) and key in {"settlement", "queue_id_reconciliation", "runtime_connection_budget",
-                "resource_report", "retry_populations", "proxy", "resource_targets", "queue_peak",
+                "resource_report", "resource_measurement_validation", "retry_populations", "proxy", "resource_targets", "queue_peak",
                 "http_metrics", "opcua_metrics", "scheduling_metrics", "sampling_metrics", "gateway_timing_aggregates",
                 "post_drain_queue_observation", "live_latency_populations_ms", "queue_initial",
                 "gateway_shutdown"}:
@@ -757,10 +797,17 @@ def sanitize_gateway_soak(raw, requested=False):
         counts = sampling.get("source_read_count_by_machine")
         clean["sampling_metrics"] = {key: _sanitize_numeric_tree(sampling.get(key)) for key in (
             "available", "machine_count", "interval_seconds", "delay_ms", "clock_anomaly_count",
-            "reference_delay_p95_ms", "reference_is_acceptance_gate") if key in sampling}
+            "reference_delay_p95_ms", "reference_is_acceptance_gate",
+            "nominal_expected_source_reads_per_machine", "source_count_delta_from_nominal") if key in sampling}
         if isinstance(counts, dict) and len(counts) <= 3:
             clean["sampling_metrics"]["source_read_count_by_machine"] = {
                 f"machine_{index+1}": _safe_number(value) for index, value in enumerate(counts.values())}
+        deltas = sampling.get("source_count_delta_from_nominal")
+        if isinstance(deltas, dict) and len(deltas) <= 3:
+            clean["sampling_metrics"]["source_count_delta_from_nominal"] = {
+                f"machine_{index+1}": _safe_number(value) for index, value in enumerate(deltas.values())}
+    clean["resource_measurement_validation"] = sanitize_resource_measurement_validation(
+        raw.get("resource_measurement_validation"))
     if not isinstance(clean.get("resource_report"), dict):
         clean["resource_report"] = _unavailable_soak_resource_report()
     plan = raw.get("interruption_plan")
@@ -780,7 +827,10 @@ def sanitize_gateway_soak(raw, requested=False):
                 "ended_elapsed_seconds", "measured_duration_seconds", "queue_depth_at_start",
                 "queue_depth_before_recovery", "queue_growth_during_fault",
                 "healthy_window_target_seconds", "healthy_window_observed_seconds", "recovery_observed",
-                "recovery_latency_seconds", "successful_live_response_count"}
+                "recovery_latency_seconds", "first_fresh_live_ack_latency_seconds",
+                "recovery_window_ended_elapsed_seconds", "recovery_window_ended_epoch",
+                "successful_live_response_count", "offline_origin_source_count",
+                "offline_origin_acknowledged_count", "offline_origin_backlog_completion_seconds"}
             clean[key] = [{k: (_sanitize_numeric_tree(item.get(k))
                     if k in {"gateway_cpu_percent_during_fault", "api_cpu_percent_during_fault"}
                     else item.get(k) if k == "recovery_observed" else _safe_number(item.get(k)))
@@ -795,8 +845,10 @@ def _sanitize_numeric_tree(value, depth=0):
         return {str(k)[:64]: _sanitize_numeric_tree(v, depth+1) for k, v in list(value.items())[:100]
                 if isinstance(k, str) and k.replace("_", "").isalnum()}
     if isinstance(value, list): return [_sanitize_numeric_tree(v, depth+1) for v in value[:800]]
-    if isinstance(value, bool) or value is None or isinstance(value, (int, float, str)):
+    if isinstance(value, bool) or value is None or isinstance(value, str):
         return value if not isinstance(value, str) or len(value) <= 128 else None
+    if isinstance(value, (int, float)):
+        return _safe_number(value)
     return None
 
 
@@ -920,6 +972,8 @@ def main():
     soak_interruptions = sanitized_gateway_soak.get("interruptions", [])
     soak_recoveries = sanitized_gateway_soak.get("recovery_proofs", [])
     soak_resources = _dict_or_empty(sanitized_gateway_soak.get("resource_report"))
+    soak_resource_validation = _dict_or_empty(sanitized_gateway_soak.get("resource_measurement_validation"))
+    soak_resource_performance = _dict_or_empty(soak_resource_validation.get("performance_criteria"))
     soak_resource_queue = _dict_or_empty(soak_resources.get("queue"))
     soak_resource_queue_availability = _dict_or_empty(soak_resource_queue.get("availability"))
     soak_sampling = _dict_or_empty(sanitized_gateway_soak.get("sampling_metrics"))
@@ -985,6 +1039,8 @@ def main():
                 and (_safe_number(item.get("healthy_window_observed_seconds")) or 0) >= 30
                 for item in soak_recoveries)
         and sanitized_gateway_soak.get("resource_report_available") is True
+        and soak_resource_validation.get("available") is True
+        and _dict_or_empty(soak_resource_performance.get("post_drain_growth_zero")).get("passed") is True
         and _dict_or_empty(soak_resources.get("gateway")).get("availability") is True
         and _dict_or_empty(soak_resources.get("api")).get("availability") is True
         and all(soak_resource_queue_availability.get(key) is True
@@ -1161,6 +1217,7 @@ def main():
         "gateway_soak_fault_count": len(sanitized_gateway_soak.get("interruptions", [])),
         "gateway_soak_cleanup_succeeded": sanitized_gateway_soak.get("cleanup_succeeded"),
         "gateway_soak_resource_report": sanitized_gateway_soak.get("resource_report"),
+        "gateway_soak_resource_measurement_validation": sanitized_gateway_soak.get("resource_measurement_validation"),
         "gateway_soak_final_queue": sanitized_gateway_soak.get("final_queue"),
         "gateway_soak_retry_populations": sanitized_gateway_soak.get("retry_populations"),
         "gateway_soak_latency_populations": sanitized_gateway_soak.get("live_latency_populations_ms"),
@@ -1371,12 +1428,18 @@ def main():
             f"- Healthy live source-to-ACK p50/p95/max ms: {healthy_latency.get('p50')} / {healthy_latency.get('p95')} / {healthy_latency.get('max')}",
             f"- Fault-window actual HTTP request rates: {'; '.join(fault_rates) or 'not measured'}",
             f"- Fault-window Gateway/API CPU utilization p95: {'; '.join(fault_cpu) or 'not measured'}",
+            f"- Per-fault first fresh live ACK / offline-origin completion seconds: {[(x.get('recovery_latency_seconds'), f.get('offline_origin_backlog_completion_seconds')) for f, x in zip(faults, r.get('recovery_proofs', []))]}",
             f"- Retry populations: {r.get('retry_populations')}; unexpected upstream transport/HTTP errors: {r.get('proxy', {}).get('upstream_transport_error_count')} / {r.get('proxy', {}).get('upstream_http_error_count')}",
-            f"- Sampling interval/delay p95: {sampling_interval.get('p95')} s / {sampling_delay.get('p95')} ms",
+            f"- Sampling interval/delay p95; nominal expected vs observed reads per machine: {sampling_interval.get('p95')} s / {sampling_delay.get('p95')} ms; {sampling.get('nominal_expected_source_reads_per_machine')} / {sampling.get('source_read_count_by_machine')}",
+            f"- Latency groups (ms): steady healthy {latency.get('steady_healthy_source_read_to_ack')}; recovery {latency.get('recovery_period_source_read_to_ack')}; unclassified {latency.get('unclassified_healthy_source_read_to_ack')}; legacy non-fault healthy {healthy_latency}; offline-origin {latency.get('interruption_origin_source_read_to_ack')}",
+            f"- Resource measurement available / invalid fields / zero-growth criterion: {r.get('resource_measurement_validation', {}).get('available')} / {r.get('resource_measurement_validation', {}).get('failed_measurements')} / {r.get('resource_measurement_validation', {}).get('performance_criteria', {}).get('post_drain_growth_zero')}",
+            f"- Gateway/API CPU/RSS/thread/FD summaries: {json.dumps({name: {metric: (r.get('resource_report') or {}).get(name, {}).get(metric, {}).get('full_run') for metric in ('cpu_percent', 'rss_bytes', 'thread_count', 'fd_count')} for name in ('gateway', 'api')}, sort_keys=True)}",
+            f"- Post-drain process sample while Gateway remained alive: {json.dumps((r.get('resource_report') or {}).get('post_drain_process_observation'), sort_keys=True)}",
+            f"- Queue growth generation/drain/post-drain: {json.dumps({key: (r.get('resource_report') or {}).get('queue', {}).get(key) for key in ('backlog_growth_during_generation', 'drain_growth_after_generation_end', 'post_drain_growth')}, sort_keys=True)}",
             f"- Strict final numeric queue / SQLite integrity / DB+WAL bytes: {r.get('final_queue')} / {r.get('sqlite_integrity')} / {r.get('sqlite_bytes')} + {r.get('sqlite_wal_bytes')}",
             f"- Drain seconds / scoped cleanup attempted / succeeded: {r.get('drain_measured_seconds')} / {r.get('cleanup_attempted')} / {r.get('cleanup_succeeded')}",
             f"- Connection budget: {r.get('runtime_connection_budget')}",
-            "- Resource samples report Gateway and API separately; backlog growth, bounded drain, and post-drain growth are distinct. RSS movement alone is not called a leak."]
+            "- Measurement availability, measurement validity, stability observations, proposed owner-review targets, and formal zero post-drain queue growth are reported separately. RSS movement alone is not called a leak."]
     if run_tested:
         rows += [
             f"- Duration: {b.get('duration_seconds', 'n/a')} s",

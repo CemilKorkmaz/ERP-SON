@@ -436,6 +436,26 @@ def test_blocked_report_preserves_upstream_result_and_null_unexecuted_metrics(tm
     assert metrics["selected_test_duration_seconds"] is None
 
 
+def test_diagnostics_report_keeps_aggregate_drop_count_beyond_bounded_event_details(tmp_path):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from cloud_integration_report import sanitize_api_database_diagnostics
+    path = tmp_path / "diagnostics.jsonl"
+    events = [{"event": "database_stage_timing", "failure_stage": "ingest", "duration_ms": 1.0}
+              for _ in range(1023)]
+    events.append({"event": "database_pool_summary", "event_dropped_count": 9576,
+        "configured_pool_size": 3, "configured_max_overflow": 0, "checkout_count": 4234,
+        "checkin_count": 4234, "physical_close_count": 7, "new_connection_count": 7,
+        "failed_connection_count": 0})
+    path.write_text("".join(json.dumps(event) + "\n" for event in events))
+    report = sanitize_api_database_diagnostics(path)
+    assert report["available"] is True
+    assert report["event_count"] == 1024
+    assert report["truncated"] is True
+    assert report["dropped_event_count"] == 9576
+    assert report["pool"]["checkout_count"] == report["pool"]["checkin_count"] == 4234
+    assert report["pool"]["physical_close_count"] == report["pool"]["new_connection_count"] == 7
+
+
 def test_soak_report_is_allowlisted_integrated_and_missing_measurements_fail_closed(tmp_path):
     raw = {"test": "phase242_gateway_soak", "profile": "long", "status": "passed", "passed": True,
         "workload_started": True, "generation_target_seconds": 3600,
@@ -482,7 +502,10 @@ def test_soak_report_is_allowlisted_integrated_and_missing_measurements_fail_clo
     complete = json.loads(json.dumps(raw))
     complete.update(failure_category=None, failed_conditions=[], source_reads_continue_during_fault=True,
         gateway_process_terminated_by_harness=False, gateway_shutdown={"graceful": True},
-        resource_report_available=True, sqlite_integrity="ok", sqlite_bytes=4096, sqlite_wal_bytes=0,
+        resource_report_available=True, resource_measurement_validation={"available": True,
+            "failed_measurements": [], "performance_criteria": {
+                "post_drain_growth_zero": {"passed": True, "value": 0.0, "reason": None}}},
+        sqlite_integrity="ok", sqlite_bytes=4096, sqlite_wal_bytes=0,
         snapshot_ordering_verified=True, cleanup_attempted=True, cleanup_succeeded=True,
         settlement={"settled": True},
         queue_id_reconciliation={key: True for key in ("generated_equals_source",
@@ -531,6 +554,25 @@ def test_soak_report_is_allowlisted_integrated_and_missing_measurements_fail_clo
         capture_output=True, text=True, check=False)
     assert accepted.returncode == 0, accepted.stderr
     assert json.loads((complete_output / "cloud-integration-report.json").read_text())["selected_checks_passed"] is True
+
+    positive_growth = json.loads(json.dumps(complete))
+    positive_growth["resource_report"]["queue"]["post_drain_growth"] = 1.0
+    positive_growth["resource_measurement_validation"]["performance_criteria"]["post_drain_growth_zero"] = {
+        "passed": False, "value": 1.0, "reason": "nonzero_growth"}
+    positive_path = tmp_path / "positive-post-drain-growth.json"
+    positive_path.write_text(json.dumps(positive_growth))
+    positive_output = tmp_path / "positive-post-drain-report"
+    positive_result = subprocess.run([sys.executable, str(ROOT / "scripts/cloud_integration_report.py"),
+        "--workflow-status", "success", "--gateway-soak", str(positive_path),
+        "--gateway-soak-requested", "--output-dir", str(positive_output)], cwd=ROOT,
+        capture_output=True, text=True, check=False)
+    assert positive_result.returncode == 1
+    positive_report = json.loads((positive_output / "cloud-integration-report.json").read_text())
+    assert positive_report["gateway_long_running_soak"]["resource_report_available"] is True
+    assert positive_report["gateway_long_running_soak"]["resource_report"]["queue"]["post_drain_growth"] == 1.0
+    assert positive_report["gateway_long_running_soak"]["resource_measurement_validation"]["available"] is True
+    assert positive_report["gateway_long_running_soak"]["resource_measurement_validation"]["performance_criteria"]["post_drain_growth_zero"]["passed"] is False
+    assert "gateway_soak_acceptance" in positive_report["metrics"]["failed_tests"]
 
     missing_output = tmp_path / "missing-soak-report"
     missing = subprocess.run([sys.executable, str(ROOT / "scripts/cloud_integration_report.py"),

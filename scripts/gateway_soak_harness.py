@@ -73,6 +73,29 @@ def _proc_sample(pid: int | None) -> dict[str, Any]:
                 "thread_count": None, "fd_count": None, "cpu_time_seconds": None}
 
 
+def _offline_origin_backlog_metrics(fault: dict, source_epoch_by_id: dict[str, float],
+                                    ack_epoch_by_id: dict[str, float]) -> dict:
+    """Measure completion of messages sourced during one outage, independent of fresh ACK recovery."""
+    start_epoch, end_epoch = fault.get("started_epoch"), fault.get("ended_epoch")
+    if (not isinstance(start_epoch, (int, float)) or isinstance(start_epoch, bool)
+            or not isinstance(end_epoch, (int, float)) or isinstance(end_epoch, bool)
+            or not math.isfinite(start_epoch) or not math.isfinite(end_epoch)):
+        return {"offline_origin_source_count": None, "offline_origin_acknowledged_count": None,
+                "offline_origin_backlog_completion_seconds": None}
+    origin_ids = {message_id for message_id, stamp in source_epoch_by_id.items()
+        if isinstance(stamp, (int, float)) and not isinstance(stamp, bool)
+        and math.isfinite(stamp) and start_epoch <= stamp <= end_epoch}
+    acknowledged_ids = {message_id for message_id in origin_ids if message_id in ack_epoch_by_id
+        and isinstance(ack_epoch_by_id[message_id], (int, float))
+        and not isinstance(ack_epoch_by_id[message_id], bool)
+        and math.isfinite(ack_epoch_by_id[message_id])}
+    completed = (round(max(ack_epoch_by_id[mid] for mid in origin_ids) - end_epoch, 3)
+        if origin_ids and len(acknowledged_ids) == len(origin_ids) else None)
+    return {"offline_origin_source_count": len(origin_ids),
+        "offline_origin_acknowledged_count": len(acknowledged_ids),
+        "offline_origin_backlog_completion_seconds": completed}
+
+
 def _summary(samples: list[float]) -> dict[str, float | int | None]:
     if not samples:
         return {"count": 0, "p50": None, "p95": None, "max": None, "end": None,
@@ -84,6 +107,23 @@ def _summary(samples: list[float]) -> dict[str, float | int | None]:
     return {"count": len(samples), "p50": pct(.50), "p95": pct(.95),
             "max": round(max(samples), 3), "end": round(samples[-1], 3),
             "trend_per_hour": round(trend * 3600 / SAMPLE_INTERVAL_SECONDS, 3)}
+
+
+def _summary_with_elapsed(samples: list[float], elapsed_seconds: list[float]) -> dict:
+    """Summarize ordered resource samples with a trend based on measured timestamps."""
+    result = _summary(samples)
+    if len(samples) != len(elapsed_seconds) or len(samples) < 2:
+        result["trend_per_hour"] = None
+        result["trend_elapsed_seconds"] = None
+        return result
+    span = float(elapsed_seconds[-1]) - float(elapsed_seconds[0])
+    if not math.isfinite(span) or span <= 0:
+        result["trend_per_hour"] = None
+        result["trend_elapsed_seconds"] = None
+        return result
+    result["trend_per_hour"] = round((float(samples[-1]) - float(samples[0])) * 3600 / span, 3)
+    result["trend_elapsed_seconds"] = round(span, 3)
+    return result
 
 
 def _cpu_percent_samples(rows: list[dict], process_name: str) -> list[tuple[float, float]]:
@@ -153,23 +193,44 @@ def _resource_report(rows: list[dict], generation_ended: float, final_queue: dic
     result = {}
     warmup_end = min(60.0, max(10.0, generation_ended * .1))
     for process_name in ("gateway", "api"):
-        selected = [r[process_name] for r in rows]
+        selected_rows = [row for row in rows if isinstance(row.get(process_name), dict)]
+        selected = [row[process_name] for row in selected_rows]
         metrics = {}
         for key in ("rss_bytes", "vms_bytes", "thread_count", "fd_count"):
-            def extract(window):
-                observed = [x[key] for x in window if x.get("available") and x.get(key) is not None]
-                return _summary([float(v) for v in observed])
-            metrics[key] = {"baseline": extract(selected[:1]),
-                "warmup": extract([r[process_name] for r in rows if r["elapsed"] <= warmup_end]),
-                "full_run": extract(selected)}
+            def extract(window_rows):
+                observed = [(float(row[process_name][key]), float(row["elapsed"])) for row in window_rows
+                    if row[process_name].get("available") is True
+                    and isinstance(row[process_name].get(key), (int, float))
+                    and not isinstance(row[process_name].get(key), bool)
+                    and math.isfinite(row[process_name][key])]
+                return _summary_with_elapsed([value for value, _elapsed in observed],
+                    [elapsed for _value, elapsed in observed])
+            baseline_rows = selected_rows[:1]
+            warmup_rows = [row for row in selected_rows if row["elapsed"] <= warmup_end]
+            metrics[key] = {"baseline": extract(baseline_rows),
+                "warmup": extract(warmup_rows), "full_run": extract(selected_rows)}
         cpu_samples = _cpu_percent_samples(rows, process_name)
-        metrics["cpu_percent"] = {"baseline": _summary([]),
-            "warmup": _summary([value for elapsed, value in cpu_samples if elapsed <= warmup_end]),
-            "full_run": _summary([value for _elapsed, value in cpu_samples])}
-        metrics["availability"] = bool(selected) and all(x.get("available") for x in selected)
+        metrics["cpu_percent"] = {"baseline": _summary_with_elapsed([], []),
+            "warmup": _summary_with_elapsed([value for elapsed, value in cpu_samples if elapsed <= warmup_end],
+                [elapsed for elapsed, _value in cpu_samples if elapsed <= warmup_end]),
+            "full_run": _summary_with_elapsed([value for _elapsed, value in cpu_samples],
+                [elapsed for elapsed, _value in cpu_samples])}
+        metrics["availability"] = bool(selected) and all(x.get("available") is True for x in selected)
         metrics["sample_count"] = len(selected)
         metrics["warmup_window_seconds"] = round(warmup_end, 3)
         result[process_name] = metrics
+    post_drain_row = next((row for row in reversed(rows)
+        if row.get("phase") == "drain" and row.get("queue", {}).get("total") == 0
+        and row.get("gateway", {}).get("available") is True), None)
+    result["post_drain_process_observation"] = ({"available": True,
+        "elapsed_seconds": round(float(post_drain_row["elapsed"]), 3), "queue_depth": 0,
+        **{name: {key: post_drain_row.get(name, {}).get(key)
+            for key in ("rss_bytes", "vms_bytes", "cpu_time_seconds", "thread_count", "fd_count", "available")}
+           for name in ("gateway", "api")}} if post_drain_row is not None else {
+        "available": False, "elapsed_seconds": None, "queue_depth": None,
+        **{name: {key: None for key in
+            ("rss_bytes", "vms_bytes", "cpu_time_seconds", "thread_count", "fd_count", "available")}
+            for name in ("gateway", "api")}})
     queue_values = [float(r["queue"]["total"]) for r in rows if r["queue"].get("total") is not None]
     post_drain = [float(r["queue"]["total"]) for r in rows
                   if r["elapsed"] >= generation_ended and r["queue"].get("total") is not None]
@@ -195,6 +256,159 @@ def _resource_report(rows: list[dict], generation_ended: float, final_queue: dic
     result["sampling"] = {"sample_interval_seconds": SAMPLE_INTERVAL_SECONDS,
                           "sample_count": len(rows), "availability": bool(rows)}
     return result
+
+
+def validate_required_resource_measurements(run: dict) -> dict:
+    """Validate required evidence without conflating numeric zero with unavailable data.
+
+    This is shared by the disposable-PostgreSQL short regression and the protected cloud
+    runner. Availability is a schema/type/finiteness question; the zero-growth requirement
+    is reported separately as a performance criterion.
+    """
+    sentinel = object()
+
+    def is_finite_number(value):
+        try:
+            return math.isfinite(value)
+        except (OverflowError, TypeError, ValueError):
+            return False
+
+    resource = run.get("resource_report") if isinstance(run, dict) else None
+    resource = resource if isinstance(resource, dict) else {}
+    final = run.get("final_queue") if isinstance(run, dict) else None
+    final = final if isinstance(final, dict) else {}
+    checks: dict[str, dict] = {}
+
+    def store(name: str, value, valid: bool, reason: str | None = None):
+        safe_value = value if (isinstance(value, bool) or
+            (isinstance(value, (int, float)) and not isinstance(value, bool) and is_finite_number(value))) else None
+        checks[name] = {"valid": bool(valid), "value": safe_value,
+                        "reason": None if valid else (reason or "invalid_value")}
+        return bool(valid)
+
+    def get_path(root, *keys):
+        value = root
+        for key in keys:
+            if not isinstance(value, dict) or key not in value:
+                return sentinel
+            value = value[key]
+        return value
+
+    def boolean(name: str, value, expected=True):
+        if value is sentinel: return store(name, None, False, "missing")
+        if value is None: return store(name, None, False, "null")
+        if not isinstance(value, bool): return store(name, value, False, "not_boolean")
+        return store(name, value, value is expected, None if value is expected else "not_available")
+
+    def finite(name: str, value, *, positive=False, nonnegative=False):
+        if value is sentinel: return store(name, None, False, "missing")
+        if value is None: return store(name, None, False, "null")
+        if isinstance(value, bool): return store(name, None, False, "boolean_not_numeric")
+        if not isinstance(value, (int, float)): return store(name, value, False, "not_numeric")
+        if not is_finite_number(value): return store(name, None, False, "non_finite")
+        if positive and value <= 0: return store(name, value, False, "not_positive")
+        if nonnegative and value < 0: return store(name, value, False, "negative")
+        return store(name, value, True)
+
+    def integer(name: str, value, *, positive=False, nonnegative=False):
+        if value is sentinel: return store(name, None, False, "missing")
+        if value is None: return store(name, None, False, "null")
+        if isinstance(value, bool): return store(name, None, False, "boolean_not_integer")
+        if not isinstance(value, int): return store(name, value, False, "not_integer")
+        if positive and value <= 0: return store(name, value, False, "not_positive")
+        if nonnegative and value < 0: return store(name, value, False, "negative")
+        return store(name, value, True)
+
+    for name in ("gateway", "api"):
+        process = get_path(resource, name)
+        process = process if isinstance(process, dict) else {}
+        boolean(f"{name}.availability", get_path(process, "availability"))
+        process_sample_count = get_path(process, "sample_count")
+        integer(f"{name}.sample_count", process_sample_count, positive=True)
+        resource_sample_count = get_path(resource, "sampling", "sample_count")
+        if (isinstance(process_sample_count, int) and not isinstance(process_sample_count, bool)
+                and isinstance(resource_sample_count, int) and not isinstance(resource_sample_count, bool)
+                and process_sample_count != resource_sample_count):
+            store(f"{name}.sample_count_matches_resource_samples", None, False, "sample_count_mismatch")
+        for metric in ("rss_bytes", "vms_bytes", "thread_count", "fd_count", "cpu_percent"):
+            summary = get_path(process, metric, "full_run")
+            if not isinstance(summary, dict): summary = {}
+            integer(f"{name}.{metric}.full_run.count", get_path(summary, "count"), positive=True)
+            for statistic in ("p50", "p95", "max", "end"):
+                finite(f"{name}.{metric}.full_run.{statistic}", get_path(summary, statistic), nonnegative=True)
+
+    queue_availability = get_path(resource, "queue", "availability")
+    queue_availability = queue_availability if isinstance(queue_availability, dict) else {}
+    queue_growth_values = {}
+    for key in ("backlog_growth_during_generation", "drain_growth_after_generation_end", "post_drain_growth"):
+        boolean(f"queue.availability.{key}", get_path(queue_availability, key))
+        value = get_path(resource, "queue", key)
+        queue_growth_values[key] = value
+        finite(f"queue.{key}", value)
+    integer("sqlite.bytes", get_path(final, "sqlite_bytes"), nonnegative=True)
+    integer("sqlite.wal_bytes", get_path(final, "wal_bytes"), nonnegative=True)
+    boolean("resource_report.sampling.availability", get_path(resource, "sampling", "availability"))
+    integer("resource_report.sampling.sample_count", get_path(resource, "sampling", "sample_count"), positive=True)
+    sqlite_integrity = get_path(final, "sqlite_integrity")
+    if sqlite_integrity is sentinel:
+        store("sqlite.integrity", None, False, "missing")
+    elif sqlite_integrity is None:
+        store("sqlite.integrity", None, False, "null")
+    else:
+        store("sqlite.integrity", sqlite_integrity == "ok", sqlite_integrity == "ok", "not_ok")
+
+    for metric in ("opcua_metrics", "scheduling_metrics", "sampling_metrics"):
+        block = get_path(run, metric)
+        if not isinstance(block, dict): block = {}
+        boolean(f"{metric}.available", get_path(block, "available"))
+    integer("sampling.machine_count", get_path(run, "sampling_metrics", "machine_count"), positive=True)
+    if get_path(run, "sampling_metrics", "machine_count") != MACHINE_COUNT:
+        store("sampling.machine_count_is_three", get_path(run, "sampling_metrics", "machine_count"), False, "wrong_machine_count")
+    integer("sampling.clock_anomaly_count", get_path(run, "sampling_metrics", "clock_anomaly_count"), nonnegative=True)
+    if get_path(run, "sampling_metrics", "clock_anomaly_count") != 0:
+        store("sampling.clock_anomaly_count_is_zero", get_path(run, "sampling_metrics", "clock_anomaly_count"), False, "clock_anomaly_observed")
+    finite("sampling.interval_seconds.p95", get_path(run, "sampling_metrics", "interval_seconds", "p95"), nonnegative=True)
+    finite("sampling.delay_ms.p95", get_path(run, "sampling_metrics", "delay_ms", "p95"))
+    machine_counts = get_path(run, "sampling_metrics", "source_read_count_by_machine")
+    if not isinstance(machine_counts, dict): machine_counts = {}
+    integer("sampling.machine_source_counts_count", len(machine_counts), positive=True)
+    for index, (_machine, count) in enumerate(sorted(machine_counts.items())[:MACHINE_COUNT], 1):
+        integer(f"sampling.source_count.machine_{index}", count, positive=True)
+    if len(machine_counts) != MACHINE_COUNT:
+        store("sampling.source_counts_for_all_machines", len(machine_counts), False, "wrong_machine_count")
+
+    finite("opcua.machine_read_latency_ms.p95", get_path(run, "opcua_metrics", "machine_read_latency_ms", "p95"), nonnegative=True)
+    integer("opcua.source_read_count", get_path(run, "opcua_metrics", "source_read_count"), positive=True)
+    for metric in ("poll_start_drift_ms", "poll_elapsed_to_sample_ms"):
+        integer(f"scheduling.{metric}.count", get_path(run, "scheduling_metrics", metric, "count"), positive=True)
+        finite(f"scheduling.{metric}.p95", get_path(run, "scheduling_metrics", metric, "p95"), nonnegative=True)
+
+    integer("http.response_latency_ms.count", get_path(run, "http_metrics", "response_latency_ms", "count"), positive=True)
+    finite("http.response_latency_ms.p95", get_path(run, "http_metrics", "response_latency_ms", "p95"), nonnegative=True)
+    for metric in ("gateway_source_read_to_ack_ms", "source_sample_to_ack_ms"):
+        integer(f"ack_timing.{metric}.count", get_path(run, "gateway_timing_aggregates", metric, "count"), positive=True)
+        finite(f"ack_timing.{metric}.p95", get_path(run, "gateway_timing_aggregates", metric, "p95"), nonnegative=True)
+    timing_anomalies = get_path(run, "gateway_timing_aggregates", "clock_or_stamp_anomaly_count")
+    integer("ack_timing.clock_or_stamp_anomaly_count", timing_anomalies, nonnegative=True)
+    if timing_anomalies != 0:
+        store("ack_timing.clock_anomaly_free", timing_anomalies, False, "clock_anomaly_observed")
+
+    boolean("latency.populations_are_disjoint", get_path(run, "live_latency_populations_ms", "populations_are_disjoint"))
+    for population in ("healthy_source_read_to_ack", "interruption_origin_source_read_to_ack"):
+        integer(f"latency.{population}.count", get_path(run, "live_latency_populations_ms", population, "count"), positive=True)
+        finite(f"latency.{population}.p95", get_path(run, "live_latency_populations_ms", population, "p95"), nonnegative=True)
+
+    failed = [name for name, result in checks.items() if result["valid"] is not True]
+    post_drain = queue_growth_values.get("post_drain_growth", sentinel)
+    post_drain_zero_passed = (post_drain is not sentinel and not isinstance(post_drain, bool)
+        and isinstance(post_drain, (int, float)) and is_finite_number(post_drain) and post_drain == 0)
+    performance = {"post_drain_growth_zero": {"passed": post_drain_zero_passed,
+        "value": post_drain if post_drain is not sentinel and isinstance(post_drain, (int, float))
+            and not isinstance(post_drain, bool) and is_finite_number(post_drain) else None,
+        "reason": None if post_drain_zero_passed else
+            ("measurement_unavailable_or_invalid" if "queue.post_drain_growth" in failed else "nonzero_growth")}}
+    return {"available": not failed, "failed_measurements": failed,
+        "measurements": checks, "performance_criteria": performance}
 
 
 async def run_profile(*, profile: str, workdir: Path, api_url: str, token: str,
@@ -269,6 +483,9 @@ async def run_profile(*, profile: str, workdir: Path, api_url: str, token: str,
                 if (proof["healthy_window_observed_seconds"] >= recovery_window_seconds
                         and proof["successful_live_response_count"] > 0):
                     proof["recovery_observed"] = True
+                    proof["recovery_window_ended_elapsed_seconds"] = round(time.monotonic() - start, 3)
+                    proof["recovery_window_ended_epoch"] = time.time()
+                    proof["first_fresh_live_ack_latency_seconds"] = proof["recovery_latency_seconds"]
             if fault_index < len(plan) and active_fault is None and elapsed >= plan[fault_index][0]:
                 if recovery_proofs and not recovery_proofs[-1]["recovery_observed"]:
                     raise RuntimeError("healthy_recovery_window_not_observed_before_next_fault")
@@ -314,6 +531,9 @@ async def run_profile(*, profile: str, workdir: Path, api_url: str, token: str,
                     "healthy_window_target_seconds": recovery_window_seconds,
                     "healthy_window_observed_seconds": 0,
                     "recovery_observed": False, "recovery_latency_seconds": None,
+                    "first_fresh_live_ack_latency_seconds": None,
+                    "recovery_window_ended_elapsed_seconds": None,
+                    "recovery_window_ended_epoch": None,
                     "successful_live_response_count": 0})
                 active_fault = None
                 fault_index += 1
@@ -344,14 +564,21 @@ async def run_profile(*, profile: str, workdir: Path, api_url: str, token: str,
         # its configured 45-second bound. Observe queue/resources during that actual window.
         drain_started = time.monotonic()
         stop_task = asyncio.create_task(gateway.stop(graceful=True))
+        last_drain_resource_sample = None
         while not stop_task.done() and time.monotonic() - drain_started < 55:
-            snapshot = _queue_depth(sqlite_path)
-            if not observations or time.monotonic() - observations[-1]["sample_monotonic"] >= SAMPLE_INTERVAL_SECONDS:
-                observations.append({"sample_monotonic": time.monotonic(),
-                    "elapsed": time.monotonic()-start, "phase": "drain", "queue": snapshot,
-                    "gateway": _proc_sample(gateway.process.pid if gateway.process else gateway_pid),
-                    "api": _proc_sample(api_pid)})
-            await asyncio.sleep(1)
+            if gateway.process is not None and gateway.process.poll() is not None:
+                break
+            now = time.monotonic()
+            if last_drain_resource_sample is None or now - last_drain_resource_sample >= .5:
+                snapshot = _queue_depth(sqlite_path)
+                gateway_sample = _proc_sample(gateway.process.pid if gateway.process else gateway_pid)
+                if not gateway_sample.get("available") and gateway.process is not None and gateway.process.poll() is not None:
+                    break
+                observations.append({"sample_monotonic": now, "elapsed": now-start,
+                    "phase": "drain", "queue": snapshot,
+                    "gateway": gateway_sample, "api": _proc_sample(api_pid)})
+                last_drain_resource_sample = now
+            await asyncio.sleep(.1)
         gateway_exit = await stop_task
         drain_duration = time.monotonic() - drain_started
         post_drain_first = _queue_depth(sqlite_path)
@@ -363,6 +590,12 @@ async def run_profile(*, profile: str, workdir: Path, api_url: str, token: str,
         from gateway_backlog_harness import timing_aggregates
         timing = timing_aggregates(final)
         sampling = _sampling_summary(workdir)
+        nominal_samples_per_machine = int(duration // POLL_INTERVAL_SECONDS)
+        source_counts = sampling.get("source_read_count_by_machine")
+        sampling["nominal_expected_source_reads_per_machine"] = nominal_samples_per_machine
+        sampling["source_count_delta_from_nominal"] = ({key: value - nominal_samples_per_machine
+            for key, value in source_counts.items() if isinstance(value, int) and not isinstance(value, bool)}
+            if isinstance(source_counts, dict) else None)
         retry_events = [mid for event, mid, _ in final.get("audit", []) if event == "retry"]
         http_latencies = [row["latency_ms"] for row in proxy.response_observations
                           if isinstance(row.get("latency_ms"), (int, float))]
@@ -370,20 +603,51 @@ async def run_profile(*, profile: str, workdir: Path, api_url: str, token: str,
                          for code in (200, 201, 202, 400, 401, 403, 404, 429, 500, 502, 503)}
         events_by_id: dict[str, dict[str, list[dict]]] = {}
         for row in final.get("timing_audit", []):
-            events_by_id.setdefault(row["message_id"], {}).setdefault(row["event"], []).append(row)
+            if isinstance(row, dict) and isinstance(row.get("message_id"), str) and isinstance(row.get("event"), str):
+                events_by_id.setdefault(row["message_id"], {}).setdefault(row["event"], []).append(row)
         outage_origin_latencies, healthy_origin_latencies = [], []
-        for events in events_by_id.values():
+        recovery_period_latencies, steady_healthy_latencies, unclassified_healthy_latencies = [], [], []
+        source_epoch_by_id, ack_epoch_by_id = {}, {}
+        recovery_intervals = []
+        for fault, proof in zip(interruptions, recovery_proofs):
+            window_end = proof.get("recovery_window_ended_epoch")
+            recovery_intervals.append((fault.get("ended_epoch"), window_end))
+        for message_id, events in events_by_id.items():
             sources = events.get("source_read", [])
             acknowledgements = events.get("sqlite_ack_commit_complete", [])
+            if sources:
+                source = min(sources, key=lambda item: item.get("monotonic_ns", 0))
+                source_epoch = source.get("recorded_at")
+                if isinstance(source_epoch, (int, float)) and not isinstance(source_epoch, bool) and math.isfinite(source_epoch):
+                    source_epoch_by_id[message_id] = float(source_epoch)
+            if acknowledgements:
+                ack = min(acknowledgements, key=lambda item: item.get("monotonic_ns", 0))
+                ack_epoch = ack.get("recorded_at")
+                if isinstance(ack_epoch, (int, float)) and not isinstance(ack_epoch, bool) and math.isfinite(ack_epoch):
+                    ack_epoch_by_id[message_id] = float(ack_epoch)
             if not sources or not acknowledgements: continue
             source = min(sources, key=lambda item: item.get("monotonic_ns", 0))
             ack = min(acknowledgements, key=lambda item: item.get("monotonic_ns", 0))
             left, right = source.get("monotonic_ns"), ack.get("monotonic_ns")
             if not isinstance(left, int) or not isinstance(right, int) or right < left: continue
             latency = (right-left)/1_000_000
-            origin = float(source.get("recorded_at", 0))
+            origin = source_epoch_by_id.get(message_id)
+            if origin is None: continue
             is_outage = any(item["started_epoch"] <= origin <= item["ended_epoch"] for item in interruptions)
             (outage_origin_latencies if is_outage else healthy_origin_latencies).append(latency)
+            if not is_outage:
+                in_recovery = any(isinstance(begin, (int, float)) and isinstance(end, (int, float))
+                    and begin <= origin <= end for begin, end in recovery_intervals)
+                recovery_boundary_unknown = any(isinstance(begin, (int, float)) and end is None
+                    and begin <= origin for begin, end in recovery_intervals)
+                if in_recovery:
+                    recovery_period_latencies.append(latency)
+                elif recovery_boundary_unknown:
+                    unclassified_healthy_latencies.append(latency)
+                else:
+                    steady_healthy_latencies.append(latency)
+        for fault in interruptions:
+            fault.update(_offline_origin_backlog_metrics(fault, source_epoch_by_id, ack_epoch_by_id))
         initial_queue = next((row["queue"] for row in observations if row["queue"].get("total") is not None), {})
         return {"profile": profile, "profile_description": spec["description"],
             "generation_target_seconds": duration, "generation_measured_seconds": round(generation_ended, 3),
@@ -431,7 +695,12 @@ async def run_profile(*, profile: str, workdir: Path, api_url: str, token: str,
                 "source_sample_to_ack_ms": timing["stages"]["source_sample_to_ack_ms"],
                 "coverage_note": timing["coverage_note"]},
             "live_latency_populations_ms": {"healthy_source_read_to_ack": _summary(healthy_origin_latencies),
+                "steady_healthy_source_read_to_ack": _summary(steady_healthy_latencies),
+                "recovery_period_source_read_to_ack": _summary(recovery_period_latencies),
+                "unclassified_healthy_source_read_to_ack": _summary(unclassified_healthy_latencies),
                 "interruption_origin_source_read_to_ack": _summary(outage_origin_latencies),
+                "healthy_population_definition": "All source reads outside planned fault intervals; includes recovery-period messages.",
+                "recovery_population_definition": "Source reads after fault restoration through the observed healthy-recovery-window boundary.",
                 "populations_are_disjoint": True},
             "resource_report": _resource_report(observations, generation_ended, final,
                 post_drain_first, post_drain_second, post_drain_interval),
@@ -474,7 +743,7 @@ def evaluate_acceptance(run: dict, *, generated_ids: set[str], source_ids: set[s
                         manifest_ids: set[str], attempted_ids: set[str], acknowledged_ids: set[str],
                         persisted_ids: set[str], receipt_ids: set[str], unknown_ids: set[str],
                         missing_ids: set[str], duplicate_rows: int, snapshot_ordering_verified: bool,
-                        settlement_confirmed: bool, resource_measurements_available: bool) -> list[str]:
+                        settlement_confirmed: bool, resource_validation: dict) -> list[str]:
     """Shared fail-closed acceptance used by short disposable-PG and protected long profiles."""
     failures = []
     target_raw = run.get("generation_target_seconds")
@@ -523,8 +792,14 @@ def evaluate_acceptance(run: dict, *, generated_ids: set[str], source_ids: set[s
     if any(not isinstance(proxy.get(key), int) or isinstance(proxy.get(key), bool) or proxy.get(key) != 0
            for key in ("upstream_transport_error_count", "upstream_http_error_count")):
         failures.append("unexpected_transport_failure_observed")
-    if resource_measurements_available is not True:
+    if not isinstance(resource_validation, dict) or resource_validation.get("available") is not True:
         failures.append("required_resource_measurement_unavailable")
+    performance = (resource_validation.get("performance_criteria")
+        if isinstance(resource_validation, dict) else {})
+    zero_growth = performance.get("post_drain_growth_zero") if isinstance(performance, dict) else None
+    if isinstance(resource_validation, dict) and resource_validation.get("available") is True:
+        if not isinstance(zero_growth, dict) or zero_growth.get("passed") is not True:
+            failures.append("post_drain_queue_growth_nonzero")
     if (not isinstance(faults, list) or not faults or not all(
             isinstance(item, dict)
             and isinstance(item.get("blocked_requests"), int) and not isinstance(item.get("blocked_requests"), bool)
