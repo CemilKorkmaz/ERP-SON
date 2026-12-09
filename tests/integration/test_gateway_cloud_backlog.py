@@ -852,7 +852,7 @@ def test_shared_recovery_acceptance_all_a_b_c_on_disposable_postgres17(
         def record(self, rows):
             self.recorded_ids.update(str(row["message_id"]) for row in rows)
 
-    evidence = RunEvidence()
+    recorder = RunEvidence()
 
     async def execute_all():
         await proxy.start()
@@ -864,7 +864,7 @@ def test_shared_recovery_acceptance_all_a_b_c_on_disposable_postgres17(
                 case_dir = tmp_path / name
                 case_dir.mkdir()
                 outcome, _ids, _committed, run_id = await scenario(
-                    case_dir, proxy, ctx["token"], evidence)
+                    case_dir, proxy, ctx["token"], recorder)
                 results[name] = outcome
                 run_ids.append(run_id)
                 assert outcome["status"] == "passed", outcome.get("acceptance_failed_conditions")
@@ -905,26 +905,26 @@ def test_shared_recovery_acceptance_all_a_b_c_on_disposable_postgres17(
     saved = json.loads(report_path.read_text(encoding="utf-8"))
     for name in ("scenario_a", "scenario_b", "scenario_c"):
         details = results[name]
-        evidence = {"accepted": details["status"] == "passed",
-                    "final_queue_measurements": details["final_queue_measurements"],
-                    "acceptance_failed_conditions": details["acceptance_failed_conditions"],
-                    "retry_audit_events": details.get("retry_count"),
-                    "expected_transport_failure_requests": details.get("expected_transport_failure_count")}
+        report_evidence = {"accepted": details["status"] == "passed",
+                           "final_queue_measurements": details["final_queue_measurements"],
+                           "acceptance_failed_conditions": details["acceptance_failed_conditions"],
+                           "retry_audit_events": details.get("retry_count"),
+                           "expected_transport_failure_requests": details.get("expected_transport_failure_count")}
         if name == "scenario_a":
-            evidence.update(outage_seconds=details["outage_seconds"],
-                            offline_queue_peak=details.get("offline_queue_peak"),
-                            retry_attempts_max=details.get("retry_attempts_max"))
+            report_evidence.update(outage_seconds=details["outage_seconds"],
+                                   offline_queue_peak=details.get("offline_queue_peak"),
+                                   retry_attempts_max=details.get("retry_attempts_max"))
         elif name == "scenario_b":
-            evidence.update(restart_to_first_source_seconds=details.get("restart_to_first_source_seconds"),
-                            source_observed_while_transport_blocked=details.get("source_observed_while_transport_blocked"),
-                            gateway_restart_startup_seconds=details.get("gateway_restart_startup_seconds"),
-                            lease_recovery_seconds=details.get("lease_recovery_seconds"))
+            report_evidence.update(restart_to_first_source_seconds=details.get("restart_to_first_source_seconds"),
+                                   source_observed_while_transport_blocked=details.get("source_observed_while_transport_blocked"),
+                                   gateway_restart_startup_seconds=details.get("gateway_restart_startup_seconds"),
+                                   lease_recovery_seconds=details.get("lease_recovery_seconds"))
         else:
-            evidence.update(targeted_telemetry_exactly_one=details.get("targeted_telemetry_exactly_one"),
-                            targeted_receipt_exactly_one=details.get("targeted_receipt_exactly_one"))
+            report_evidence.update(targeted_telemetry_exactly_one=details.get("targeted_telemetry_exactly_one"),
+                                   targeted_receipt_exactly_one=details.get("targeted_receipt_exactly_one"))
         letter = name[-1].upper()
         print(f"::notice title=Phase 2.4.1 shared harness Scenario {letter}::"
-              + json.dumps(evidence, sort_keys=True))
+              + json.dumps(report_evidence, sort_keys=True))
     assert saved["scenario_final_queue_measurements"] == report["scenario_final_queue_measurements"]
     assert all(saved["scenario_acceptance_failed_conditions"][name] == []
                for name in ("scenario_a", "scenario_b", "scenario_c"))
@@ -932,7 +932,7 @@ def test_shared_recovery_acceptance_all_a_b_c_on_disposable_postgres17(
     assert results["scenario_a"]["retry_count"] > 0
     assert results["scenario_b"]["source_observed_while_transport_blocked"] is True
     assert results["scenario_c"]["targeted_idempotency"]["passed"] is True
-    assert evidence.recorded_ids
+    assert recorder.recorded_ids
 
 
 @pytest.mark.integration
