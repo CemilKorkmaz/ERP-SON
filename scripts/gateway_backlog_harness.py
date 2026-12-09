@@ -103,8 +103,8 @@ def seed_historical_queue(sqlite_path: Path, manifest_path: Path, machine_ids: t
 def queue_snapshot(sqlite_path: Path, historical_ids: set[str] | None = None) -> dict:
     """Read safe queue counts plus private audit evidence; raw IDs stay in this process."""
     if not sqlite_path.is_file():
-        return {"exists": False, "total": 0, "history": 0, "live": 0, "blocked": 0,
-                "in_flight": 0, "in_flight_batches": 0, "failed": 0, "generated_ids": set(), "attempted_ids": set(),
+        return {"exists": False, "total": None, "history": None, "live": None, "blocked": None,
+                "in_flight": None, "in_flight_batches": None, "failed": None, "generated_ids": set(), "attempted_ids": set(),
                 "acknowledged_ids": set(), "live_source_ids": set(), "live_source_manifest_ids": set(),
                 "live_source_manifest_count": 0, "live_origin_pending_ids": set(),
                 "retrying_pending_count": 0, "retry_attempts_max": 0, "retry_wait_seconds_max": 0.0,
