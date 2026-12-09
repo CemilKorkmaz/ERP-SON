@@ -47,4 +47,6 @@ Kayıp-ACK hedef kimliği için ayrı reconciliation; aynı kimliğin tekrar gö
 
 ## Doğrulamalar ve belirsizlikler
 
-Yerel ortak kabul/rapor testleri: `tests/test_gateway_recovery_acceptance.py` — ilk çalıştırmada **9 passed**. Python derleme ve `git diff --check` başarılı. PostgreSQL 17, 120 saniyelik tam A senaryosu, tarayıcı/OPC UA ve nihai CI exact-SHA doğrulaması sonuçları PR açıldıktan sonra buraya linkleriyle eklenecek. Bu rapor güncellenene kadar bu doğrulamalar tamamlanmış gibi değerlendirilmemelidir.
+Yerelde `.venv/bin/pytest -q --tb=short` **143 passed, 29 skipped** verdi; atlanan testler PostgreSQL 17/CI servis gerektirir. Ortak kabul birim testleri **9 passed**. `py_compile` ve `git diff --check` başarılı.
+
+PR #16, PostgreSQL 17 disposable servisi ve sentetik kimlik bilgileriyle hem mevcut A/B/C sender regressions hem de `cloud_gateway_offline_recovery_e2e._scenario_a/_scenario_b/_scenario_c` gerçek senaryo fonksiyonlarını çalıştıran yeni entegrasyon testi içerir. Testin başarılı olması, bu fonksiyonların her birinde gerçek durdurma sonrası sayaçların `total/history/live/blocked/in_flight/failed = 0`, kabul nedenlerinin boş ve C hedef telemetry/receipt sayılarının ayrı ayrı bir olduğunu doğrular. CI ayrıca yavaş başarılı yanıtlı 3.500 backlog, Playwright/Chromium ve frontend build adımlarını çalıştırır. Exact-SHA workflow ve PR CI bağlantıları doğrulama tamamlandıktan sonra buraya eklenecek. Bunlar disposable PostgreSQL kanıtıdır, Supabase kanıtı değildir.

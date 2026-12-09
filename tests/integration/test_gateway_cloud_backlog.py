@@ -903,6 +903,28 @@ def test_shared_recovery_acceptance_all_a_b_c_on_disposable_postgres17(
     }
     _write_report(report)
     saved = json.loads(report_path.read_text(encoding="utf-8"))
+    for name in ("scenario_a", "scenario_b", "scenario_c"):
+        details = results[name]
+        evidence = {"accepted": details["status"] == "passed",
+                    "final_queue_measurements": details["final_queue_measurements"],
+                    "acceptance_failed_conditions": details["acceptance_failed_conditions"],
+                    "retry_audit_events": details.get("retry_count"),
+                    "expected_transport_failure_requests": details.get("expected_transport_failure_count")}
+        if name == "scenario_a":
+            evidence.update(outage_seconds=details["outage_seconds"],
+                            offline_queue_peak=details.get("offline_queue_peak"),
+                            retry_attempts_max=details.get("retry_attempts_max"))
+        elif name == "scenario_b":
+            evidence.update(restart_to_first_source_seconds=details.get("restart_to_first_source_seconds"),
+                            source_observed_while_transport_blocked=details.get("source_observed_while_transport_blocked"),
+                            gateway_restart_startup_seconds=details.get("gateway_restart_startup_seconds"),
+                            lease_recovery_seconds=details.get("lease_recovery_seconds"))
+        else:
+            evidence.update(targeted_telemetry_exactly_one=details.get("targeted_telemetry_exactly_one"),
+                            targeted_receipt_exactly_one=details.get("targeted_receipt_exactly_one"))
+        letter = name[-1].upper()
+        print(f"::notice title=Phase 2.4.1 shared harness Scenario {letter}::"
+              + json.dumps(evidence, sort_keys=True))
     assert saved["scenario_final_queue_measurements"] == report["scenario_final_queue_measurements"]
     assert all(saved["scenario_acceptance_failed_conditions"][name] == []
                for name in ("scenario_a", "scenario_b", "scenario_c"))
