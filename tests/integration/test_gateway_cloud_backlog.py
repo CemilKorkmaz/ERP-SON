@@ -909,7 +909,8 @@ def test_shared_recovery_acceptance_all_a_b_c_on_disposable_postgres17(
                            "final_queue_measurements": details["final_queue_measurements"],
                            "acceptance_failed_conditions": details["acceptance_failed_conditions"],
                            "retry_audit_events": details.get("retry_count"),
-                           "expected_transport_failure_requests": details.get("expected_transport_failure_count")}
+                           "expected_transport_failure_requests": details.get("expected_transport_failure_count"),
+                           "lost_ack_requests": details.get("committed_ack_lost_count")}
         if name == "scenario_a":
             report_evidence.update(outage_seconds=details["outage_seconds"],
                                    offline_queue_peak=details.get("offline_queue_peak"),
