@@ -470,13 +470,66 @@ def test_soak_report_is_allowlisted_integrated_and_missing_measurements_fail_clo
     assert report["gateway_long_running_soak"]["generation_measured_seconds"] == 3600
     assert report["metrics"]["gateway_soak_selected"] is True and report["metrics"]["gateway_soak_fault_count"] == 3
     assert report["gateway_long_running_soak"]["failure_category"] == "other"
-    assert report["gateway_long_running_soak"]["failed_conditions"] == ["database_missing_ids"]
+    assert report["gateway_long_running_soak"]["failed_conditions"] == ["other", "other"]
     sampling = report["gateway_long_running_soak"]["sampling_metrics"]
     assert sampling["source_read_count_by_machine"] == {"machine_1": 10, "machine_2": 10, "machine_3": 10}
     assert sampling["reference_is_acceptance_gate"] is False
     assert "token" not in content and SYNTHETIC_TOKEN not in content
     assert "generation_ledger" not in content
     assert "Phase 2.4.2 Gateway one-hour soak" in (output / "cloud-integration-report.md").read_text()
+
+    complete = json.loads(json.dumps(raw))
+    complete.update(failure_category=None, failed_conditions=[], source_reads_continue_during_fault=True,
+        gateway_process_terminated_by_harness=False, gateway_shutdown={"graceful": True},
+        resource_report_available=True, sqlite_integrity="ok", sqlite_bytes=4096, sqlite_wal_bytes=0,
+        snapshot_ordering_verified=True, cleanup_attempted=True, cleanup_succeeded=True,
+        settlement={"settled": True},
+        queue_id_reconciliation={key: True for key in ("generated_equals_source",
+            "independent_manifest_matches_source", "attempted_equals_acknowledged",
+            "acked_equals_persisted", "telemetry_equals_receipts")},
+        generated_ids_count=100, durably_queued_ids_count=100, source_read_ids_count=100,
+        independent_manifest_ids_count=100, attempted_ids_count=100, acknowledged_ids_count=100,
+        sqlite_deleted_ids_count=100, persisted_telemetry_ids_count=100, persisted_receipt_ids_count=100,
+        missing_ids_count=0, unknown_ids_count=0, duplicate_rows=0, missing_receipt_ids_count=0,
+        unknown_receipt_ids_count=0, missing_attempted_ids_count=0, unknown_attempted_ids_count=0,
+        missing_acknowledged_ids_count=0, unknown_acknowledged_ids_count=0, unresolved_queue_ids_count=0,
+        source_read_manifest_mismatch_count=0)
+    complete["interruptions"] = [{**item, "blocked_requests": 5,
+        "queue_depth_at_start": 0, "queue_depth_before_recovery": 2,
+        "queue_growth_during_fault": 2, "blocked_http_requests_per_second": .2,
+        "blocked_batch_requests_per_second": .2, "blocked_heartbeat_requests_per_second": 0}
+        for item in complete["interruptions"]]
+    complete["recovery_proofs"] = [{**item, "healthy_window_target_seconds": 30,
+        "healthy_window_observed_seconds": 30} for item in complete["recovery_proofs"]]
+    complete["resource_report"] = {"gateway": {"availability": True}, "api": {"availability": True},
+        "queue": {"backlog_growth_during_generation": 2, "drain_growth_after_generation_end": -2,
+            "post_drain_growth": 0, "availability": {"backlog_growth_during_generation": True,
+                "drain_growth_after_generation_end": True, "post_drain_growth": True}}}
+    complete["final_queue"] = {key: 0 for key in
+        ("pending", "history_pending", "live_pending", "in_flight", "blocked_pending", "failed")}
+    complete["sampling_metrics"].update(clock_anomaly_count=0)
+    complete.update(http_metrics={"response_latency_ms": {"count": 10}},
+        gateway_timing_aggregates={"clock_or_stamp_anomaly_count": 0},
+        live_latency_populations_ms={"populations_are_disjoint": True,
+            "healthy_source_read_to_ack": {"count": 99},
+            "interruption_origin_source_read_to_ack": {"count": 1}},
+        proxy={"upstream_transport_error_count": 0, "upstream_http_error_count": 0},
+        retry_populations={key: 1 for key in (
+            "retry_message_attempt_events", "unique_messages_retried", "attempted_message_ids",
+            "http_batch_request_count", "healthy_forwarded_batch_count",
+            "http_request_count_including_heartbeat", "heartbeat_request_count",
+            "fault_http_response_count", "fault_batch_attempt_count", "fault_heartbeat_request_count",
+            "fault_other_request_count", "fault_message_attempt_count")})
+    complete["retry_populations"]["request_count_by_population"] = {"batch": 1, "heartbeat": 1}
+    complete_path = tmp_path / "complete-soak.json"
+    complete_path.write_text(json.dumps(complete))
+    complete_output = tmp_path / "complete-soak-report"
+    accepted = subprocess.run([sys.executable, str(ROOT / "scripts/cloud_integration_report.py"),
+        "--workflow-status", "success", "--gateway-soak", str(complete_path),
+        "--gateway-soak-requested", "--output-dir", str(complete_output)], cwd=ROOT,
+        capture_output=True, text=True, check=False)
+    assert accepted.returncode == 0, accepted.stderr
+    assert json.loads((complete_output / "cloud-integration-report.json").read_text())["selected_checks_passed"] is True
 
     missing_output = tmp_path / "missing-soak-report"
     missing = subprocess.run([sys.executable, str(ROOT / "scripts/cloud_integration_report.py"),

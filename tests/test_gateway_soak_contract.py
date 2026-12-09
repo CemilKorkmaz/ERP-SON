@@ -14,8 +14,8 @@ from gateway_recovery_harness import GatewayFaultProxy
 
 def _accepted_run():
     return {"generation_target_seconds": 180, "generation_measured_seconds": 180,
-        "interruptions": [{"blocked_requests": 1, "requested_duration_seconds": 30,
-            "measured_duration_seconds": 30, "queue_depth_at_start": 0,
+        "interruptions": [{"blocked_requests": 1, "blocked_batches": 1, "blocked_messages": 1,
+            "requested_duration_seconds": 30, "measured_duration_seconds": 30, "queue_depth_at_start": 0,
             "queue_depth_before_recovery": 1, "queue_growth_during_fault": 1}],
         "recovery_proofs": [{"recovery_observed": True,
             "healthy_window_target_seconds": 30, "healthy_window_observed_seconds": 30}],

@@ -529,6 +529,10 @@ def evaluate_acceptance(run: dict, *, generated_ids: set[str], source_ids: set[s
             isinstance(item, dict)
             and isinstance(item.get("blocked_requests"), int) and not isinstance(item.get("blocked_requests"), bool)
             and item["blocked_requests"] > 0
+            and isinstance(item.get("blocked_batches"), int) and not isinstance(item.get("blocked_batches"), bool)
+            and item["blocked_batches"] > 0
+            and isinstance(item.get("blocked_messages"), int) and not isinstance(item.get("blocked_messages"), bool)
+            and item["blocked_messages"] > 0
             and isinstance(item.get("requested_duration_seconds"), (int, float))
             and not isinstance(item.get("requested_duration_seconds"), bool)
             and isinstance(item.get("measured_duration_seconds"), (int, float))
