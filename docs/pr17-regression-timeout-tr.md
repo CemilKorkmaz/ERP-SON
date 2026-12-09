@@ -16,8 +16,10 @@
 
 ## Doğrulama durumu
 
-- Kesin PostgreSQL komutunun bu çalışma alanında çalıştırılması mümkün olmadı: kullanılabilir Docker/Podman veya yerel PostgreSQL sunucusu/istemcisi yok. Dolayısıyla bu değişiklik için yeni gerçek çalışma süresi ölçümü yok; yukarıdaki geçmiş süreler yeni ölçüm olarak sunulmuyor.
-- Gerçek bulut iş akışı çalıştırılmadı ve dispatch edilmedi. Gizli bilgi kullanmayan PR CI doğrulaması, son SHA üzerindeki sonucu alındığında rapora eklenecek.
+- Son SHA `b957e563cb7893b2e230e40796bd780b87a39874` için gizli bilgi içermeyen push CI (`48283596234`) ve PR CI (`48283623050`) başarılı.
+- PostgreSQL 17 içeren PR CI test adımı 15 dk 45 sn; push CI eşdeğer adımı 16 dk sürdü. Bu CI adımı `pytest -q -s --tb=short` çalıştırır ve ek olarak CI rol test değişkenleri tanımlar. Dolayısıyla bunlar gerçek tam PostgreSQL suite süreleridir; fakat `local-regression` içindeki `pytest -q --tb=short` komutu/ortamının birebir ölçümü değildir.
+- Bu çalışma alanında Docker/Podman veya yerel PostgreSQL hizmeti bulunmadığından, exact cloud-regression komutu burada çalıştırılamadı. 45 dakika seçimi, yeni CI suite ölçümleri ve tarihsel yavaş-regresyon süresiyle sınırlandırılmıştır.
+- Gerçek bulut iş akışı çalıştırılmadı ve dispatch edilmedi.
 
 ## Verimlilik önerileri — onay bekliyor
 
