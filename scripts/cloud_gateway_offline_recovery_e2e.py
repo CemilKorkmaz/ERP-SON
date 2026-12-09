@@ -27,6 +27,7 @@ if str(ROOT / "scripts") not in sys.path:
 
 from backend.scripts.cloud_ci_roles import FACTORY, GATEWAY, MACHINES, PROJECT_REF, TENANT_A
 from gateway_backlog_harness import queue_snapshot, timing_aggregates
+from gateway_recovery_acceptance import recovery_acceptance, targeted_idempotency_acceptance, validated_count
 from gateway_recovery_harness import GatewayFaultProxy, ProductionGatewayRun
 
 RUN_IDS: set[str] = set()
@@ -57,6 +58,8 @@ REPORT_FIELDS = (
     "sampling_during_gateway_downtime", "lost_ack_ids_retained", "same_id_retried",
     "idempotent_one_telemetry_one_receipt", "connection_budget", "startup_guard_checks",
     "workload_started", "workload_duration_seconds", "cleanup_attempted", "cleanup_succeeded", "secret_free",
+    "scenario_final_queue_measurements", "scenario_acceptance_failed_conditions",
+    "blocked_proxy_http_response_count", "lost_ack_request_count",
 )
 
 
@@ -91,7 +94,11 @@ def _write_report(report: dict) -> None:
         ("post_restore_sampling_seconds", "Sampling after restore (s)"),
         ("post_restore_drain_seconds", "Recovery drain (s)"),
         ("post_recovery_live_ack_latency_ms", "Post-recovery live source-to-ACK (ms)"),
-        ("expected_transport_failure_count", "Intentional outage and lost-ACK transport failures"),
+        ("retry_count", "Per-message retry audit events (not HTTP requests)"),
+        ("expected_transport_failure_count", "Intentional blocked/lost-ACK request events (not per-message retries)"),
+        ("blocked_proxy_http_response_count", "Intentional proxy HTTP 503 responses (batch request population)"),
+        ("lost_ack_request_count", "Committed requests whose response was deliberately withheld"),
+        ("http_transport_error_count", "Actual proxy-to-upstream transport exceptions"),
         ("unexpected_transport_failure_count", "Unexpected upstream transport/HTTP failures"),
         ("healthy_live_latency_ms", "Healthy-network live source-to-ACK (ms)"),
         ("offline_origin_latency_ms", "Offline-origin live source-to-ACK (ms)"),
@@ -112,6 +119,10 @@ def _write_report(report: dict) -> None:
         ("idempotent_one_telemetry_one_receipt", "Scenario C idempotency"),
         ("sqlite_integrity", "SQLite integrity checks"),
         ("queue_empty", "Final queues empty"),
+        ("scenario_final_queue_measurements", "Post-stop SQLite queue counts (null means unavailable)"),
+        ("scenario_acceptance_failed_conditions", "Per-scenario acceptance failure reasons"),
+        ("blocked_proxy_http_response_count", "Intentional blocked proxy HTTP 503 responses (not retry audit events)"),
+        ("lost_ack_request_count", "Committed-but-delayed/lost ACK requests (not blocked outage requests)"),
         ("runtime_connection_budget", "Runtime connection budget"),
         ("recovery_limits", "Configured timeout, lease, and retry limits (not a delivery-time guarantee)"),
         ("cleanup_succeeded", "Scoped cleanup"),
@@ -189,7 +200,7 @@ def _sampling_metrics(sqlite_path: Path, target_seconds: float = 2.0) -> dict:
 
 
 def _lease_ids(sqlite_path: Path) -> tuple[set[str], dict[str, float]]:
-    if not sqlite_path.exists():
+    if not sqlite_path.is_file():
         return set(), {}
     with sqlite3.connect(str(sqlite_path), timeout=2) as db:
         rows = db.execute("SELECT message_id,lease_until FROM outbound WHERE lease_owner IS NOT NULL").fetchall()
@@ -197,9 +208,14 @@ def _lease_ids(sqlite_path: Path) -> tuple[set[str], dict[str, float]]:
     return {mid for mid, until in leases.items() if until > time.time()}, leases
 
 
-def _integrity(sqlite_path: Path) -> str:
-    with sqlite3.connect(str(sqlite_path), timeout=5) as db:
-        return str(db.execute("PRAGMA integrity_check").fetchone()[0])
+def _integrity(sqlite_path: Path) -> str | None:
+    if not sqlite_path.is_file():
+        return None
+    try:
+        with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True, timeout=5) as db:
+            return str(db.execute("PRAGMA integrity_check").fetchone()[0])
+    except sqlite3.Error:
+        return None
 
 
 def _seed_history(sqlite_path: Path, machine_ids: tuple[str, ...], count: int = 60) -> set[str]:
@@ -403,16 +419,28 @@ async def _scenario_a(temp: Path, proxy: GatewayFaultProxy, token: str, cleanup)
         sampling = _sampling_metrics(sqlite_path)
         offline_sampling_ok = len(source_counts) > 80 and len(set(source_counts)) > 1
         fair_ok = live_claims > 0 and history_claims > 0
-        result.update({"status": "passed" if (stopped.get("graceful") and int(final.get("total") or -1) == 0
-                and int(final.get("failed") or 0) == 0 and unexpected_transport == 0
-                and len(source_ids - generated) == 0 and len(generated - acked) == 0
-                and offline_sampling_ok and fair_ok and post_recovery_latency
-                and first_offline_backlog_drained is not None
-                and fault_removed - fault_started >= 120 and time.monotonic() - restore_mono >= 120
-                and peak - offline_initial_depth > 0 and offline_committed_ids_retained
-                and expected_outage_failures > 0 and retries > 0
-                and proxy.blocked_request_count > blocked_before and peak < 500 and peak_inflight_batches <= 3
-                and peak_retry_wait_seconds <= 300) else "failed",
+        a_extra = []
+        for ok, reason in ((unexpected_transport == 0, "unexpected_upstream_failure"),
+                (not (source_ids - generated), "source_witness_without_durable_enqueue"),
+                (offline_sampling_ok, "offline_sampling_not_observed"), (fair_ok, "fair_recovery_not_observed"),
+                (bool(post_recovery_latency), "post_recovery_live_ack_missing"),
+                (first_offline_backlog_drained is not None, "offline_backlog_drain_missing"),
+                (fault_removed - fault_started >= 120, "outage_shorter_than_120_seconds"),
+                (time.monotonic() - restore_mono >= 120, "post_restore_sampling_shorter_than_120_seconds"),
+                (peak - offline_initial_depth > 0, "offline_queue_did_not_grow"),
+                (offline_committed_ids_retained, "offline_committed_ids_not_retained"),
+                (expected_outage_failures > 0 and retries > 0, "intentional_outage_retry_not_observed"),
+                (proxy.blocked_request_count > blocked_before, "blocked_transport_not_observed"),
+                (peak < 500 and peak_inflight_batches <= 3, "offline_queue_or_inflight_bound_exceeded"),
+                (peak_retry_wait_seconds <= 300, "retry_wait_cap_exceeded")):
+            if not ok: a_extra.append(reason)
+        acceptance = recovery_acceptance(final, sqlite_integrity=_integrity(sqlite_path),
+            graceful_shutdown=stopped.get("graceful") is True, generated_ids=generated,
+            acknowledged_ids=acked, additional_failures=a_extra)
+        result.update({"status": "passed" if acceptance["passed"] else "failed",
+            "acceptance_failed_conditions": acceptance["failed_conditions"],
+            "final_queue_measurements": acceptance["final_queue_measurements"],
+            "queue_measurement_available": acceptance["queue_measurement_available"],
             "warmup_acknowledged": healthy_before, "outage_seconds": round(fault_removed - fault_started, 3),
             "fault_timeline_utc": {"activated_at": datetime.fromtimestamp(fault_started, timezone.utc).isoformat(),
                 "first_failed_gateway_request_observed_at": (datetime.fromtimestamp(proxy.first_blocked_request_at, timezone.utc).isoformat()
@@ -430,7 +458,7 @@ async def _scenario_a(temp: Path, proxy: GatewayFaultProxy, token: str, cleanup)
             "offline_proxy_failures": expected_outage_failures,
             "expected_transport_failure_count": expected_outage_failures,
             "unexpected_transport_failure_count": unexpected_transport,
-            "error_queue_count": int(final.get("failed") or 0),
+            "error_queue_count": validated_count(final, "failed"),
             "source_ids": len(source_ids), "generated_ids": len(generated), "acknowledged_ids": len(acked),
             "acknowledged_count": len(acked),
             "source_witness_mismatch_count": len(source_ids - generated),
@@ -451,7 +479,8 @@ async def _scenario_a(temp: Path, proxy: GatewayFaultProxy, token: str, cleanup)
                 "p95": _percentile(healthy_latency, .95), "max": max(healthy_latency, default=None)},
             "offline_origin_latency_ms": {"count": len(offline_latency), "p50": _percentile(offline_latency, .5),
                 "p95": _percentile(offline_latency, .95), "max": max(offline_latency, default=None)},
-            "queue_empty": int(final.get("total") or -1) == 0,
+            "queue_empty": acceptance["queue_measurement_available"]
+                and all(value == 0 for value in acceptance["final_queue_measurements"].values()),
             "sqlite_integrity": _integrity(sqlite_path), "graceful_stop": stopped.get("graceful"),
             "drain_after_minimum_sampling_seconds": first_offline_backlog_drained,
             "committed_ids_count": len(generated | history_ids)})
@@ -513,26 +542,44 @@ async def _scenario_b(temp: Path, proxy: GatewayFaultProxy, token: str, cleanup)
             raise RuntimeError("manifest_changed_while_gateway_stopped")
         gateway_down_at = time.monotonic()
         db_identity_before = (sqlite_path.resolve(), gateway.config_path.resolve())
-        await gateway.start()
+        restart_wall_started = time.time()
         restart_started = time.monotonic()
+        await gateway.start()
+        restart_ready_at = time.monotonic()
         restart_startup_seconds = gateway.startup_duration_seconds
+        first_source_elapsed = None
+
+        def observe_first_restarted_source() -> None:
+            nonlocal first_source_elapsed
+            if first_source_elapsed is not None:
+                return
+            observed = queue_snapshot(sqlite_path)
+            prior_manifest = set(down_manifest_after)
+            for event in observed.get("timing_audit", []):
+                if (event.get("event") == "source_read"
+                        and event.get("message_id") not in prior_manifest
+                        and isinstance(event.get("recorded_at"), (int, float))
+                        and event["recorded_at"] >= restart_wall_started):
+                    first_source_elapsed = max(0.0, float(event["recorded_at"]) - restart_wall_started)
+                    break
+
+        observe_first_restarted_source()
         if db_identity_before != (sqlite_path.resolve(), gateway.config_path.resolve()):
             raise RuntimeError("restart_database_or_config_identity_changed")
         # Wait until every in-flight lease present at termination has expired; bounded by the
         # concrete persisted lease timestamps, not an assumed sleep value.
         lease_deadline = max(lease_times.values(), default=time.time())
         while time.time() < lease_deadline + 1:
+            observe_first_restarted_source()
             await asyncio.sleep(min(1.0, max(.05, lease_deadline + 1 - time.time())))
         lease_recovered = time.monotonic()
+        observe_first_restarted_source()
         proxy.blocked = False
-        first_source_elapsed = None
         first_ack_elapsed = None
         deadline = time.monotonic() + 180
         while time.monotonic() < deadline:
             snapshot = queue_snapshot(sqlite_path)
-            manifest = set(snapshot.get("live_source_manifest_ids", set()))
-            if first_source_elapsed is None and manifest - down_manifest_after:
-                first_source_elapsed = time.monotonic() - restart_started
+            observe_first_restarted_source()
             if first_ack_elapsed is None and committed_inflight & set(snapshot.get("acknowledged_ids", set())):
                 first_ack_elapsed = time.monotonic() - restart_started
             pending_original = committed_inflight & set(snapshot.get("outbound_ids", set()))
@@ -550,11 +597,21 @@ async def _scenario_b(temp: Path, proxy: GatewayFaultProxy, token: str, cleanup)
         cleanup.record([{"message_id": mid} for mid in ids])
         unexpected_transport = (proxy.upstream_transport_error_count - upstream_transport_before
                                 + proxy.upstream_http_error_count - upstream_http_before)
-        result.update({"status": "passed" if (stopped.get("graceful") and int(final.get("total") or -1) == 0
-                and int(final.get("failed") or 0) == 0 and unexpected_transport == 0
-                and set(final.get("generated_ids", set())) <= set(final.get("acknowledged_ids", set()))
-                and committed_inflight <= set(final.get("acknowledged_ids", set()))
-                and first_source_elapsed is not None and first_ack_elapsed is not None) else "failed",
+        b_extra = []
+        for ok, reason in ((unexpected_transport == 0, "unexpected_upstream_failure"),
+                (committed_inflight <= set(final.get("acknowledged_ids", set())), "committed_inflight_ids_not_acknowledged"),
+                (first_source_elapsed is not None, "restart_source_read_not_observed"),
+                (first_ack_elapsed is not None, "restart_ack_not_observed"),
+                (db_identity_before == (sqlite_path.resolve(), gateway.config_path.resolve()), "restart_database_or_config_changed")):
+            if not ok: b_extra.append(reason)
+        acceptance = recovery_acceptance(final, sqlite_integrity=_integrity(sqlite_path),
+            graceful_shutdown=stopped.get("graceful") is True,
+            generated_ids=set(final.get("generated_ids", set())),
+            acknowledged_ids=set(final.get("acknowledged_ids", set())), additional_failures=b_extra)
+        result.update({"status": "passed" if acceptance["passed"] else "failed",
+            "acceptance_failed_conditions": acceptance["failed_conditions"],
+            "final_queue_measurements": acceptance["final_queue_measurements"],
+            "queue_measurement_available": acceptance["queue_measurement_available"],
             "source_ids": len(_source_manifest_ids(sqlite_path)),
             "generated_ids": len(set(final.get("generated_ids", set()))),
             "acknowledged_count": len(set(final.get("acknowledged_ids", set()))),
@@ -567,9 +624,9 @@ async def _scenario_b(temp: Path, proxy: GatewayFaultProxy, token: str, cleanup)
             "expected_transport_failure_count": (proxy.blocked_request_count - blocked_before
                 + proxy.dropped_ack_count - dropped_before),
             "unexpected_transport_failure_count": unexpected_transport,
-            "error_queue_count": int(final.get("failed") or 0),
+            "error_queue_count": validated_count(final, "failed"),
             "committed_pending_ids_retained": len(committed_inflight & set(before.get("outbound_ids", set()))),
-            "gateway_downtime_seconds": round(restart_started - kill_finished, 3),
+            "gateway_downtime_seconds": round(restart_ready_at - kill_finished, 3),
             "gateway_restart_startup_seconds": restart_startup_seconds,
             "lease_recovery_seconds": round(lease_recovered - restart_started, 3),
             "restart_to_first_source_seconds": None if first_source_elapsed is None else round(first_source_elapsed, 3),
@@ -577,8 +634,11 @@ async def _scenario_b(temp: Path, proxy: GatewayFaultProxy, token: str, cleanup)
             "sampling_during_gateway_downtime": False,
             "same_sqlite_and_config_reused": db_identity_before == (sqlite_path.resolve(), gateway.config_path.resolve()),
             "read_witness_not_committed_count": len(_source_manifest_ids(sqlite_path) - set(final.get("generated_ids", set()))),
-            "queue_empty": int(final.get("total") or -1) == 0,
-            "sqlite_integrity": _integrity(sqlite_path), "graceful_final_stop": stopped.get("graceful")})
+            "queue_empty": acceptance["queue_measurement_available"]
+                and all(value == 0 for value in acceptance["final_queue_measurements"].values()),
+            "sqlite_integrity": _integrity(sqlite_path), "graceful_final_stop": stopped.get("graceful"),
+            "source_observed_while_transport_blocked": first_source_elapsed is not None,
+            "restart_source_timing_method": "gateway_audit.source_read.recorded_at observed from restart attempt while transport remains blocked and prior lease expires"})
         return result, ids, set(final.get("generated_ids", set())), run_id
     except Exception:
         await gateway.stop(graceful=False)
@@ -635,9 +695,34 @@ async def _scenario_c(temp: Path, proxy: GatewayFaultProxy, token: str, cleanup)
         ids |= set(final.get("generated_ids", set())) | _source_manifest_ids(sqlite_path)
         KNOWN_IDS.update(ids)
         cleanup.record([{"message_id": mid} for mid in ids])
-        result.update({"status": "passed" if (repeated == target_ids and retained_ids == target_ids
-                and stopped.get("graceful") and int(final.get("total") or -1) == 0
-                and int(final.get("failed") or 0) == 0) else "failed",
+        telemetry_counts: dict[str, int] = {}
+        receipt_counts: dict[str, int] = {}
+        if target_ids:
+            from sqlalchemy import func, select
+            from backend.app.models import Telemetry, TelemetryIngestionReceipt
+            with cleanup.Session() as db:
+                telemetry_counts = {str(mid): int(count) for mid, count in db.execute(
+                    select(Telemetry.message_id, func.count()).where(Telemetry.message_id.in_(target_ids))
+                    .group_by(Telemetry.message_id)).all()}
+                receipt_counts = {str(mid): int(count) for mid, count in db.execute(
+                    select(TelemetryIngestionReceipt.message_id, func.count())
+                    .where(TelemetryIngestionReceipt.message_id.in_(target_ids))
+                    .group_by(TelemetryIngestionReceipt.message_id)).all()}
+        idempotency = targeted_idempotency_acceptance(target_ids, telemetry_counts, receipt_counts)
+        c_extra = list(idempotency["failed_conditions"])
+        if repeated != target_ids: c_extra.append("lost_ack_ids_not_retried_same_id")
+        if retained_ids != target_ids: c_extra.append("lost_ack_ids_not_retained_before_retry")
+        if not dropped_statuses or any(status != 200 for status in dropped_statuses):
+            c_extra.append("lost_ack_server_commit_unconfirmed")
+        acceptance = recovery_acceptance(final, sqlite_integrity=_integrity(sqlite_path),
+            graceful_shutdown=stopped.get("graceful") is True,
+            generated_ids=set(final.get("generated_ids", set())),
+            acknowledged_ids=set(final.get("acknowledged_ids", set())), additional_failures=c_extra)
+        result.update({"status": "passed" if acceptance["passed"] else "failed",
+            "acceptance_failed_conditions": acceptance["failed_conditions"],
+            "final_queue_measurements": acceptance["final_queue_measurements"],
+            "queue_measurement_available": acceptance["queue_measurement_available"],
+            "targeted_idempotency": idempotency,
             "source_ids": len(_source_manifest_ids(sqlite_path)),
             "generated_ids": len(set(final.get("generated_ids", set()))),
             "acknowledged_count": len(set(final.get("acknowledged_ids", set()))),
@@ -649,8 +734,11 @@ async def _scenario_c(temp: Path, proxy: GatewayFaultProxy, token: str, cleanup)
             "committed_response_status": 200 if dropped_statuses else None,
             "lost_ack_ids_retained_before_retry": len(retained_ids),
             "same_ids_retried": len(repeated), "retry_ids_match": repeated == target_ids,
-            "queue_empty_after_stop": int(final.get("total") or -1) == 0,
-            "error_queue_count": int(final.get("failed") or 0),
+            "queue_empty_after_stop": acceptance["queue_measurement_available"]
+                and all(value == 0 for value in acceptance["final_queue_measurements"].values()),
+            "error_queue_count": acceptance["final_queue_measurements"]["failed"],
+            "targeted_telemetry_exactly_one": idempotency["telemetry_exactly_one_count"],
+            "targeted_receipt_exactly_one": idempotency["receipt_exactly_one_count"],
             "sqlite_integrity": _integrity(sqlite_path), "graceful_final_stop": stopped.get("graceful")})
         return result, ids, set(final.get("generated_ids", set())), run_id
     except Exception:
@@ -785,7 +873,11 @@ def main() -> int:
             for name in ("scenario_a", "scenario_b", "scenario_c"))
         report["retry_count"] = sum(int((report[name] or {}).get("retry_count", 0))
             for name in ("scenario_a", "scenario_b", "scenario_c"))
-        report["http_transport_error_count"] = int((report["scenario_a"] or {}).get("offline_proxy_failures", 0))
+        # True proxy upstream transport exceptions are distinct from intentional HTTP 503s and
+        # response delays used for fault injection. Keep populations explicitly separate.
+        report["http_transport_error_count"] = proxy.upstream_transport_error_count
+        report["blocked_proxy_http_response_count"] = proxy.blocked_request_count
+        report["lost_ack_request_count"] = proxy.dropped_ack_count
         report["expected_transport_failure_count"] = proxy.blocked_request_count + proxy.dropped_ack_count
         report["unexpected_transport_failure_count"] = (proxy.upstream_transport_error_count
             + proxy.upstream_http_error_count)
@@ -831,9 +923,17 @@ def main() -> int:
             and duplicate_count == 0)
         report["sqlite_integrity"] = {name: (report[name] or {}).get("sqlite_integrity")
             for name in ("scenario_a", "scenario_b", "scenario_c")}
-        report["queue_empty"] = all((report[name] or {}).get("queue_empty", (report[name] or {}).get("queue_empty_after_stop")) is True
-            and int((report[name] or {}).get("error_queue_count", 0)) == 0
+        report["queue_empty"] = all((report[name] or {}).get("queue_empty",
+            (report[name] or {}).get("queue_empty_after_stop")) is True
+            and (report[name] or {}).get("queue_measurement_available") is True
+            and (report[name] or {}).get("final_queue_measurements", {}).get("failed") == 0
             for name in ("scenario_a", "scenario_b", "scenario_c"))
+        report["scenario_final_queue_measurements"] = {name: (report[name] or {}).get("final_queue_measurements")
+            for name in ("scenario_a", "scenario_b", "scenario_c")}
+        report["scenario_acceptance_failed_conditions"] = {name: (report[name] or {}).get("acceptance_failed_conditions")
+            for name in ("scenario_a", "scenario_b", "scenario_c")}
+        report["blocked_proxy_http_response_count"] = proxy.blocked_request_count
+        report["lost_ack_request_count"] = proxy.dropped_ack_count
         report["stable_committed_ids"] = (report["scenario_b"] or {}).get("committed_pending_ids_retained")
         report["gateway_downtime_seconds"] = (report["scenario_b"] or {}).get("gateway_downtime_seconds")
         report["gateway_restart_startup_seconds"] = (report["scenario_b"] or {}).get("gateway_restart_startup_seconds")

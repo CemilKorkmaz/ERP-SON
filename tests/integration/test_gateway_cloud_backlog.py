@@ -497,6 +497,7 @@ def test_committed_ingest_with_lost_http_ack_retries_same_id_before_delete(real_
     """FastAPI/PostgreSQL commit survives a lost response; production sender retries same ID."""
     from gateway.core import HttpDelivery, StoreAndForward
     from backend.app.models import Telemetry, TelemetryIngestionReceipt
+    from gateway_recovery_acceptance import targeted_idempotency_acceptance
 
     ctx = real_api_postgres
     store = StoreAndForward(str(tmp_path / "lost-ack-restart.sqlite3"), audit_enabled=True)
@@ -528,9 +529,13 @@ def test_committed_ingest_with_lost_http_ack_retries_same_id_before_delete(real_
         assert sender.send_lane_once("live") == 1
         assert not store.contains(message_id)
         with ctx["AdminSession"]() as db:
-            assert len(db.scalars(select(Telemetry).where(Telemetry.message_id == message_id)).all()) == 1
-            assert len(db.scalars(select(TelemetryIngestionReceipt).where(
-                TelemetryIngestionReceipt.message_id == message_id)).all()) == 1
+            final_telemetry_rows = db.scalars(select(Telemetry).where(
+                Telemetry.message_id == message_id)).all()
+            final_receipt_rows = db.scalars(select(TelemetryIngestionReceipt).where(
+                TelemetryIngestionReceipt.message_id == message_id)).all()
+        exact_once = targeted_idempotency_acceptance({message_id},
+            {message_id: len(final_telemetry_rows)}, {message_id: len(final_receipt_rows)})
+        assert exact_once["passed"] is True, exact_once
         assert store.audit_summary()["acknowledged_ids"] >= {message_id}
         print("::notice title=Phase 2.4.1 Scenario C::" + json.dumps({
             "api_original_commit_confirmed": True,
@@ -556,6 +561,7 @@ def test_production_gateway_120s_offline_and_abrupt_same_file_restart(real_api_p
     from backend.scripts.cloud_ci_roles import TENANT_A, FACTORY, GATEWAY, MACHINES
     from cloud_gateway_offline_recovery_e2e import (_seed_history, _source_manifest_ids, _lease_ids,
         _integrity, _latencies, _post_recovery_live_latencies, _percentile)
+    from gateway_recovery_acceptance import recovery_acceptance
 
     ctx = real_api_postgres
     proxy = GatewayFaultProxy(ctx["api_url"], lost_ack_delay_seconds=12)
@@ -632,6 +638,12 @@ def test_production_gateway_120s_offline_and_abrupt_same_file_restart(real_api_p
             final_a = queue_snapshot(a_path)
             final_queue_empty_at = time.monotonic()
             assert stopped_a["graceful"] and final_a["total"] == 0 and final_a["failed"] == 0
+            a_acceptance = recovery_acceptance(final_a, sqlite_integrity=_integrity(a_path),
+                graceful_shutdown=stopped_a["graceful"], generated_ids=set(final_a["generated_ids"]),
+                acknowledged_ids=set(final_a["acknowledged_ids"]))
+            assert a_acceptance["passed"] is True, a_acceptance
+            assert a_acceptance["final_queue_measurements"] == {
+                "total": 0, "history": 0, "live": 0, "blocked": 0, "in_flight": 0, "failed": 0}
             a_source_ids = _source_manifest_ids(a_path)
             a_generated = set(final_a["generated_ids"]) | history_ids
             a_acked = set(final_a["acknowledged_ids"])
@@ -767,6 +779,11 @@ def test_production_gateway_120s_offline_and_abrupt_same_file_restart(real_api_p
             stopped_b = await b_run.stop(graceful=True)
             final_b = queue_snapshot(b_path)
             assert stopped_b["graceful"] and final_b["total"] == 0 and final_b["failed"] == 0
+            b_acceptance = recovery_acceptance(final_b, sqlite_integrity=_integrity(b_path),
+                graceful_shutdown=stopped_b["graceful"], generated_ids=set(final_b["generated_ids"]),
+                acknowledged_ids=set(final_b["acknowledged_ids"]))
+            assert b_acceptance["passed"] is True, b_acceptance
+            assert b_acceptance["final_queue_measurements"]["total"] == 0
             assert _integrity(b_path) == "ok"
             b_source_ids = _source_manifest_ids(b_path)
             b_generated = set(final_b["generated_ids"])
@@ -811,6 +828,112 @@ def test_production_gateway_120s_offline_and_abrupt_same_file_restart(real_api_p
             await proxy.close()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.integration
+def test_shared_recovery_acceptance_all_a_b_c_on_disposable_postgres17(
+        real_api_postgres, tmp_path, monkeypatch):
+    """Exercise the actual cloud A/B/C harness and report writer on disposable PostgreSQL 17."""
+    from cloud_gateway_offline_recovery_e2e import (
+        _scenario_a, _scenario_b, _scenario_c, _write_report,
+    )
+    from gateway_recovery_harness import GatewayFaultProxy
+    from backend.scripts.cloud_ci_roles import FACTORY, GATEWAY, MACHINES, TENANT_A
+
+    ctx = real_api_postgres
+    proxy = GatewayFaultProxy(ctx["api_url"], lost_ack_delay_seconds=35)
+
+    class RunEvidence:
+        Session = ctx["RuntimeSession"]
+
+        def __init__(self):
+            self.recorded_ids = set()
+
+        def record(self, rows):
+            self.recorded_ids.update(str(row["message_id"]) for row in rows)
+
+    recorder = RunEvidence()
+
+    async def execute_all():
+        await proxy.start()
+        results, run_ids = {}, []
+        try:
+            for name, scenario in (("scenario_a", _scenario_a),
+                                   ("scenario_b", _scenario_b),
+                                   ("scenario_c", _scenario_c)):
+                case_dir = tmp_path / name
+                case_dir.mkdir()
+                outcome, _ids, _committed, run_id = await scenario(
+                    case_dir, proxy, ctx["token"], recorder)
+                results[name] = outcome
+                run_ids.append(run_id)
+                assert outcome["status"] == "passed", outcome.get("acceptance_failed_conditions")
+                assert outcome["queue_measurement_available"] is True
+                assert outcome["acceptance_failed_conditions"] == []
+                assert outcome["final_queue_measurements"] == {
+                    "total": 0, "history": 0, "live": 0, "blocked": 0,
+                    "in_flight": 0, "failed": 0}
+            assert results["scenario_b"]["source_observed_while_transport_blocked"] is True
+            assert results["scenario_c"]["targeted_telemetry_exactly_one"] == 1
+            assert results["scenario_c"]["targeted_receipt_exactly_one"] == 1
+            from cloud_gateway_backlog_e2e import _settle_api
+            for run_id in run_ids:
+                settlement = await _settle_api(ctx["api_url"], ctx["token"], run_id, timeout=30)
+                assert settlement["settled"] is True, settlement
+            return results
+        finally:
+            await proxy.close()
+
+    results = asyncio.run(execute_all())
+    report_path = tmp_path / "phase241-postgres-report.json"
+    monkeypatch.setenv("ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT", str(report_path))
+    report = {
+        "status": "passed", "queue_empty": True,
+        "scenario_a": results["scenario_a"],
+        "scenario_b": results["scenario_b"],
+        "scenario_c": results["scenario_c"],
+        "scenario_final_queue_measurements": {
+            name: results[name]["final_queue_measurements"]
+            for name in ("scenario_a", "scenario_b", "scenario_c")},
+        "scenario_acceptance_failed_conditions": {
+            name: results[name]["acceptance_failed_conditions"]
+            for name in ("scenario_a", "scenario_b", "scenario_c")},
+        "blocked_proxy_http_response_count": proxy.blocked_request_count,
+        "lost_ack_request_count": proxy.dropped_ack_count,
+    }
+    _write_report(report)
+    saved = json.loads(report_path.read_text(encoding="utf-8"))
+    for name in ("scenario_a", "scenario_b", "scenario_c"):
+        details = results[name]
+        report_evidence = {"accepted": details["status"] == "passed",
+                           "final_queue_measurements": details["final_queue_measurements"],
+                           "acceptance_failed_conditions": details["acceptance_failed_conditions"],
+                           "retry_audit_events": details.get("retry_count"),
+                           "expected_transport_failure_requests": details.get("expected_transport_failure_count"),
+                           "lost_ack_requests": details.get("committed_ack_lost_count")}
+        if name == "scenario_a":
+            report_evidence.update(outage_seconds=details["outage_seconds"],
+                                   offline_queue_peak=details.get("offline_queue_peak"),
+                                   retry_attempts_max=details.get("retry_attempts_max"))
+        elif name == "scenario_b":
+            report_evidence.update(restart_to_first_source_seconds=details.get("restart_to_first_source_seconds"),
+                                   source_observed_while_transport_blocked=details.get("source_observed_while_transport_blocked"),
+                                   gateway_restart_startup_seconds=details.get("gateway_restart_startup_seconds"),
+                                   lease_recovery_seconds=details.get("lease_recovery_seconds"))
+        else:
+            report_evidence.update(targeted_telemetry_exactly_one=details.get("targeted_telemetry_exactly_one"),
+                                   targeted_receipt_exactly_one=details.get("targeted_receipt_exactly_one"))
+        letter = name[-1].upper()
+        print(f"::notice title=Phase 2.4.1 shared harness Scenario {letter}::"
+              + json.dumps(report_evidence, sort_keys=True))
+    assert saved["scenario_final_queue_measurements"] == report["scenario_final_queue_measurements"]
+    assert all(saved["scenario_acceptance_failed_conditions"][name] == []
+               for name in ("scenario_a", "scenario_b", "scenario_c"))
+    assert results["scenario_a"]["outage_seconds"] >= 120
+    assert results["scenario_a"]["retry_count"] > 0
+    assert results["scenario_b"]["source_observed_while_transport_blocked"] is True
+    assert results["scenario_c"]["targeted_idempotency"]["passed"] is True
+    assert recorder.recorded_ids
 
 
 @pytest.mark.integration
