@@ -1446,9 +1446,18 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
             proc.pid, mqtt_steady_start, 20.0, sqlite_path)
         mqtt_steady_end = time.monotonic()
         inflight_samples.extend(mqtt_steady_inflight)
-        # D: broker PUBACK succeeds while the API consumer is deliberately paused before DB commit.
+        # Drain and restart the same Gateway file so the first post-restart message is
+        # deterministically held at the API pre-commit hook.
+        assert _wait_until(lambda: (lambda m: m["pending"] == 0 and m["in_flight"] == 0)(
+            _mqtt_queue_state(sqlite_path)["metrics"]), 15)
+        proc.terminate(); proc.wait(timeout=25); proc=None
         control["pause_persist"] = True
-        assert control["persist_entered"].wait(10), "MQTT message did not reach the real ingestion consumer"
+        proc = start_gateway()
+        # D: broker PUBACK succeeds while the API consumer is deliberately paused before DB commit.
+        assert control["persist_entered"].wait(10), (
+            "MQTT message did not reach the real ingestion consumer: "
+            f"consumer_metrics={consumer.metrics}, queue={_mqtt_queue_state(sqlite_path)['metrics']}"
+        )
         d_id = control["persist_target"]
         assert _wait_until(lambda: event_count("mqtt_broker_puback", d_id) > 0, 5)
         d_state = _mqtt_queue_state(sqlite_path)
