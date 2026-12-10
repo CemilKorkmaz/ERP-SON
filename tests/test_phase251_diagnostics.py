@@ -1,12 +1,65 @@
 from contextlib import closing
 import json
+import threading
+import time
+
+import pytest
 
 from tests.integration.test_gateway_cloud_backlog import (
+    _arm_control_fault,
+    _control_fault_hold_count,
+    _control_fault_snapshot,
+    _hold_control_fault,
+    _release_control_fault,
     _gateway_log_summary,
     _mqtt_readonly_diagnostic_snapshot,
     _runtime_db_diagnostic_snapshot,
     _write_phase251_diagnostics,
 )
+
+
+@pytest.mark.parametrize("stage", ["persist", "ack"])
+def test_targeted_fault_holds_retries_until_atomic_release_and_disarm(stage):
+    lock = threading.Lock()
+    control = {"pause_persist": False, "pause_ack": False,
+        "persist_entered": threading.Event(), "persist_release": threading.Event(),
+        "persist_target": None, "persist_hold_count": 0, "persist_batch_target": None,
+        "ack_entered": threading.Event(), "ack_release": threading.Event(),
+        "ack_target": None, "ack_hold_count": 0}
+    completed = []
+    done_events = [threading.Event(), threading.Event()]
+
+    def run_targeted_delivery(index, batch_id=None):
+        held = _hold_control_fault(control, lock, stage, "same-message-id", batch_id)
+        completed.append(held)
+        done_events[index].set()
+
+    _arm_control_fault(control, lock, stage)
+    try:
+        first = threading.Thread(target=run_targeted_delivery, args=(0, "batch-a"), daemon=True)
+        first.start()
+        assert control[f"{stage}_entered"].wait(2)
+        second = threading.Thread(target=run_targeted_delivery, args=(1, "batch-b"), daemon=True)
+        second.start()
+        deadline = time.monotonic() + 2
+        while _control_fault_hold_count(control, lock, stage) < 2 and time.monotonic() < deadline:
+            time.sleep(.005)
+        assert _control_fault_hold_count(control, lock, stage) == 2
+        assert not done_events[0].is_set() and not done_events[1].is_set()
+        assert not _hold_control_fault(control, lock, stage, "unrelated-message-id")
+        assert control[f"{stage}_target"] == "same-message-id"
+        _release_control_fault(control, lock, stage)
+        first.join(timeout=2); second.join(timeout=2)
+        assert not first.is_alive() and not second.is_alive()
+        assert completed == [True, True]
+        assert control[f"pause_{stage}"] is False
+        assert control[f"{stage}_release"].is_set()
+        assert _control_fault_snapshot(control, lock)[stage] == {
+            "armed": False, "target_hold_count": 2, "release_set": True}
+        assert not _hold_control_fault(control, lock, stage, "same-message-id")
+        assert _control_fault_hold_count(control, lock, stage) == 2
+    finally:
+        _release_control_fault(control, lock, stage)
 
 
 def test_phase251_diagnostic_artifacts_are_bounded_safe_json_and_markdown(tmp_path, monkeypatch):

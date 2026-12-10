@@ -1035,6 +1035,67 @@ def test_late_older_gateway_history_keeps_newer_machine_snapshot(real_api_postgr
                     for field, value in backup.items(): setattr(current, field, value)
 
 
+def _arm_control_fault(control, lock, stage):
+    if stage not in {"persist", "ack"}:
+        raise ValueError("unsupported test fault stage")
+    with lock:
+        pause_key = f"pause_{stage}"
+        if control[pause_key]:
+            raise RuntimeError(f"{stage} fault is already armed")
+        control[f"{stage}_target"] = None
+        control[f"{stage}_hold_count"] = 0
+        control[f"{stage}_entered"].clear()
+        control[f"{stage}_release"].clear()
+        if stage == "persist":
+            control["persist_batch_target"] = None
+        control[pause_key] = True
+
+
+def _hold_control_fault(control, lock, stage, message_id, batch_id=None):
+    """Hold every delivery of one chosen ID until its fault is explicitly disarmed."""
+    if stage not in {"persist", "ack"}:
+        raise ValueError("unsupported test fault stage")
+    with lock:
+        if not control[f"pause_{stage}"]:
+            return False
+        target_key = f"{stage}_target"
+        target = control[target_key]
+        if target is None:
+            target = message_id
+            control[target_key] = target
+            if stage == "persist":
+                control["persist_batch_target"] = batch_id
+        should_hold = target == message_id
+        if should_hold:
+            control[f"{stage}_hold_count"] += 1
+            control[f"{stage}_entered"].set()
+    if should_hold:
+        control[f"{stage}_release"].wait()
+    return should_hold
+
+
+def _release_control_fault(control, lock, stage):
+    """Disarm and release atomically so retries cannot enter a half-released hook."""
+    if stage not in {"persist", "ack"}:
+        raise ValueError("unsupported test fault stage")
+    with lock:
+        control[f"pause_{stage}"] = False
+        control[f"{stage}_release"].set()
+
+
+def _control_fault_hold_count(control, lock, stage):
+    with lock:
+        return int(control[f"{stage}_hold_count"])
+
+
+def _control_fault_snapshot(control, lock):
+    with lock:
+        return {stage: {"armed": bool(control[f"pause_{stage}"]),
+            "target_hold_count": int(control[f"{stage}_hold_count"]),
+            "release_set": control[f"{stage}_release"].is_set()}
+            for stage in ("persist", "ack")}
+
+
 def _phase242_role_sessions(ctx, app_name):
     try:
         with ctx["admin"].connect() as connection:
@@ -1912,6 +1973,7 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
     connection_checkpoints = []
     phase251_diagnostic = None
     phase251_report = None
+    mqtt_steady_state_progress = []
     def connection_checkpoint(label):
         snapshot = _runtime_pool_snapshot(ctx)
         snapshot["checkpoint"] = label
@@ -1979,30 +2041,17 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
     consumer_user = os.environ["ERPSON_MQTT_CONSUMER_USERNAME"]
     consumer_password = os.environ["ERPSON_MQTT_CONSUMER_PASSWORD"]
     control_lock = threading.Lock()
-    control = {"pause_persist": False, "pause_ack": False, "persist_entered": threading.Event(),
-        "persist_release": threading.Event(), "ack_entered": threading.Event(), "ack_release": threading.Event(),
-        "persist_target": None, "persist_batch_target": None, "ack_target": None}
+    control = {"pause_persist": False, "pause_ack": False,
+        "persist_entered": threading.Event(), "persist_release": threading.Event(),
+        "ack_entered": threading.Event(), "ack_release": threading.Event(),
+        "persist_target": None, "persist_batch_target": None, "persist_hold_count": 0,
+        "ack_target": None, "ack_hold_count": 0}
 
     def before_persist(message_id, batch_id):
-        with control_lock:
-            should_pause = control["pause_persist"]
-            if should_pause:
-                control["pause_persist"] = False
-                control["persist_target"] = message_id
-                control["persist_batch_target"] = batch_id
-        if should_pause:
-            control["persist_entered"].set()
-            control["persist_release"].wait(15)
+        _hold_control_fault(control, control_lock, "persist", message_id, batch_id)
 
     def before_ack(message_id):
-        with control_lock:
-            target = control["ack_target"]
-            should_pause = control["pause_ack"] and (target is None or target == message_id)
-            if should_pause and target is None:
-                control["ack_target"] = message_id
-        if should_pause:
-            control["ack_entered"].set()
-            control["ack_release"].wait(20)
+        _hold_control_fault(control, control_lock, "ack", message_id)
 
     current_stage = "mqtt_consumer_startup"
     scenario_status["mqtt_consumer_startup"] = "started"
@@ -2111,6 +2160,16 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
                 Telemetry.message_id.in_(ids)).group_by(Telemetry.message_id)).all()
         return telemetry, receipts, {mid: int(count) for mid, count in rows}
 
+    def target_persistence_counts(message_id):
+        from sqlalchemy import func
+        from backend.app.models import Telemetry, TelemetryIngestionReceipt
+        with ctx["AdminSession"]() as db:
+            telemetry_count = db.scalar(select(func.count()).select_from(Telemetry).where(
+                Telemetry.message_id == message_id))
+            receipt_count = db.scalar(select(func.count()).select_from(TelemetryIngestionReceipt).where(
+                TelemetryIngestionReceipt.message_id == message_id))
+        return int(telemetry_count or 0), int(receipt_count or 0)
+
     def read_source_ids():
         if not manifest_path.is_file(): return set()
         out = set()
@@ -2149,9 +2208,43 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         inflight_samples.extend(mqtt_steady_inflight)
         # Drain and restart the same Gateway file so the first post-restart message is
         # deterministically held at the API pre-commit hook.
-        steady_queue_drained = _wait_until(
-            lambda: (lambda m: m["pending"] == 0 and m["in_flight"] == 0)(
-                _mqtt_queue_state(sqlite_path)["metrics"]), 60)
+        steady_drain_start = time.monotonic()
+        steady_deadline = steady_drain_start + 60.0
+        steady_queue_drained = False
+        while True:
+            try:
+                sample = _mqtt_readonly_diagnostic_snapshot(sqlite_path)
+                if sample is not None:
+                    audit = sample["audit"]
+                    queue_metrics = sample["metrics"]
+                    with consumer._metrics_lock:
+                        consumer_metrics = dict(consumer.metrics)
+                    mqtt_steady_state_progress.append({
+                        "elapsed_seconds": round(time.monotonic() - steady_drain_start, 3),
+                        "queue": {key: queue_metrics.get(key) for key in (
+                            "pending", "live_pending", "history_pending", "blocked_pending", "in_flight",
+                            "live_claimable", "all_claimable", "retry_deferred", "live_leased",
+                            "active_lease_owner_count", "max_remaining_lease_seconds", "error_queue")},
+                        "gateway_events": {name: audit.get(name, {}).get("events", 0) for name in (
+                            "mqtt_publish_started", "mqtt_broker_puback", "mqtt_application_ack_received",
+                            "sqlite_ack_commit_complete", "retry")},
+                        "gateway_event_unique_ids": {name: audit.get(name, {}).get("unique_ids", 0) for name in (
+                            "mqtt_publish_started", "mqtt_broker_puback", "mqtt_application_ack_received",
+                            "sqlite_ack_commit_complete", "retry")},
+                        "consumer": {key: int(consumer_metrics.get(key, 0)) for key in (
+                            "received", "accepted", "duplicates", "rejected", "queue_full", "ack_published",
+                            "ack_publish_error")},
+                        "consumer_connected": consumer.connected.is_set(),
+                        "consumer_queue_size": consumer._queue.qsize(),
+                        "consumer_unfinished_tasks": consumer._queue.unfinished_tasks})
+                    steady_queue_drained = (queue_metrics["pending"] == 0 and queue_metrics["in_flight"] == 0)
+            except Exception as progress_exc:
+                mqtt_steady_state_progress.append({"elapsed_seconds": round(
+                    time.monotonic() - steady_drain_start, 3),
+                    "observer_error_class": type(progress_exc).__name__})
+            if steady_queue_drained or time.monotonic() >= steady_deadline:
+                break
+            time.sleep(min(1.0, max(0.0, steady_deadline - time.monotonic())))
         if not steady_queue_drained:
             current_stage = "mqtt_steady_state_drain"
             current_state = _mqtt_queue_state(sqlite_path)
@@ -2163,7 +2256,8 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
             raise AssertionError("MQTT steady-state outbox did not drain before fault injection within 60 seconds: "
                 f"queue={current_state['metrics']}, consumer={consumer.metrics}, "
                 f"acked={len(current_state['audit']['acknowledged_ids'])}, "
-                f"retries={current_state['audit']['retry_count']}, gateway_events={event_counts}")
+                f"retries={current_state['audit']['retry_count']}, gateway_events={event_counts}, "
+                f"progress_samples={mqtt_steady_state_progress[-12:]}")
         scenario_status["mqtt_steady_state"] = "passed"
         connection_checkpoint("after_mqtt_steady_state_drain")
         current_stage = "mqtt_graceful_first_shutdown"
@@ -2174,7 +2268,7 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
             shutdown_state = json.loads(status_path.read_text()) if status_path.exists() else None
             raise AssertionError(f"Gateway graceful shutdown exceeded its 90-second drain budget: {shutdown_state}") from exc
         proc = None
-        control["pause_persist"] = True
+        _arm_control_fault(control, control_lock, "persist")
         proc = start_gateway()
         # D: broker PUBACK succeeds while the API consumer is deliberately paused before DB commit.
         assert control["persist_entered"].wait(10), (
@@ -2187,8 +2281,13 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         inflight_samples.append(d_state["metrics"]["in_flight"])
         d_puback_without_commit_pending = d_id in d_state["ids"]
         assert d_puback_without_commit_pending
+        assert _wait_until(lambda: event_count("mqtt_publish_started", d_id) >= 2
+            and _control_fault_hold_count(control, control_lock, "persist") >= 2, 12), \
+            "pre-commit target did not remain held across same-ID retransmission"
         d_rows, d_receipts, _ = query_db({d_id})
         assert not d_rows and not d_receipts
+        assert d_id in _mqtt_queue_state(sqlite_path)["ids"]
+        assert event_count("valid_ack_received", d_id) == 0
         from mqtt_protocol import make_application_ack
         forged_ack = make_application_ack(secret="attacker-key-that-is-not-the-gateway-secret",
             identity=identity, message_id=d_id, batch_id=control["persist_batch_target"], duplicate=False)
@@ -2206,12 +2305,16 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         forged_client.loop_stop(); forged_client.disconnect()
         d_forged_ack_left_pending = d_id in _mqtt_queue_state(sqlite_path)["ids"]
         assert d_forged_ack_left_pending
-        control["persist_release"].set()
+        _release_control_fault(control, control_lock, "persist")
         assert _wait_until(lambda: d_id not in _mqtt_queue_state(sqlite_path)["ids"], 12)
-        assert query_db({d_id})[0] == query_db({d_id})[1] == {d_id}
+        d_rows, d_receipts, d_counts = query_db({d_id})
+        assert d_rows == d_receipts == {d_id} and d_counts[d_id] == 1
+        assert target_persistence_counts(d_id) == (1, 1)
+        assert event_count("valid_ack_received", d_id) >= 1
+        assert event_count("sqlite_ack_commit_complete", d_id) >= 1
 
         # E: DB commit succeeds, but its application ACK is withheld. Gateway must retry the same ID.
-        control["pause_ack"] = True
+        _arm_control_fault(control, control_lock, "ack")
         assert control["ack_entered"].wait(10), "post-commit application ACK hold was not reached"
         e_id = control["ack_target"]
         e_rows, e_receipts, e_counts = query_db({e_id})
@@ -2220,13 +2323,22 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         inflight_samples.append(e_state["metrics"]["in_flight"])
         e_commit_without_app_ack_pending = e_id in e_state["ids"]
         assert e_commit_without_app_ack_pending
-        assert _wait_until(lambda: event_count("mqtt_publish_started", e_id) >= 2, 12), \
-            "withheld application ACK did not cause same-ID retransmission"
+        assert _wait_until(lambda: event_count("mqtt_publish_started", e_id) >= 2
+            and _control_fault_hold_count(control, control_lock, "ack") >= 2, 12), \
+            "withheld application ACK did not hold the target across same-ID retransmission"
         assert e_id in _mqtt_queue_state(sqlite_path)["ids"]
-        control["ack_release"].set()
+        assert event_count("valid_ack_received", e_id) == 0
+        assert event_count("sqlite_ack_commit_complete", e_id) == 0
+        e_rows, e_receipts, e_counts = query_db({e_id})
+        assert e_rows == e_receipts == {e_id} and e_counts[e_id] == 1
+        assert target_persistence_counts(e_id) == (1, 1)
+        _release_control_fault(control, control_lock, "ack")
         assert _wait_until(lambda: e_id not in _mqtt_queue_state(sqlite_path)["ids"], 18)
         e_rows, e_receipts, e_counts = query_db({e_id})
         assert e_rows == e_receipts == {e_id} and e_counts[e_id] == 1
+        assert target_persistence_counts(e_id) == (1, 1)
+        assert event_count("valid_ack_received", e_id) >= 1
+        assert event_count("sqlite_ack_commit_complete", e_id) >= 1
 
         scenario_status["mqtt_delayed_ack_contract"] = "passed"
         current_stage = "mqtt_120s_outage"
@@ -2667,6 +2779,8 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         else:
             phase251_diagnostic["primary_exception_class"] = type(exc).__name__
             phase251_diagnostic["primary_assertion"] = str(exc) if isinstance(exc, AssertionError) else None
+        phase251_diagnostic["mqtt_steady_state_progress"] = mqtt_steady_state_progress[-60:]
+        phase251_diagnostic["control_fault_status"] = _control_fault_snapshot(control, control_lock)
         _try_write_phase251_diagnostics(phase251_diagnostic)
         raise
     finally:
@@ -2677,7 +2791,8 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         if proc is not None and proc.poll() is None:
             proc.kill(); proc.wait(timeout=10)
         cleanup["gateway_terminated"] = proc is None or proc.poll() is not None
-        control["persist_release"].set(); control["ack_release"].set()
+        _release_control_fault(control, control_lock, "persist")
+        _release_control_fault(control, control_lock, "ack")
         consumer.close(drain_timeout=5)
         cleanup["consumer_closed"] = not any(worker.is_alive() for worker in consumer._workers)
         sim_stop.set(); sim_thread.join(timeout=10)
@@ -2693,6 +2808,8 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
                 "acceptance_report": phase251_report}
         phase251_diagnostic["scenario_status"] = dict(scenario_status)
         phase251_diagnostic["connection_checkpoints"] = connection_checkpoints
+        phase251_diagnostic["mqtt_steady_state_progress"] = mqtt_steady_state_progress[-60:]
+        phase251_diagnostic["control_fault_status_after_cleanup"] = _control_fault_snapshot(control, control_lock)
         phase251_diagnostic["cleanup_status"] = "completed" if all(cleanup.values()) else "incomplete"
         phase251_diagnostic["cleanup"] = cleanup
         _try_write_phase251_diagnostics(phase251_diagnostic)
