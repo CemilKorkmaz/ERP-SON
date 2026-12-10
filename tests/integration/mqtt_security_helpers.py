@@ -13,7 +13,7 @@ def _connect(host, port, ca_file, username, password, *, client_id):
     client.tls_insecure_set(False)
     result = {"connect_reason": None}
     connected = threading.Event()
-    client.on_connect = lambda _c, _u, _f, reason, _p: (result.update(connect_reason=int(reason)), connected.set())
+    client.on_connect = lambda _c, _u, _f, reason, _p: (result.update(connect_reason=int(getattr(reason, "value", reason))), connected.set())
     client.connect(host, port, keepalive=10, clean_start=True)
     client.loop_start()
     connected.wait(4)
@@ -29,7 +29,7 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
         published = {}
         publish_done = threading.Event()
         def on_publish(_client, _userdata, mid, reason_code, _properties):
-            published[mid] = int(reason_code)
+            published[mid] = int(getattr(reason_code, "value", reason_code))
             publish_done.set()
         client.on_publish = on_publish
         denied_topic = "v1/other-tenant/other-factory/other-gateway/telemetry"
@@ -40,7 +40,7 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
 
         subscribed = {}; subscribe_done = threading.Event()
         def on_subscribe(_client, _userdata, mid, reason_codes, _properties):
-            subscribed[mid] = [int(code) for code in reason_codes]
+            subscribed[mid] = [int(getattr(code, "value", code)) for code in reason_codes]
             subscribe_done.set()
         client.on_subscribe = on_subscribe
         _rc, sub_mid = client.subscribe("v1/other-tenant/+/+/telemetry", qos=1)
@@ -69,7 +69,7 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
         retained_ack = {}
         retained_done = threading.Event()
         def on_ack_publish(_client, _userdata, mid, reason_code, _properties):
-            retained_ack[mid] = int(reason_code)
+            retained_ack[mid] = int(getattr(reason_code, "value", reason_code))
             retained_done.set()
         ack_client.on_publish = on_ack_publish
         retained = ack_client.publish(
@@ -96,7 +96,7 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
     bad_tls.username_pw_set(username, password)
     bad_tls.tls_set(ca_certs=str(wrong_ca)); bad_tls.tls_insecure_set(False)
     bad_connected = threading.Event(); bad_success = []
-    bad_tls.on_connect = lambda _c, _u, _f, reason, _p: (bad_success.append(int(reason)==0), bad_connected.set())
+    bad_tls.on_connect = lambda _c, _u, _f, reason, _p: (bad_success.append(reason == 0), bad_connected.set())
     tls_rejected = False
     try:
         bad_tls.connect(host, port, keepalive=10, clean_start=True)

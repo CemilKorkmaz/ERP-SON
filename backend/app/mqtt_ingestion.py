@@ -89,10 +89,11 @@ class MqttIngestionConsumer:
 
     def _on_connect(self, client, _userdata, _flags, reason_code, _properties):
         self.connected.clear()
-        self._connect_reason_code = int(reason_code)
-        if int(reason_code) != 0:
+        reason_value = int(getattr(reason_code, "value", reason_code))
+        self._connect_reason_code = reason_value
+        if reason_value != 0:
             self.metrics["connect_rejected"] += 1
-        if int(reason_code) == 0:
+        if reason_value == 0:
             subscriptions = [(topic, 1) for topic in self.telemetry_topics]
             try:
                 result, mid = client.subscribe(subscriptions)
@@ -103,7 +104,7 @@ class MqttIngestionConsumer:
 
     def _on_subscribe(self, _client, _userdata, mid, reason_codes, _properties):
         if mid != getattr(self, "_subscribe_mid", None): return
-        self._subscribe_reason_codes = tuple(int(code) for code in (reason_codes or ()))
+        self._subscribe_reason_codes = tuple(int(getattr(code, "value", code)) for code in (reason_codes or ()))
         if self._subscribe_reason_codes and all(code < 0x80 for code in self._subscribe_reason_codes):
             self.connected.set()
         else:

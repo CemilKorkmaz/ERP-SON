@@ -55,10 +55,14 @@ def send(consumer, body, *, topic=None, qos=1, retain=False):
 def test_consumer_subscribes_only_to_explicitly_allowlisted_gateway_topics():
     from backend.app.main import TelemetryIn
     consumer, client = make_consumer(lambda _payload: True, telemetry_model=TelemetryIn)
-    consumer._on_connect(client, None, None, 0, None)
+    from paho.mqtt.packettypes import PacketTypes
+    from paho.mqtt.reasoncodes import ReasonCode
+    consumer._on_connect(client, None, None, ReasonCode(PacketTypes.CONNACK, "Success"), None)
     assert client.subscriptions == [(topic_for(*IDENTITY, "telemetry"), 1)]
     assert "v1/+/+/+/telemetry" not in {topic for topic, _qos in client.subscriptions}
-    # It does not issue a wildcard subscription for arbitrary tenant identities.
+    consumer._on_subscribe(client, None, 19,
+        [ReasonCode(PacketTypes.SUBACK, "Granted QoS 1")], None)
+    assert consumer.connected.is_set()
     consumer.close()
 
 

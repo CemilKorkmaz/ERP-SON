@@ -1465,7 +1465,7 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         forged_client.username_pw_set(consumer_user, consumer_password)
         forged_client.tls_set(ca_certs=ca_file); forged_client.tls_insecure_set(False)
         forged_connected = threading.Event()
-        forged_client.on_connect = lambda _c, _u, _f, reason, _p: forged_connected.set() if int(reason)==0 else None
+        forged_client.on_connect = lambda _c, _u, _f, reason, _p: forged_connected.set() if reason == 0 else None
         forged_client.connect(host, port, keepalive=10, clean_start=True); forged_client.loop_start()
         assert forged_connected.wait(5)
         forged_info = forged_client.publish(topic_for(*identity,"ingestion-ack"),
@@ -1610,7 +1610,7 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         publisher.username_pw_set(user, password)
         publisher.tls_set(ca_certs=ca_file); publisher.tls_insecure_set(False)
         connected = threading.Event(); connect_result = []
-        publisher.on_connect = lambda _c, _u, _f, reason, _p: (connect_result.append(int(reason)), connected.set())
+        publisher.on_connect = lambda _c, _u, _f, reason, _p: (connect_result.append(int(getattr(reason, "value", reason))), connected.set())
         publisher.connect(host, port, keepalive=10, clean_start=True)
         publisher.loop_start()
         assert connected.wait(5) and connect_result[-1] == 0

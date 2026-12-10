@@ -365,7 +365,7 @@ class MqttDelivery:
                 "max": max(self.metrics["application_ack_latency_ms"], default=None)}}
 
     def _on_connect(self, client, _userdata, _flags, reason_code, _properties):
-        if int(reason_code) != 0:
+        if reason_code != 0:
             self._connected.clear()
             return
         self._connected.clear()
@@ -373,7 +373,7 @@ class MqttDelivery:
         if result == 0: self._subscribe_mid = mid
 
     def _on_subscribe(self, _client, _userdata, mid, reason_codes, _properties):
-        if mid == getattr(self, "_subscribe_mid", None) and reason_codes and all(int(code) < 0x80 for code in reason_codes):
+        if mid == getattr(self, "_subscribe_mid", None) and reason_codes and all(code < 0x80 for code in reason_codes):
             self._connected.set()
 
     def _on_disconnect(self, _client, _userdata, _disconnect_flags, _reason_code, _properties):
