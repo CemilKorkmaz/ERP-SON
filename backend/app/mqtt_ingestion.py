@@ -57,13 +57,16 @@ class MqttIngestionConsumer:
         self.before_ack_publish = before_ack_publish
         self._queue: queue.Queue[_WorkItem | None] = queue.Queue(maxsize=queue_size)
         self.connected = threading.Event()
+        self._connect_reason_code: int | None = None
+        self._subscribe_reason_codes: tuple[int, ...] = ()
         self._accepting = threading.Event(); self._accepting.set()
         self._stopping = threading.Event()
         self._drain_after_stop = False
         self._worker = threading.Thread(target=self._consume, name="mqtt-ingestion-db-worker", daemon=True)
         self._worker.start()
         self.metrics = {"received": 0, "accepted": 0, "duplicates": 0, "rejected": 0,
-                        "queue_full": 0, "ack_published": 0, "ack_publish_error": 0}
+                        "queue_full": 0, "ack_published": 0, "ack_publish_error": 0,
+                        "connect_rejected": 0, "subscribe_rejected": 0}
         client_id = f"erp-ingest-{os.getpid()}"
         self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id, protocol=mqtt.MQTTv5)
         configure_client(self.client, app_env=app_env, username=username, password=password,
@@ -85,14 +88,21 @@ class MqttIngestionConsumer:
 
     def _on_connect(self, client, _userdata, _flags, reason_code, _properties):
         self.connected.clear()
+        self._connect_reason_code = int(reason_code)
+        if int(reason_code) != 0:
+            self.metrics["connect_rejected"] += 1
         if int(reason_code) == 0:
             subscriptions = [(topic, 1) for topic in self.telemetry_topics]
             result, mid = client.subscribe(subscriptions)
             if result == 0: self._subscribe_mid = mid
 
     def _on_subscribe(self, _client, _userdata, mid, reason_codes, _properties):
-        if mid == getattr(self, "_subscribe_mid", None) and reason_codes and all(int(code) < 0x80 for code in reason_codes):
+        if mid != getattr(self, "_subscribe_mid", None): return
+        self._subscribe_reason_codes = tuple(int(code) for code in (reason_codes or ()))
+        if self._subscribe_reason_codes and all(code < 0x80 for code in self._subscribe_reason_codes):
             self.connected.set()
+        else:
+            self.metrics["subscribe_rejected"] += 1
 
     def _on_disconnect(self, _client, _userdata, _disconnect_flags, _reason_code, _properties):
         self.connected.clear()

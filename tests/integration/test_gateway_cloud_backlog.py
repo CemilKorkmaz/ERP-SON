@@ -1430,7 +1430,11 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
                    if row[0] == event and (message_id is None or row[1] == message_id))
 
     try:
-        assert consumer.connected.wait(10), "MQTT ingestion consumer failed to subscribe over verified TLS"
+        assert consumer.connected.wait(10), (
+            "MQTT ingestion consumer failed to subscribe over verified TLS: "
+            f"network={consumer.network.last_error_category}, connect_reason={consumer._connect_reason_code}, "
+            f"subscribe_reasons={consumer._subscribe_reason_codes}, metrics={consumer.metrics}"
+        )
         proc = start_gateway()
         assert _wait_until(lambda: len(read_source_ids()) >= 18, 25), "actual Gateway did not collect OPC UA samples"
         assert _wait_until(lambda: len(_mqtt_queue_state(sqlite_path)["audit"]["acknowledged_ids"]) >= 12, 25), \

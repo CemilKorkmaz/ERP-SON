@@ -57,6 +57,8 @@ jobs:
             echo 'ERPSON_MQTT_CONSUMER_PASSWORD=ingestion-ci-password'
             echo 'ERPSON_MQTT_ACK_SECRET=ci-only-application-ack-secret-32bytes'
           } >> "$GITHUB_ENV"
+      - name: Smoke-test broker TLS, credentials, and exact Gateway-topic SUBACK
+        run: python tests/mqtt/broker_smoke.py
       - name: Run PostgreSQL-enabled test suite
         shell: bash
         run: |
