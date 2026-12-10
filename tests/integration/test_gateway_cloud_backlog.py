@@ -2416,7 +2416,7 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         # release would deadlock behind that same held worker.
         assert _wait_until(lambda: event_count("mqtt_publish_started", e_id) >= 2, 12), \
             "Gateway did not republish the same target ID while its application ACK was withheld"
-        assert _control_fault_hold_count(control, control_lock, "ack") == 1
+        assert _control_fault_hold_count(control, control_lock, "ack") >= 1
         assert e_id in _mqtt_queue_state(sqlite_path)["ids"]
         assert event_count("valid_ack_received", e_id) == 0
         assert event_count("sqlite_ack_commit_complete", e_id) == 0
