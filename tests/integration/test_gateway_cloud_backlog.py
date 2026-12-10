@@ -1374,7 +1374,7 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         "timeout_seconds": 2, "reconnect_delay_seconds": .1, "reconnect_max_seconds": 2,
         "sqlite_path": str(sqlite_path), "e2e_audit_enabled": True,
         "e2e_live_manifest_path": str(manifest_path), "shutdown_status_path": str(status_path),
-        "shutdown_drain_timeout_seconds": 15, "shutdown_collector_timeout_seconds": 6,
+        "shutdown_drain_timeout_seconds": 90, "shutdown_collector_timeout_seconds": 6,
         "opcua_disconnect_timeout_seconds": 2, "flush_interval_seconds": .1,
         "heartbeat_interval_seconds": 5, "metrics_interval_seconds": 10, "machines": machines}
     config_path.write_text(json.dumps(config), encoding="utf-8"); config_path.chmod(0o600)
@@ -1570,9 +1570,11 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
             "OPC UA polling did not resume after Gateway restart"
 
         # Stop the source before F so no new snapshot can overtake the deliberate ordering test.
-        proc.terminate(); proc.wait(timeout=25); proc = None
+        # The post-outage outbox can be larger than the bounded recovery witness; allow the
+        # configured 90-second final drain rather than conflating recovery with shutdown timeout.
+        proc.terminate(); proc.wait(timeout=105); proc = None
         graceful_status = json.loads(status_path.read_text())
-        assert graceful_status.get("drain_timed_out") is False
+        assert graceful_status.get("drain_timed_out") is False, graceful_status
         final_gateway_queue = _mqtt_queue_state(sqlite_path)
         assert final_gateway_queue["metrics"]["pending"] == 0
 

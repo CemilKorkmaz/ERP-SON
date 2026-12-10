@@ -22,7 +22,8 @@
 
 - Önceki yerel tam regresyon: **185 geçti, 31 atlandı, 3 uyarı**; bu, son backlog-recovery değişikliklerinden önceki sonuçtur.
 - Son exact-SHA CI (`d034c101ada590ff3a37709e7cbf80b74440ec13`) gerçek TLS Mosquitto broker smoke testini geçti ancak PostgreSQL/MQTT kabul testi backlog kurtarma eşiğinde başarısız oldu: 180 saniye sonunda 1.666 offline mesajın 588'i ACK edilmişti. Bu başarısız çalışma kabul kanıtı değildir.
-- Bu darboğazı ele almak için API tüketicisine 1–3 sınırlı ve aynı DB pool'u kullanan paralel worker eklendi; eşzamanlı metrik sayaçları kilitlendi. Güncel odaklı unit testler: **8 geçti**; Python derleme ve diff kontrolleri ayrıca çalıştırıldı. Yeni kod için tam regresyon ve exact-SHA CI tekrar bekleniyor.
+- API tüketicisine eklenen 1–3 sınırlı worker sonrasında yeni CI (`48497973685`) artık backlog-recovery adımını geçti ancak sonraki graceful shutdown kontrolünde 15 saniyelik outbox drain penceresi içinde `drain_timed_out=true` oldu. Bu, E2E kabul başarısı değildir. Testin yalnızca son shutdown penceresi 90 saniyeye çıkarıldı; başarısızlık halinde tam shutdown durumunu gösterecek assertion eklendi. Bu sınırın yeterli olup olmadığını yeni exact-SHA CI doğrulamalı.
+- Güncel odaklı unit testler: **8 geçti**; Python derleme ve diff kontrolleri ayrıca çalıştırıldı. Yeni kod için tam regresyon ve exact-SHA CI tekrar bekleniyor.
 - 31 atlamanın bir kısmı PostgreSQL 17/Mosquitto gerektiren entegrasyonlardır. Bu ortamda Docker/`docker` komutu ve yerel PostgreSQL/Mosquitto mevcut olmadığından gerçek broker/PostgreSQL E2E burada çalıştırılmadı.
 - CI, gerçek rapor işaretçisini ve ortak fail-closed `scripts/mqtt_acceptance.py` kurallarını zorunlu kılacak şekilde güncellendi. CI raporu olmadan security, connection budget, performans ya da MQTT kabul iddiası yapılmamalıdır.
 - CI karşılaştırması ölçülse bile, tek bir sentetik sağlıklı çalışma penceresi üretim sonucu değildir; kesinti/geri-kazanım dağılımları ayrıca raporlanır.
