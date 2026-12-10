@@ -12,12 +12,15 @@ def _connect(host, port, ca_file, username, password, *, client_id, protocol=mqt
     client.username_pw_set(username, password)
     client.tls_set(ca_certs=ca_file)
     client.tls_insecure_set(False)
-    result = {"connect_reason": None, "disconnect_reason_codes": []}
+    result = {"connect_reason": None, "disconnect_reason_codes": [],
+              "disconnect_event": threading.Event()}
     connected = threading.Event()
     client.on_connect = lambda _c, _u, _f, reason, _p: (result.update(
         connect_reason=int(getattr(reason, "value", reason))), connected.set())
-    client.on_disconnect = lambda _c, _u, _flags, reason, _p: result["disconnect_reason_codes"].append(
-        int(getattr(reason, "value", reason)))
+    def on_disconnect(_c, _u, _flags, reason, _p):
+        result["disconnect_reason_codes"].append(int(getattr(reason, "value", reason)))
+        result["disconnect_event"].set()
+    client.on_disconnect = on_disconnect
     if protocol == mqtt.MQTTv5:
         client.connect(host, port, keepalive=10, clean_start=True)
     else:
@@ -35,7 +38,7 @@ def _close(client):
         client.loop_stop()
 
 
-def _publish_denial(client, topic, payload, disconnect_reason_codes, *, retain=False):
+def _publish_denial(client, topic, connection, *, retain=False):
     published = {}
     done = threading.Event()
     def on_publish(_client, _userdata, mid, reason_code, _properties):
@@ -51,9 +54,12 @@ def _publish_denial(client, topic, payload, disconnect_reason_codes, *, retain=F
         denied_by_puback = published.get(info.mid, 0) >= 0x80
     except RuntimeError:
         denied_by_puback = False
+    if not done.is_set():
+        connection["disconnect_event"].wait(1)
     # Accept broker disconnection only when MQTT 5 explicitly supplies one of the
     # negative reason codes relevant to these ACL/retained-message probes.
-    explicit_disconnect_denial = any(code in {0x87, 0x9A} for code in disconnect_reason_codes)
+    explicit_disconnect_denial = any(code in {0x87, 0x9A}
+        for code in connection["disconnect_reason_codes"])
     return (denied_by_puback or explicit_disconnect_denial,
         list(published.values()), publish_accepted_by_client)
 
@@ -148,7 +154,7 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
         assert connection["connect_reason"] == 0
         denied, reason_codes, _accepted = _publish_denial(client,
             "v1/other-tenant/other-factory/other-gateway/telemetry", b"{}",
-            connection["disconnect_reason_codes"])
+            connection)
         result["cross_tenant_publish_denied"] = denied
         result["cross_tenant_publish_reason_codes"] = reason_codes
         result["cross_tenant_publish_disconnect_reason_codes"] = list(connection["disconnect_reason_codes"])
@@ -167,7 +173,7 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
     try:
         assert connection["connect_reason"] == 0
         denied, reason_codes, publish_accepted = _publish_denial(client, identity_topic + "/telemetry", b"{}",
-            connection["disconnect_reason_codes"], retain=True)
+            connection, retain=True)
         no_retained_copy, subscribe_codes, retained_messages = _no_retained_delivery(host, port,
             ca_file, consumer_username, consumer_password, identity_topic + "/telemetry",
             client_id="phase251-security-retained-telemetry-check")
@@ -186,7 +192,7 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
     try:
         assert connection["connect_reason"] == 0
         denied, reason_codes, _accepted = _publish_denial(client, identity_topic + "/ingestion-ack", b"{}",
-            connection["disconnect_reason_codes"])
+            connection)
         result["gateway_ack_publish_denied"] = denied
         result["gateway_ack_publish_reason_codes"] = reason_codes
         result["gateway_ack_publish_disconnect_reason_codes"] = list(connection["disconnect_reason_codes"])
@@ -198,7 +204,7 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
     try:
         assert connection["connect_reason"] == 0
         denied, reason_codes, publish_accepted = _publish_denial(client, identity_topic + "/ingestion-ack", b"{}",
-            connection["disconnect_reason_codes"], retain=True)
+            connection, retain=True)
         no_retained_copy, subscribe_codes, retained_messages = _no_retained_delivery(host, port,
             ca_file, username, password, identity_topic + "/ingestion-ack",
             client_id="phase251-security-retained-ack-check")
