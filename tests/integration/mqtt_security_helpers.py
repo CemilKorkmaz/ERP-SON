@@ -2,12 +2,13 @@
 from __future__ import annotations
 import subprocess
 import threading
+import time
 from pathlib import Path
 import paho.mqtt.client as mqtt
 
 
-def _connect(host, port, ca_file, username, password, *, client_id):
-    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id, protocol=mqtt.MQTTv5)
+def _connect(host, port, ca_file, username, password, *, client_id, protocol=mqtt.MQTTv5):
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id, protocol=protocol)
     client.username_pw_set(username, password)
     client.tls_set(ca_certs=ca_file)
     client.tls_insecure_set(False)
@@ -50,6 +51,34 @@ def _publish_denial(client, topic, payload, disconnect_reason_codes, *, retain=F
     return denied_by_puback or explicit_disconnect_denial, list(published.values())
 
 
+def _no_retained_delivery(host, port, ca_file, username, password, topic, *, client_id):
+    """Prove a new authorized subscriber receives no retained copy after a retained publish probe."""
+    client, connection = _connect(host, port, ca_file, username, password, client_id=client_id)
+    if connection["connect_reason"] != 0:
+        _close(client)
+        return False, [], []
+    retained_messages = []
+    subscribed = {}
+    subscribe_done = threading.Event()
+    def on_message(_client, _userdata, message):
+        if message.retain:
+            retained_messages.append(True)
+    def on_subscribe(_client, _userdata, mid, reason_codes, _properties):
+        subscribed[mid] = [int(getattr(code, "value", code)) for code in reason_codes]
+        subscribe_done.set()
+    client.on_message = on_message
+    client.on_subscribe = on_subscribe
+    try:
+        _rc, mid = client.subscribe(topic, qos=1)
+        subscribe_done.wait(4)
+        reason_codes = subscribed.get(mid, [])
+        time.sleep(.25)
+        allowed_subscription = bool(reason_codes) and all(code < 0x80 for code in reason_codes)
+        return allowed_subscription and not retained_messages, reason_codes, list(retained_messages)
+    finally:
+        _close(client)
+
+
 def probe(host, port, ca_file, username, password, consumer_username, consumer_password, tmp_path: Path):
     result = {}
     identity_topic = "v1/phase22-int-tenant-a/phase231-ci-factory-a/phase231-ci-gateway-a"
@@ -69,7 +98,7 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
     finally:
         _close(client)
 
-    client, connection = _connect(host, port, ca_file, username, password,
+    client, connection = _connect(host, port, ca_file, consumer_username, consumer_password,
                                   client_id="phase251-security-cross-tenant-subscribe")
     try:
         assert connection["connect_reason"] == 0
@@ -90,14 +119,19 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
         _close(client)
 
     client, connection = _connect(host, port, ca_file, username, password,
-                                  client_id="phase251-security-retained-publish")
+        client_id="phase251-security-retained-publish", protocol=mqtt.MQTTv311)
     try:
         assert connection["connect_reason"] == 0
         denied, reason_codes = _publish_denial(client, identity_topic + "/telemetry", b"{}",
             connection["disconnect_reason_codes"], retain=True)
-        result["retained_publish_denied"] = denied
+        no_retained_copy, subscribe_codes, retained_messages = _no_retained_delivery(host, port,
+            ca_file, consumer_username, consumer_password, identity_topic + "/telemetry",
+            client_id="phase251-security-retained-telemetry-check")
+        result["retained_publish_denied"] = denied or (bool(reason_codes) and no_retained_copy)
         result["retained_publish_reason_codes"] = reason_codes
         result["retained_publish_disconnect_reason_codes"] = list(connection["disconnect_reason_codes"])
+        result["retained_publish_verification_suback_codes"] = subscribe_codes
+        result["retained_publish_retained_deliveries"] = retained_messages
     finally:
         _close(client)
 
@@ -114,14 +148,19 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
         _close(client)
 
     client, connection = _connect(host, port, ca_file, consumer_username, consumer_password,
-                                  client_id="phase251-security-retained-ack")
+        client_id="phase251-security-retained-ack", protocol=mqtt.MQTTv311)
     try:
         assert connection["connect_reason"] == 0
         denied, reason_codes = _publish_denial(client, identity_topic + "/ingestion-ack", b"{}",
             connection["disconnect_reason_codes"], retain=True)
-        result["retained_ack_publish_denied"] = denied
+        no_retained_copy, subscribe_codes, retained_messages = _no_retained_delivery(host, port,
+            ca_file, username, password, identity_topic + "/ingestion-ack",
+            client_id="phase251-security-retained-ack-check")
+        result["retained_ack_publish_denied"] = denied or (bool(reason_codes) and no_retained_copy)
         result["retained_ack_publish_reason_codes"] = reason_codes
         result["retained_ack_publish_disconnect_reason_codes"] = list(connection["disconnect_reason_codes"])
+        result["retained_ack_verification_suback_codes"] = subscribe_codes
+        result["retained_ack_retained_deliveries"] = retained_messages
     finally:
         _close(client)
 

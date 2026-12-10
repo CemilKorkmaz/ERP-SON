@@ -33,7 +33,6 @@ topic read v1/other-tenant/other-factory/other-gateway/ingestion-ack
 user ingestion
 topic read v1/phase22-int-tenant-a/phase231-ci-factory-a/phase231-ci-gateway-a/telemetry
 topic write v1/phase22-int-tenant-a/phase231-ci-factory-a/phase231-ci-gateway-a/ingestion-ack
-topic read v1/other-tenant/other-factory/other-gateway/telemetry
 topic write v1/other-tenant/other-factory/other-gateway/ingestion-ack
 EOF
 cat > "$WORK/mqtt.conf" <<'EOF'
