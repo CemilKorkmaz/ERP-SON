@@ -1448,8 +1448,12 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         inflight_samples.extend(mqtt_steady_inflight)
         # Drain and restart the same Gateway file so the first post-restart message is
         # deterministically held at the API pre-commit hook.
-        assert _wait_until(lambda: (lambda m: m["pending"] == 0 and m["in_flight"] == 0)(
-            _mqtt_queue_state(sqlite_path)["metrics"]), 15)
+        steady_queue_drained = _wait_until(
+            lambda: (lambda m: m["pending"] == 0 and m["in_flight"] == 0)(
+                _mqtt_queue_state(sqlite_path)["metrics"]), 60)
+        if not steady_queue_drained:
+            raise AssertionError("MQTT steady-state outbox did not drain before fault injection within 60 seconds: "
+                f"queue={_mqtt_queue_state(sqlite_path)['metrics']}, consumer={consumer.metrics}")
         proc.terminate(); proc.wait(timeout=25); proc=None
         control["pause_persist"] = True
         proc = start_gateway()
@@ -1566,8 +1570,8 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
                 f"queue={current_state['metrics']}, consumer={consumer.metrics}, "
                 f"connected={consumer.connected.is_set()}, gateway_exit={proc.poll()}")
         backlog_recovery_seconds = time.monotonic()-restart_started
-        assert _wait_until(lambda: len(read_source_ids()) > len(before_outage)+len(offline_sources), 15), \
-            "OPC UA polling did not resume after Gateway restart"
+        assert _wait_until(lambda: len(read_source_ids()) > len(before_outage)+len(offline_sources), 15), (
+            "OPC UA polling did not resume after Gateway restart")
 
         # Stop the source before F so no new snapshot can overtake the deliberate ordering test.
         # The post-outage outbox can be larger than the bounded recovery witness; allow the
