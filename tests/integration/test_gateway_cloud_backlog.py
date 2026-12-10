@@ -1203,6 +1203,17 @@ def _mqtt_queue_state(path: Path):
     return result
 
 
+def _mqtt_acknowledged_ids(path: Path, message_ids: set[str]) -> set[str]:
+    if not message_ids:
+        return set()
+    placeholders = ",".join("?" for _ in message_ids)
+    with sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3) as db:
+        rows = db.execute("SELECT DISTINCT message_id FROM gateway_audit "
+            "WHERE event IN ('acknowledged','duplicate_ack') AND message_id IN (" + placeholders + ")",
+            tuple(message_ids)).fetchall()
+    return {row[0] for row in rows}
+
+
 def _wait_until(predicate, timeout: float, interval: float = .05):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -1577,11 +1588,15 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         assert _wait_until(lambda: consumer.connected.is_set(), 20), "consumer did not reconnect after broker restart"
         restart_started = time.monotonic()
         proc = start_gateway()
-        recovered = _wait_until(lambda: offline_ids <= _mqtt_queue_state(sqlite_path)["audit"]["acknowledged_ids"], 180)
+        # Read only the witness IDs at a low cadence; full queue/audit snapshots here repeatedly
+        # scan every SQLite row and can become an artificial bottleneck during recovery.
+        recovered = _wait_until(lambda: offline_ids <= _mqtt_acknowledged_ids(sqlite_path, offline_ids),
+                                180, interval=1.0)
         if not recovered:
+            acked_offline = _mqtt_acknowledged_ids(sqlite_path, offline_ids)
             current_state = _mqtt_queue_state(sqlite_path)
             raise AssertionError("SQLite source-of-truth backlog was not recovered after broker and Gateway restart: "
-                f"offline={len(offline_ids)}, acked={len(offline_ids & current_state['audit']['acknowledged_ids'])}, "
+                f"offline={len(offline_ids)}, acked={len(acked_offline)}, "
                 f"queue={current_state['metrics']}, consumer={consumer.metrics}, "
                 f"connected={consumer.connected.is_set()}, gateway_exit={proc.poll()}")
         backlog_recovery_seconds = time.monotonic()-restart_started
