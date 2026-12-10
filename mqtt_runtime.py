@@ -95,7 +95,10 @@ class ReconnectingMqttLoop:
                         self.last_error_category = "connect_timeout"
                         break
             except Exception as exc:
-                self.last_error_category = type(exc).__name__[:64]
+                import traceback
+                frame = traceback.extract_tb(exc.__traceback__)[-1] if exc.__traceback__ else None
+                location = f"@{frame.name}:{frame.lineno}" if frame else ""
+                self.last_error_category = f"{type(exc).__name__}{location}"[:96]
             if self.stop_event.is_set():
                 break
             try:
