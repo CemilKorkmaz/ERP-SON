@@ -243,6 +243,16 @@ def _mqtt_gateway_config() -> tuple[dict[str, Any], dict[str, str]]:
 
 mqtt_ingestion_consumer = None
 
+def _mqtt_ingestion_worker_count() -> int:
+    raw = os.getenv("MQTT_INGESTION_WORKERS", "3")
+    try:
+        count = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("MQTT_INGESTION_WORKERS must be an integer from 1 to 3") from exc
+    if not 1 <= count <= 3:
+        raise RuntimeError("MQTT_INGESTION_WORKERS must be an integer from 1 to 3")
+    return count
+
 def ensure_local_demo_seed() -> None:
     """Seed two isolated demo tenants and the simulator registry only in local mode."""
     if APP_ENV not in {"local", "demo", "test"}: return
@@ -310,6 +320,7 @@ async def lifespan(_app):
             username=os.getenv("MQTT_USERNAME"), password=os.getenv("MQTT_PASSWORD"),
             tls_ca_file=os.getenv("MQTT_TLS_CA"), tls_cert_file=os.getenv("MQTT_TLS_CERT"),
             tls_key_file=os.getenv("MQTT_TLS_KEY"), app_env=os.getenv("APP_ENV", "local"),
+            worker_count=_mqtt_ingestion_worker_count(),
             on_committed=committed_to_ui)
         mqtt_ingestion_consumer.start()
     try: yield

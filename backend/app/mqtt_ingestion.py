@@ -30,13 +30,17 @@ class MqttIngestionConsumer:
                  host: str, port: int, username: str | None, password: str | None,
                  tls_ca_file: str | None, app_env: str, tls_cert_file: str | None = None,
                  tls_key_file: str | None = None, queue_size: int = 32,
-                 max_inflight: int = 16, session_expiry_seconds: int = 3600,
+                 max_inflight: int = 16, worker_count: int = 3,
+                 session_expiry_seconds: int = 3600,
                  on_committed: Callable[[Any, bool], None] | None = None,
                  before_persist: Callable[[str], None] | None = None,
                  before_ack_publish: Callable[[str], None] | None = None):
         import paho.mqtt.client as mqtt
         if not 1 <= queue_size <= 128:
             raise ValueError("MQTT ingestion queue must be bounded to 1..128 messages")
+        if (isinstance(worker_count, bool) or not isinstance(worker_count, int)
+                or not 1 <= worker_count <= 3):
+            raise ValueError("MQTT ingestion worker count must fit the existing API pool budget (1..3)")
         if not isinstance(allowed_gateways, dict) or not allowed_gateways:
             raise RuntimeError("MQTT ingestion requires an explicit Gateway allowlist")
         if not isinstance(ack_secrets, dict) or set(allowed_gateways) - set(ack_secrets):
@@ -63,11 +67,16 @@ class MqttIngestionConsumer:
         self._accepting = threading.Event(); self._accepting.set()
         self._stopping = threading.Event()
         self._drain_after_stop = False
-        self._worker = threading.Thread(target=self._consume, name="mqtt-ingestion-db-worker", daemon=True)
-        self._worker.start()
         self.metrics = {"received": 0, "accepted": 0, "duplicates": 0, "rejected": 0,
                         "queue_full": 0, "ack_published": 0, "ack_publish_error": 0,
-                        "connect_rejected": 0, "subscribe_rejected": 0}
+                        "connect_rejected": 0, "subscribe_rejected": 0,
+                        "worker_count": worker_count}
+        self._metrics_lock = threading.Lock()
+        self._workers = [threading.Thread(target=self._consume,
+            name=f"mqtt-ingestion-db-worker-{index + 1}", daemon=True)
+            for index in range(worker_count)]
+        for worker in self._workers:
+            worker.start()
         client_id = f"erp-ingest-{os.getpid()}"
         self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id, protocol=mqtt.MQTTv5)
         configure_client(self.client, app_env=app_env, username=username, password=password,
@@ -79,6 +88,10 @@ class MqttIngestionConsumer:
         self.client.on_message = self._on_message
         self.network = ReconnectingMqttLoop(self.client, host, port,
             session_expiry_seconds=session_expiry_seconds)
+
+    def _increment_metric(self, name: str, amount: int = 1) -> None:
+        with self._metrics_lock:
+            self.metrics[name] += amount
 
     @staticmethod
     def _identity_key(identity: tuple[str, str, str]) -> str:
@@ -92,7 +105,7 @@ class MqttIngestionConsumer:
         reason_value = int(getattr(reason_code, "value", reason_code))
         self._connect_reason_code = reason_value
         if reason_value != 0:
-            self.metrics["connect_rejected"] += 1
+            self._increment_metric("connect_rejected")
         if reason_value == 0:
             subscriptions = [(topic, 1) for topic in self.telemetry_topics]
             try:
@@ -108,7 +121,7 @@ class MqttIngestionConsumer:
         if self._subscribe_reason_codes and all(code < 0x80 for code in self._subscribe_reason_codes):
             self.connected.set()
         else:
-            self.metrics["subscribe_rejected"] += 1
+            self._increment_metric("subscribe_rejected")
 
     def _on_disconnect(self, _client, _userdata, _disconnect_flags, _reason_code, _properties):
         self.connected.clear()
@@ -118,28 +131,28 @@ class MqttIngestionConsumer:
         try:
             if (not self._accepting.is_set() or message.retain or message.qos != 1
                     or len(message.payload) > MAX_TELEMETRY_BYTES):
-                self.metrics["rejected"] += 1
+                self._increment_metric("rejected")
                 return
             identity = parse_topic(message.topic, "telemetry")
             identity_key = self._identity_key(identity)
             if identity_key not in self.allowed_gateways:
-                self.metrics["rejected"] += 1
+                self._increment_metric("rejected")
                 return
             envelope = json.loads(message.payload)
             batch_id, message_id, raw_payload = validate_telemetry_envelope(envelope)
             if (raw_payload.get("tenant_id"), raw_payload.get("factory_id"), raw_payload.get("gateway_id")) != identity:
-                self.metrics["rejected"] += 1
+                self._increment_metric("rejected")
                 return
             payload = self.telemetry_model.model_validate(raw_payload)
             item = _WorkItem(identity, batch_id, message_id, payload)
             self._queue.put_nowait(item)
-            self.metrics["received"] += 1
+            self._increment_metric("received")
         except (ValueError, TypeError, KeyError, json.JSONDecodeError):
-            self.metrics["rejected"] += 1
+            self._increment_metric("rejected")
         except queue.Full:
             # Paho's QoS 1 receipt is only broker transport evidence; no application ACK is emitted.
             # The Gateway retains and retries the stable SQLite message ID.
-            self.metrics["queue_full"] += 1
+            self._increment_metric("queue_full")
 
     def _consume(self) -> None:
         while not self._stopping.is_set() or (self._drain_after_stop and not self._queue.empty()):
@@ -163,21 +176,21 @@ class MqttIngestionConsumer:
                 info = self.client.publish(topic, json.dumps(ack, separators=(",", ":"), allow_nan=False),
                                            qos=1, retain=False)
                 if info.rc == 0:
-                    self.metrics["ack_published"] += 1
+                    self._increment_metric("ack_published")
                 else:
-                    self.metrics["ack_publish_error"] += 1
-                self.metrics["accepted"] += 1
-                if not created: self.metrics["duplicates"] += 1
+                    self._increment_metric("ack_publish_error")
+                self._increment_metric("accepted")
+                if not created: self._increment_metric("duplicates")
             except Exception:
                 # Do not log payloads, message IDs, topics, secrets, SQL, or exception text.
-                self.metrics["rejected"] += 1
+                self._increment_metric("rejected")
             finally:
                 self._queue.task_done()
 
     def close(self, drain_timeout: float = 5.0) -> None:
         self._accepting.clear()
         # Wait for in-progress DB work for a bounded interval. Missing app ACKs are retried from SQLite.
-        if self._worker.is_alive():
+        if any(worker.is_alive() for worker in self._workers):
             join_thread = threading.Thread(target=self._queue.join, daemon=True)
             join_thread.start(); join_thread.join(max(0.0, min(drain_timeout, 30.0)))
             drained = not join_thread.is_alive()
@@ -189,5 +202,6 @@ class MqttIngestionConsumer:
                     try: self._queue.get_nowait()
                     except queue.Empty: break
                     else: self._queue.task_done()
-            self._worker.join(timeout=max(.1, min(drain_timeout, 5.0)))
+            for worker in self._workers:
+                worker.join(timeout=max(.1, min(drain_timeout, 5.0)))
         self.network.close(timeout=3)

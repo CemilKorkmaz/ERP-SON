@@ -14,13 +14,15 @@
 1. `mqtt_protocol.py`: v1 kimlik kapsamlı topic/envelope ve HMAC uygulama-ACK doğrulaması.
 2. `mqtt_runtime.py`: TLS doğrulaması zorunlu üretim yapılandırması, bounded Paho kuyrukları ve jitter'lı yeniden bağlanma.
 3. Gateway MQTT taşıması: aynı SQLite outbox/lease/retry hattı, tek paylaşılan max-in-flight sınırı, PUBACK ve DB-commit uygulama ACK'inin ayrılması, sınırlı ve kimliksiz aşama ölçümleri.
-4. `backend/app/mqtt_ingestion.py`: sınırlı kuyruklu tüketici; explicit allowlist'teki her Gateway için ayrı topic aboneliği; mevcut API DB havuzu ve kanonik idempotent persistence yolu; ACK yalnızca commit sonrasında.
+4. `backend/app/mqtt_ingestion.py`: sınırlı kuyruklu tüketici; explicit allowlist'teki her Gateway için ayrı topic aboneliği; mevcut API DB havuzu ve kanonik idempotent persistence yolu; ACK yalnızca commit sonrasında. Backlog toparlanması için varsayılan üç bounded DB worker kullanılır; `MQTT_INGESTION_WORKERS` 1–3 aralığıyla sınırlandırılır ve API'nin mevcut pool bütçesini büyütmez.
 5. Sentetik CI broker'ı: Mosquitto TLS, kimlik doğrulama, dar ACL'ler, retained mesajların reddi ve session persistence. Entegrasyon testi kesinti, broker session dosyasının silinmesi, aynı SQLite ile Gateway restart, PUBACK/commit/uygulama-ACK ayrımı, tekrarlar, sıra dışı zaman damgası ve olumsuz güvenlik kontrollerini kapsayacak şekilde eklendi.
 6. Eşdeğer iş yükü tanımıyla 20 saniyelik HTTP ve MQTT sağlıklı çalışma pencereleri: kaynak-ACK gecikmesi, CPU/RSS, istek/yayın sıklığı, retry ve SQLite in-flight ölçümleri. Geri-kazanım dönemindeki yeni kayıtlar ve kesinti sırasında üretilip sonradan taşınan kayıtlar ayrı sınıflandırılır. Karşılaştırma sonucu açıklayıcıdır; önceden bir taşıma kazananı varsayılmaz.
 
 ## Doğrulama
 
-- Yerel tam regresyon: **185 geçti, 31 atlandı, 3 uyarı**; Python derleme kontrolleri, `bash -n` ve `git diff --check` başarılı.
+- Önceki yerel tam regresyon: **185 geçti, 31 atlandı, 3 uyarı**; bu, son backlog-recovery değişikliklerinden önceki sonuçtur.
+- Son exact-SHA CI (`d034c101ada590ff3a37709e7cbf80b74440ec13`) gerçek TLS Mosquitto broker smoke testini geçti ancak PostgreSQL/MQTT kabul testi backlog kurtarma eşiğinde başarısız oldu: 180 saniye sonunda 1.666 offline mesajın 588'i ACK edilmişti. Bu başarısız çalışma kabul kanıtı değildir.
+- Bu darboğazı ele almak için API tüketicisine 1–3 sınırlı ve aynı DB pool'u kullanan paralel worker eklendi; eşzamanlı metrik sayaçları kilitlendi. Güncel odaklı unit testler: **8 geçti**; Python derleme ve diff kontrolleri ayrıca çalıştırıldı. Yeni kod için tam regresyon ve exact-SHA CI tekrar bekleniyor.
 - 31 atlamanın bir kısmı PostgreSQL 17/Mosquitto gerektiren entegrasyonlardır. Bu ortamda Docker/`docker` komutu ve yerel PostgreSQL/Mosquitto mevcut olmadığından gerçek broker/PostgreSQL E2E burada çalıştırılmadı.
 - CI, gerçek rapor işaretçisini ve ortak fail-closed `scripts/mqtt_acceptance.py` kurallarını zorunlu kılacak şekilde güncellendi. CI raporu olmadan security, connection budget, performans ya da MQTT kabul iddiası yapılmamalıdır.
 - CI karşılaştırması ölçülse bile, tek bir sentetik sağlıklı çalışma penceresi üretim sonucu değildir; kesinti/geri-kazanım dağılımları ayrıca raporlanır.

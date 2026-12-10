@@ -132,6 +132,34 @@ def test_commit_can_succeed_while_application_ack_is_withheld():
     consumer.close()
 
 
+def test_consumer_uses_bounded_parallel_db_workers_for_backlog_recovery():
+    from backend.app.main import TelemetryIn
+    rendezvous = threading.Barrier(3)
+    processed = []
+    consumer, client = make_consumer(
+        lambda payload: (rendezvous.wait(timeout=3), processed.append(str(payload.message_id)), True)[-1],
+        telemetry_model=TelemetryIn, worker_count=3)
+    bodies = [make_payload() for _ in range(3)]
+    for body in bodies:
+        send(consumer, body)
+    consumer._queue.join()
+    assert {mid for mid in processed} == {body["message_id"] for body in bodies}
+    assert consumer.metrics["worker_count"] == 3
+    assert consumer.metrics["accepted"] == consumer.metrics["ack_published"] == 3
+    assert len(client.published) == 3
+    consumer.close()
+
+
+def test_consumer_rejects_worker_count_above_shared_api_pool_budget():
+    from backend.app.main import TelemetryIn
+    try:
+        make_consumer(lambda _payload: True, telemetry_model=TelemetryIn, worker_count=4)
+    except ValueError as exc:
+        assert "existing API pool budget" in str(exc)
+    else:
+        raise AssertionError("unbounded MQTT worker count unexpectedly accepted")
+
+
 def test_wire_schema_scopes_topics_and_requires_stable_message_and_batch_ids():
     body = make_payload()
     batch_id = str(uuid4())
