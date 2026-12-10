@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -35,12 +36,15 @@ class ApiFaultAndDelayASGI:
         self.response_delay_index = 0
         self.observed_delays: list[float] = []
         self.response_summaries: list[dict] = []
+        self.request_starts: list[tuple[str, float]] = []
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
         path = scope.get("path", "")
+        if path == "/api/telemetry/ingest/batch":
+            self.request_starts.append((path, time.monotonic()))
         if path == "/api/telemetry/ingest/batch" and self.fail_next_batch:
             self.fail_next_batch -= 1
             body = b'{"detail":"temporary test transport failure"}'
@@ -1183,3 +1187,623 @@ uvicorn.run(main.app, host='127.0.0.1', port=int(os.environ['PHASE242_API_PORT']
         "scoped_database_cleanup_transaction_succeeded": True,
     }
     print("PHASE242_SHORT_SOAK_EVIDENCE " + json.dumps(evidence, sort_keys=True, allow_nan=False))
+
+
+def _mqtt_audit_rows(path: Path):
+    with sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3) as db:
+        return db.execute("SELECT event,message_id,recorded_at,monotonic_ns,duration_ms,remote_utc "
+                          "FROM gateway_audit ORDER BY event_id").fetchall()
+
+
+def _mqtt_queue_state(path: Path):
+    from gateway.core import StoreAndForward
+    store = StoreAndForward(str(path), audit_enabled=True)
+    result = {"metrics": store.metrics(), "ids": store.queue_ids(), "audit": store.audit_summary()}
+    store.close()
+    return result
+
+
+def _wait_until(predicate, timeout: float, interval: float = .05):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate(): return True
+        time.sleep(interval)
+    return bool(predicate())
+
+
+def _window_resource_samples(pid: int, start: float, duration: float, store_path: Path):
+    rss_values, cpu_values, inflight_values = [], [], []
+    previous, previous_at = _proc_resource_sample(pid), time.monotonic()
+    if previous: rss_values.append(previous["rss_bytes"])
+    deadline = start + duration
+    while time.monotonic() < deadline:
+        current = _proc_resource_sample(pid); now = time.monotonic()
+        if current:
+            rss_values.append(current["rss_bytes"])
+            if previous:
+                elapsed = max(.001, now - previous_at)
+                cpu = (current["cpu_seconds"] - previous["cpu_seconds"]) / elapsed * 100
+                if cpu >= 0: cpu_values.append(cpu)
+            previous, previous_at = current, now
+        try: inflight_values.append(_mqtt_queue_state(store_path)["metrics"]["in_flight"])
+        except Exception: pass
+        time.sleep(min(.5, max(.01, deadline - time.monotonic())))
+    return rss_values, cpu_values, inflight_values
+
+
+def _proc_resource_sample(pid: int):
+    try:
+        status = Path(f"/proc/{pid}/status").read_text()
+        stat = Path(f"/proc/{pid}/stat").read_text().split()
+        rss = next(int(line.split()[1]) * 1024 for line in status.splitlines() if line.startswith("VmRSS:"))
+        cpu = (int(stat[13]) + int(stat[14])) / os.sysconf("SC_CLK_TCK")
+        return {"rss_bytes": rss, "cpu_seconds": cpu}
+    except (OSError, StopIteration, ValueError, IndexError):
+        return None
+
+
+def _percentile(values, quantile):
+    if not values: return None
+    ordered = sorted(values)
+    return round(ordered[min(len(ordered)-1, max(0, int((len(ordered)-1)*quantile)))], 3)
+
+
+def _summary(values):
+    return {"count":len(values),"p50":_percentile(values,.5),"p95":_percentile(values,.95),
+            "max":max(values,default=None)}
+
+
+def _window_latency_summary(audit_rows, start, end, ack_events):
+    sources, acknowledgements = {}, {}
+    for event, message_id, _recorded, monotonic_ns, _duration, _remote in audit_rows:
+        if event == "source_read": sources.setdefault(message_id, monotonic_ns)
+        if event in ack_events: acknowledgements.setdefault(message_id, monotonic_ns)
+    values = [(acknowledgements[mid]-source_ns)/1_000_000 for mid,source_ns in sources.items()
+        if start*1_000_000_000 <= source_ns <= end*1_000_000_000
+        and mid in acknowledgements and source_ns <= acknowledgements[mid] <= end*1_000_000_000]
+    return {"count":len(values),"p50":_percentile(values,.5),"p95":_percentile(values,.95),
+            "max":max(values,default=None)}
+
+
+@pytest.mark.integration
+def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_path):
+    """Actual OPC UA Gateway + SQLite + TLS Mosquitto + API ingestion + disposable PostgreSQL."""
+    if os.getenv("ERPSON_MQTT_TEST_ENABLE") != "1":
+        pytest.skip("requires real disposable TLS Mosquitto broker from CI")
+    from simulator.server import FactorySimulator
+    from backend.app.main import TelemetryIn
+    from backend.app.models import MachineLatestValue, Telemetry, TelemetryIngestionReceipt
+    from backend.app.mqtt_ingestion import MqttIngestionConsumer
+    from backend.scripts.cloud_ci_roles import MACHINES
+    from mqtt_protocol import topic_for
+    from scripts.mqtt_acceptance import evaluate_mqtt_acceptance
+    sys.path.insert(0, str(ROOT / "tests" / "integration"))
+    from mqtt_security_helpers import probe as _mqtt_acl_security_probe
+    import paho.mqtt.client as mqtt
+
+    ctx = real_api_postgres
+    identity = (ctx["tenant_id"], ctx["factory_id"], ctx["gateway_id"])
+    identity_key = "/".join(identity)
+    ack_secret = os.environ["ERPSON_MQTT_ACK_SECRET"]
+    ca_file = os.environ["MQTT_TLS_CA"]
+    host, port = os.environ["MQTT_HOST"], int(os.environ["MQTT_PORT"])
+    user, password = os.environ["MQTT_USERNAME"], os.environ["MQTT_PASSWORD"]
+    consumer_user = os.environ["ERPSON_MQTT_CONSUMER_USERNAME"]
+    consumer_password = os.environ["ERPSON_MQTT_CONSUMER_PASSWORD"]
+    control_lock = threading.Lock()
+    control = {"pause_persist": False, "pause_ack": False, "persist_entered": threading.Event(),
+        "persist_release": threading.Event(), "ack_entered": threading.Event(), "ack_release": threading.Event(),
+        "persist_target": None, "persist_batch_target": None, "ack_target": None}
+
+    def before_persist(message_id, batch_id):
+        with control_lock:
+            should_pause = control["pause_persist"]
+            if should_pause:
+                control["pause_persist"] = False
+                control["persist_target"] = message_id
+                control["persist_batch_target"] = batch_id
+        if should_pause:
+            control["persist_entered"].set()
+            control["persist_release"].wait(15)
+
+    def before_ack(message_id):
+        with control_lock:
+            should_pause = control["pause_ack"]
+            if should_pause:
+                control["pause_ack"] = False
+                control["ack_target"] = message_id
+        if should_pause:
+            control["ack_entered"].set()
+            control["ack_release"].wait(20)
+
+    consumer = MqttIngestionConsumer(persist=ctx["main"].persist_sync, telemetry_model=TelemetryIn,
+        allowed_gateways={identity_key: user}, ack_secrets={identity_key: ack_secret},
+        host=host, port=port, username=consumer_user, password=consumer_password,
+        tls_ca_file=ca_file, app_env="cloud_test", queue_size=32, max_inflight=16,
+        before_persist=before_persist, before_ack_publish=before_ack)
+    consumer.start()
+    sim = FactorySimulator(seed=251)
+    for machine, machine_id in zip(sim.machines, MACHINES): machine.machine_id = machine_id
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0)); opcua_port = int(sock.getsockname()[1])
+    endpoint = f"opc.tcp://127.0.0.1:{opcua_port}/freeopcua/server/"
+    sim_stop = threading.Event()
+    sim_loop_ready = threading.Event()
+    sim_error = []
+
+    def simulator_thread_main():
+        async def serve():
+            await sim.start(endpoint)
+            sim_loop_ready.set()
+            try:
+                while not sim_stop.is_set():
+                    await sim.step()
+                    await asyncio.sleep(.05)
+            finally:
+                await sim.stop()
+        try: asyncio.run(serve())
+        except Exception as exc: sim_error.append(type(exc).__name__)
+
+    sim_thread = threading.Thread(target=simulator_thread_main, name="phase251-opcua-simulator", daemon=True)
+    sim_thread.start()
+    assert sim_loop_ready.wait(15), "OPC UA simulator did not start"
+
+    sqlite_path = tmp_path / "phase251-gateway.sqlite3"
+    manifest_path = tmp_path / "independent-source-manifest.jsonl"
+    config_path = tmp_path / "gateway-mqtt.json"
+    status_path = tmp_path / "gateway-mqtt-shutdown.json"
+    log_path = tmp_path / "gateway-mqtt.log"
+    machines = [{"machine_id": mid, "tags": [
+        {"name": "temperature_actual", "node_id": f"ns=2;s={mid}.temperature_actual"},
+        {"name": "temperature_target", "node_id": f"ns=2;s={mid}.temperature_target"},
+        {"name": "burner_active", "node_id": f"ns=2;s={mid}.burner_active"},
+        {"name": "gas_total_nm3", "node_id": f"ns=2;s={mid}.gas_total_nm3"},
+        {"name": "energy_total_kwh", "node_id": f"ns=2;s={mid}.energy_total_kwh"},
+        {"name": "machine_state", "node_id": f"ns=2;s={mid}.machine_state"},
+        {"name": "alarm_active", "node_id": f"ns=2;s={mid}.alarm_active"},
+        {"name": "sensor_quality", "node_id": f"ns=2;s={mid}.sensor_quality"},
+    ]} for mid in MACHINES]
+    config = {"tenant_id": identity[0], "factory_id": identity[1], "gateway_id": identity[2],
+        "source": "simulation", "transport": "mqtt", "mqtt_host": host, "mqtt_port": port,
+        "mqtt_username": user, "mqtt_password": password, "mqtt_tls_ca_file": ca_file,
+        "ack_secret": ack_secret, "mqtt_max_inflight": 8, "mqtt_max_queued": 16,
+        "mqtt_puback_timeout_seconds": 1.0, "mqtt_application_ack_timeout_seconds": 2.0,
+        "mqtt_lease_seconds": 8.0, "mqtt_reconnect_min_seconds": .1,
+        "mqtt_reconnect_max_seconds": 2.0, "mqtt_session_expiry_seconds": 3600,
+        "mqtt_keepalive_seconds": 10, "endpoint": endpoint, "poll_interval_seconds": .2,
+        "timeout_seconds": 2, "reconnect_delay_seconds": .1, "reconnect_max_seconds": 2,
+        "sqlite_path": str(sqlite_path), "e2e_audit_enabled": True,
+        "e2e_live_manifest_path": str(manifest_path), "shutdown_status_path": str(status_path),
+        "shutdown_drain_timeout_seconds": 15, "shutdown_collector_timeout_seconds": 6,
+        "opcua_disconnect_timeout_seconds": 2, "flush_interval_seconds": .1,
+        "heartbeat_interval_seconds": 5, "metrics_interval_seconds": 10, "machines": machines}
+    config_path.write_text(json.dumps(config), encoding="utf-8"); config_path.chmod(0o600)
+    proc = None
+    peak_runtime_sessions = [0]
+    watcher_stop = threading.Event()
+
+    def watch_connections():
+        while not watcher_stop.is_set():
+            try:
+                with ctx["admin"].connect() as connection:
+                    count = int(connection.execute(text(
+                        "SELECT count(*) FROM pg_stat_activity WHERE usename=:role"),
+                        {"role": ctx["role"]}).scalar_one())
+                peak_runtime_sessions[0] = max(peak_runtime_sessions[0], count)
+            except Exception: pass
+            watcher_stop.wait(.1)
+
+    watcher = threading.Thread(target=watch_connections, daemon=True)
+    watcher.start()
+    inflight_samples = []
+    gateway_env = os.environ.copy()
+    gateway_env.update({"PYTHONPATH": str(ROOT), "APP_ENV": "cloud_test", "PYTHONUNBUFFERED": "1",
+        "GATEWAY_LOG_LEVEL": "WARNING"})
+
+    def start_gateway(path=config_path):
+        return subprocess.Popen([sys.executable, str(ROOT / "gateway/core.py"), "--config", str(path)],
+            cwd=ROOT, env=gateway_env, stdin=subprocess.DEVNULL,
+            stdout=log_path.open("ab"), stderr=subprocess.STDOUT)
+
+    def query_db(ids):
+        from sqlalchemy import func
+        from backend.app.models import Telemetry, TelemetryIngestionReceipt
+        if not ids: return set(), set(), {}
+        with ctx["AdminSession"]() as db:
+            telemetry = set(db.scalars(select(Telemetry.message_id).where(Telemetry.message_id.in_(ids))).all())
+            receipts = set(db.scalars(select(TelemetryIngestionReceipt.message_id).where(
+                TelemetryIngestionReceipt.message_id.in_(ids))).all())
+            rows = db.execute(select(Telemetry.message_id, func.count()).where(
+                Telemetry.message_id.in_(ids)).group_by(Telemetry.message_id)).all()
+        return telemetry, receipts, {mid: int(count) for mid, count in rows}
+
+    def read_source_ids():
+        if not manifest_path.is_file(): return set()
+        out = set()
+        for line in manifest_path.read_text().splitlines():
+            try: out.add(json.loads(line)["message_id"])
+            except (ValueError, KeyError, TypeError): continue
+        return out
+
+    def event_count(event, message_id=None):
+        return sum(1 for row in _mqtt_audit_rows(sqlite_path)
+                   if row[0] == event and (message_id is None or row[1] == message_id))
+
+    try:
+        assert consumer.connected.wait(10), "MQTT ingestion consumer failed to subscribe over verified TLS"
+        proc = start_gateway()
+        assert _wait_until(lambda: len(read_source_ids()) >= 18, 25), "actual Gateway did not collect OPC UA samples"
+        assert _wait_until(lambda: len(_mqtt_queue_state(sqlite_path)["audit"]["acknowledged_ids"]) >= 12, 25), \
+            "normal MQTT telemetry was not database-committed and application-ACKed"
+
+        mqtt_steady_start = time.monotonic()
+        mqtt_steady_rss, mqtt_steady_cpu, mqtt_steady_inflight = _window_resource_samples(
+            proc.pid, mqtt_steady_start, 20.0, sqlite_path)
+        mqtt_steady_end = time.monotonic()
+        inflight_samples.extend(mqtt_steady_inflight)
+        # D: broker PUBACK succeeds while the API consumer is deliberately paused before DB commit.
+        control["pause_persist"] = True
+        assert control["persist_entered"].wait(10), "MQTT message did not reach the real ingestion consumer"
+        d_id = control["persist_target"]
+        assert _wait_until(lambda: event_count("mqtt_broker_puback", d_id) > 0, 5)
+        d_state = _mqtt_queue_state(sqlite_path)
+        inflight_samples.append(d_state["metrics"]["in_flight"])
+        d_puback_without_commit_pending = d_id in d_state["ids"]
+        assert d_puback_without_commit_pending
+        d_rows, d_receipts, _ = query_db({d_id})
+        assert not d_rows and not d_receipts
+        from mqtt_protocol import make_application_ack
+        forged_ack = make_application_ack(secret="attacker-key-that-is-not-the-gateway-secret",
+            identity=identity, message_id=d_id, batch_id=control["persist_batch_target"], duplicate=False)
+        forged_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="phase251-forged-ack-probe",
+                                    protocol=mqtt.MQTTv5)
+        forged_client.username_pw_set(consumer_user, consumer_password)
+        forged_client.tls_set(ca_certs=ca_file); forged_client.tls_insecure_set(False)
+        forged_connected = threading.Event()
+        forged_client.on_connect = lambda _c, _u, _f, reason, _p: forged_connected.set() if int(reason)==0 else None
+        forged_client.connect(host, port, keepalive=10, clean_start=True); forged_client.loop_start()
+        assert forged_connected.wait(5)
+        forged_info = forged_client.publish(topic_for(*identity,"ingestion-ack"),
+            json.dumps(forged_ack), qos=1, retain=False)
+        forged_info.wait_for_publish(timeout=5)
+        forged_client.loop_stop(); forged_client.disconnect()
+        d_forged_ack_left_pending = d_id in _mqtt_queue_state(sqlite_path)["ids"]
+        assert d_forged_ack_left_pending
+        control["persist_release"].set()
+        assert _wait_until(lambda: d_id not in _mqtt_queue_state(sqlite_path)["ids"], 12)
+        assert query_db({d_id})[0] == query_db({d_id})[1] == {d_id}
+
+        # E: DB commit succeeds, but its application ACK is withheld. Gateway must retry the same ID.
+        control["pause_ack"] = True
+        assert control["ack_entered"].wait(10), "post-commit application ACK hold was not reached"
+        e_id = control["ack_target"]
+        e_rows, e_receipts, e_counts = query_db({e_id})
+        assert e_rows == e_receipts == {e_id} and e_counts[e_id] == 1
+        e_state = _mqtt_queue_state(sqlite_path)
+        inflight_samples.append(e_state["metrics"]["in_flight"])
+        e_commit_without_app_ack_pending = e_id in e_state["ids"]
+        assert e_commit_without_app_ack_pending
+        assert _wait_until(lambda: event_count("mqtt_publish_started", e_id) >= 2, 12), \
+            "withheld application ACK did not cause same-ID retransmission"
+        assert e_id in _mqtt_queue_state(sqlite_path)["ids"]
+        control["ack_release"].set()
+        assert _wait_until(lambda: e_id not in _mqtt_queue_state(sqlite_path)["ids"], 18)
+        e_rows, e_receipts, e_counts = query_db({e_id})
+        assert e_rows == e_receipts == {e_id} and e_counts[e_id] == 1
+
+        # B/C/G: stop the actual TLS broker for 120s; sampling/SQLite continue; kill the Gateway,
+        # restore the broker, and restart a new Gateway process on the exact same SQLite file.
+        docker_name = os.environ["ERPSON_MQTT_TEST_CONTAINER"]
+        before_outage = read_source_ids()
+        subprocess.run(["docker", "stop", docker_name], check=True, capture_output=True, text=True)
+        outage_start = time.monotonic()
+        outage_deadline = outage_start + 120.0
+        proc_samples = []
+        cpu_samples = []
+        pending_samples = []
+        last_proc, last_at = _proc_resource_sample(proc.pid), time.monotonic()
+        if last_proc: proc_samples.append(last_proc["rss_bytes"])
+        while time.monotonic() < outage_deadline:
+            current = _proc_resource_sample(proc.pid)
+            now = time.monotonic()
+            if current:
+                proc_samples.append(current["rss_bytes"])
+                if last_proc:
+                    elapsed = max(.001, now-last_at)
+                    proc_samples_cpu = (current["cpu_seconds"]-last_proc["cpu_seconds"])/elapsed*100
+                    if proc_samples_cpu >= 0: cpu_samples.append(proc_samples_cpu)
+                last_proc, last_at = current, now
+            try:
+                outage_metrics = _mqtt_queue_state(sqlite_path)["metrics"]
+                inflight_samples.append(outage_metrics["in_flight"])
+                pending_samples.append(outage_metrics["pending"])
+            except Exception: pass
+            time.sleep(min(.75, max(.01, outage_deadline-time.monotonic())))
+        outage_seconds = time.monotonic()-outage_start
+        outage_end = outage_start + outage_seconds
+        offline_sources = read_source_ids()-before_outage
+        offline_state = _mqtt_queue_state(sqlite_path)
+        offline_ids = set(offline_state["ids"])
+        assert outage_seconds >= 119
+        assert len(offline_sources) >= 100, f"sampling stopped during broker outage: {len(offline_sources)}"
+        assert offline_ids and offline_sources.intersection(offline_ids)
+        assert offline_state["metrics"]["pending"] > 0
+        assert proc.poll() is None
+        proc.kill(); proc.wait(timeout=10); proc = None
+        # Abrupt process death must leave queued and formerly leased records intact in WAL/FULL SQLite.
+        crashed_state = _mqtt_queue_state(sqlite_path)
+        assert offline_ids <= crashed_state["ids"]
+        integrity = sqlite3.connect(sqlite_path).execute("PRAGMA quick_check").fetchone()[0]
+        assert integrity == "ok"
+        # Erase only the disposable broker's persisted sessions while it is stopped. This proves
+        # SQLite, not broker session state, is the source of truth after restart.
+        broker_data = Path(os.environ["MQTT_DATA_DIR"])
+        for persistence_file in broker_data.glob("mosquitto.db*"):
+            persistence_file.unlink()
+        subprocess.run(["docker", "start", docker_name], check=True, capture_output=True, text=True)
+        assert _wait_until(lambda: consumer.connected.is_set(), 20), "consumer did not reconnect after broker restart"
+        restart_started = time.monotonic()
+        proc = start_gateway()
+        assert _wait_until(lambda: offline_ids <= _mqtt_queue_state(sqlite_path)["audit"]["acknowledged_ids"], 45), \
+            "SQLite source-of-truth backlog was not recovered after broker and Gateway restart"
+        backlog_recovery_seconds = time.monotonic()-restart_started
+        assert _wait_until(lambda: len(read_source_ids()) > len(before_outage)+len(offline_sources), 15), \
+            "OPC UA polling did not resume after Gateway restart"
+
+        # Stop the source before F so no new snapshot can overtake the deliberate ordering test.
+        proc.terminate(); proc.wait(timeout=25); proc = None
+        graceful_status = json.loads(status_path.read_text())
+        assert graceful_status.get("drain_timed_out") is False
+        final_gateway_queue = _mqtt_queue_state(sqlite_path)
+        assert final_gateway_queue["metrics"]["pending"] == 0
+
+        # Equivalent 20-second backlog-free HTTP comparator: same simulator, machines, sample rate,
+        # API/PostgreSQL role, Gateway binary, SQLite audit and stop/drain contract.
+        http_sqlite_path = tmp_path / "phase251-http-gateway.sqlite3"
+        http_manifest_path = tmp_path / "phase251-http-source-manifest.jsonl"
+        http_status_path = tmp_path / "phase251-http-shutdown.json"
+        http_config_path = tmp_path / "gateway-http.json"
+        http_config = dict(config)
+        http_config.update({"transport":"http", "backend_url":ctx["api_url"],
+            "sqlite_path":str(http_sqlite_path), "e2e_live_manifest_path":str(http_manifest_path),
+            "shutdown_status_path":str(http_status_path), "batch_size":100, "max_concurrency":2,
+            "live_flush_interval_seconds":.1})
+        http_config_path.write_text(json.dumps(http_config), encoding="utf-8")
+        http_config_path.chmod(0o600)
+        gateway_env["GATEWAY_TOKEN"] = ctx["token"]
+        proc = start_gateway(http_config_path)
+        def http_source_ids():
+            if not http_manifest_path.is_file(): return set()
+            result=set()
+            for line in http_manifest_path.read_text().splitlines():
+                try: result.add(json.loads(line)["message_id"])
+                except (ValueError, KeyError, TypeError): continue
+            return result
+        assert _wait_until(lambda: len(http_source_ids()) >= 18, 25), "HTTP comparator failed to sample OPC UA"
+        assert _wait_until(lambda: len(_mqtt_queue_state(http_sqlite_path)["audit"]["acknowledged_ids"]) >= 12, 25), \
+            "HTTP comparator failed to reach healthy backlog-free commits"
+        http_steady_start=time.monotonic()
+        http_steady_rss,http_steady_cpu,http_steady_inflight=_window_resource_samples(
+            proc.pid,http_steady_start,20.0,http_sqlite_path)
+        http_steady_end=time.monotonic()
+        http_requests=sum(1 for path,stamp in ctx["state"].request_starts
+                          if path=="/api/telemetry/ingest/batch" and http_steady_start<=stamp<=http_steady_end)
+        proc.terminate(); proc.wait(timeout=30); proc=None
+        http_shutdown=json.loads(http_status_path.read_text())
+        http_final_queue=_mqtt_queue_state(http_sqlite_path)
+        assert http_final_queue["metrics"]["pending"] == http_final_queue["metrics"]["in_flight"] == 0
+        assert http_shutdown.get("drain_timed_out") is False
+        http_ids=http_source_ids()
+        http_telemetry,http_receipts,http_counts=query_db(http_ids)
+        assert http_ids == http_telemetry == http_receipts and all(v==1 for v in http_counts.values())
+        http_event_rows=_mqtt_audit_rows(http_sqlite_path)
+        http_latency=_window_latency_summary(http_event_rows,http_steady_start,http_steady_end,{"acknowledged","duplicate_ack"})
+        assert http_latency["count"] > 0 and http_requests > 0
+
+        # F: replay the same ID twice, then publish newer and older timestamps for one machine.
+        publisher = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="phase251-test-publisher", protocol=mqtt.MQTTv5)
+        publisher.username_pw_set(user, password)
+        publisher.tls_set(ca_certs=ca_file); publisher.tls_insecure_set(False)
+        connected = threading.Event(); connect_result = []
+        publisher.on_connect = lambda _c, _u, _f, reason, _p: (connect_result.append(int(reason)), connected.set())
+        publisher.connect(host, port, keepalive=10, clean_start=True)
+        publisher.loop_start()
+        assert connected.wait(5) and connect_result[-1] == 0
+        duplicate_id = str(uuid4()); batch_a, batch_b = str(uuid4()), str(uuid4())
+        now_utc = datetime.now(timezone.utc)
+        def envelope(mid, batch_id, timestamp, value):
+            payload = {"schema_version":1,"message_id":mid,"tenant_id":identity[0],"factory_id":identity[1],
+                "gateway_id":identity[2],"machine_id":MACHINES[0],"timestamp":timestamp.isoformat(),
+                "source":"simulation","quality":"GOOD","values":{"temperature_actual":value}}
+            return {"schema_version":1,"batch_id":batch_id,"message_id":mid,"telemetry":payload}
+        def publish_envelope(body):
+            info=publisher.publish(topic_for(*identity,"telemetry"),json.dumps(body),qos=1,retain=False)
+            info.wait_for_publish(timeout=5)
+            assert info.is_published()
+        rejects_before=consumer.metrics["rejected"]
+        wrong_identity=envelope(str(uuid4()),str(uuid4()),now_utc,702.0)
+        wrong_identity["telemetry"]["tenant_id"]="other-tenant"
+        publish_envelope(wrong_identity)
+        payload_identity_mismatch_rejected=_wait_until(
+            lambda: consumer.metrics["rejected"] > rejects_before, 5)
+        assert payload_identity_mismatch_rejected
+        duplicate_body=envelope(duplicate_id,batch_a,now_utc,711.0)
+        publish_envelope(duplicate_body)
+        publish_envelope({**duplicate_body,"batch_id":batch_b})
+        older_id,newer_id=str(uuid4()),str(uuid4())
+        publish_envelope(envelope(newer_id,str(uuid4()),now_utc+timedelta(seconds=10),733.0))
+        publish_envelope(envelope(older_id,str(uuid4()),now_utc-timedelta(seconds=10),699.0))
+        publisher.loop_stop(); publisher.disconnect()
+        assert _wait_until(lambda: len(query_db({duplicate_id,older_id,newer_id})[0]) == 3, 10)
+        dup_rows, dup_receipts, dup_counts=query_db({duplicate_id,older_id,newer_id})
+        assert dup_rows == dup_receipts == {duplicate_id,older_id,newer_id}
+        assert dup_counts[duplicate_id] == dup_counts[older_id] == dup_counts[newer_id] == 1
+        with ctx["AdminSession"]() as db:
+            snapshot=db.get(MachineLatestValue,(identity[0],MACHINES[0]))
+        assert snapshot and str(snapshot.message_id) == newer_id
+
+        # H: real Mosquitto ACLs reject cross-scope writes and retained telemetry; certificate and
+        # password failures are tested against this same broker, not an in-memory fake.
+        acl_results = _mqtt_acl_security_probe(host, port, ca_file, user, password,
+        consumer_user, consumer_password, tmp_path)
+        assert acl_results["cross_tenant_publish_denied"] is True
+        assert acl_results["cross_tenant_subscribe_denied"] is True
+        assert acl_results["retained_publish_denied"] is True
+        assert acl_results["retained_ack_publish_denied"] is True
+        assert acl_results["invalid_credentials_rejected"] is True
+        assert acl_results["invalid_tls_ca_rejected"] is True
+        assert acl_results["gateway_ack_publish_denied"] is True
+        assert consumer.metrics["rejected"] >= 1
+
+        # Final reconciliation uses the actual OPC UA manifest, SQLite audit/outbox, app ACKs and PG rows.
+        gateway_ids=set(final_gateway_queue["audit"]["generated_ids"])
+        source_ids=read_source_ids()
+        acked_ids=set(final_gateway_queue["audit"]["acknowledged_ids"])
+        telemetry_rows,receipt_rows,counts=query_db(gateway_ids)
+        event_rows=_mqtt_audit_rows(sqlite_path)
+        event_ids={row[0] for row in event_rows}
+        def valid_ack_preceded_deletion(message_id):
+            events=[row[0] for row in event_rows if row[1] == message_id]
+            return ("mqtt_application_ack_received" in events and "sqlite_ack_commit_complete" in events
+                    and events.index("mqtt_application_ack_received") < events.index("sqlite_ack_commit_complete"))
+        assert source_ids <= gateway_ids
+        assert gateway_ids <= acked_ids and gateway_ids == telemetry_rows == receipt_rows
+        source_times={}; ack_times={}; transport_ms=[]; app_ack_ms=[]
+        for event,mid,_recorded,mono,duration,_remote in event_rows:
+            if event=="source_read": source_times.setdefault(mid,mono)
+            if event=="mqtt_application_ack_received": ack_times.setdefault(mid,mono)
+            if event=="mqtt_broker_puback" and isinstance(duration,(int,float)): transport_ms.append(float(duration))
+            if event=="mqtt_application_ack_received":
+                # Source-to-application-ACK uses the Gateway's monotonic clock and avoids host clock assumptions.
+                pass
+        source_to_ack=[(ack_times[mid]-source_times[mid])/1_000_000 for mid in source_ids
+                       if mid in ack_times and mid in source_times and ack_times[mid]>=source_times[mid]]
+        latency_populations={"backlog_free_source_to_application_ack_ms":[],
+            "recovery_period_new_source_to_application_ack_ms":[],
+            "offline_origin_recovery_to_application_ack_ms":[],
+            "pre_outage_origin_recovery_to_application_ack_ms":[]}
+        for mid in source_ids:
+            if mid not in source_times or mid not in ack_times or ack_times[mid] < source_times[mid]: continue
+            source_seconds=source_times[mid]/1_000_000_000
+            ack_seconds=ack_times[mid]/1_000_000_000
+            value=(ack_times[mid]-source_times[mid])/1_000_000
+            if source_seconds < outage_start and ack_seconds < outage_start:
+                latency_populations["backlog_free_source_to_application_ack_ms"].append(value)
+            elif source_seconds < outage_start and ack_seconds >= outage_end:
+                latency_populations["pre_outage_origin_recovery_to_application_ack_ms"].append(value)
+            elif outage_start <= source_seconds <= outage_end:
+                latency_populations["offline_origin_recovery_to_application_ack_ms"].append(value)
+            elif source_seconds > outage_end:
+                latency_populations["recovery_period_new_source_to_application_ack_ms"].append(value)
+        latency_population_summaries={name:{"count":len(values),"p50":_percentile(values,.5),
+            "p95":_percentile(values,.95),"max":max(values,default=None)}
+            for name,values in latency_populations.items()}
+        source_machines={}
+        for line in manifest_path.read_text().splitlines():
+            try:
+                item=json.loads(line); source_machines[item["message_id"]]=item["machine_id"]
+            except (ValueError,KeyError,TypeError): continue
+        machine_samples={}
+        for mid,mono in source_times.items():
+            machine=source_machines.get(mid)
+            if machine: machine_samples.setdefault(machine,[]).append(mono)
+        sample_intervals_ms=[]
+        for observations in machine_samples.values():
+            ordered=sorted(observations)
+            sample_intervals_ms.extend((right-left)/1_000_000 for left,right in zip(ordered,ordered[1:]) if right>=left)
+        sampling_cadence={"configured_poll_interval_seconds":.2,"machine_count":len(machine_samples),
+            "sample_count":len(sample_intervals_ms)+len(machine_samples),
+            "inter_sample_interval_ms":_summary(sample_intervals_ms)}
+        proc_samples_final=[]
+        if proc_samples: proc_samples_final=proc_samples
+        cpu_values=cpu_samples
+        publish_events=sum(1 for row in event_rows if row[0]=="mqtt_publish_started")
+        elapsed_total=max(1.0,time.monotonic()-outage_start)
+        retry_count=sum(1 for row in event_rows if row[0]=="retry")
+        peak_sessions=peak_runtime_sessions[0]
+        mqtt_steady_latency=_window_latency_summary(event_rows,mqtt_steady_start,mqtt_steady_end,
+            {"mqtt_application_ack_received"})
+        mqtt_steady_duration=max(.001,mqtt_steady_end-mqtt_steady_start)
+        mqtt_steady_publishes=sum(1 for event,mid,_r,mono,_d,_remote in event_rows
+            if event=="mqtt_publish_started" and mqtt_steady_start*1e9<=mono<=mqtt_steady_end*1e9)
+        mqtt_steady_retries=sum(1 for event,mid,_r,mono,_d,_remote in event_rows
+            if event=="retry" and mqtt_steady_start*1e9<=mono<=mqtt_steady_end*1e9)
+        assert mqtt_steady_latency["count"] > 0 and mqtt_steady_publishes > 0
+        http_steady_duration=max(.001,http_steady_end-http_steady_start)
+        http_steady_retries=sum(1 for event,mid,_r,mono,_d,_remote in http_event_rows
+            if event=="retry" and http_steady_start*1e9<=mono<=http_steady_end*1e9)
+        comparison={"equivalent_workload":{"machine_count":len(MACHINES),"poll_interval_seconds":.2,
+            "steady_state_window_seconds":{"mqtt":round(mqtt_steady_duration,3),"http":round(http_steady_duration,3)},
+            "same_opcua_simulator":True,"same_api_postgresql_pool":True,
+            "same_gateway_build_and_sqlite_audit":True},
+            "mqtt":{"source_to_application_ack_ms":mqtt_steady_latency,
+                "publish_messages_per_second":round(mqtt_steady_publishes/mqtt_steady_duration,3),
+                "publish_message_count":mqtt_steady_publishes,"retry_events":mqtt_steady_retries,
+                "cpu_percent":_summary(mqtt_steady_cpu),"rss_bytes":_summary(mqtt_steady_rss),
+                "max_sqlite_inflight":max(mqtt_steady_inflight,default=None)},
+            "http":{"source_to_http_ack_ms":http_latency,
+                "http_requests_per_second":round(http_requests/http_steady_duration,3),
+                "http_request_count":http_requests,"retry_events":http_steady_retries,
+                "cpu_percent":_summary(http_steady_cpu),"rss_bytes":_summary(http_steady_rss),
+                "max_sqlite_inflight":max(http_steady_inflight,default=None)},
+            "conclusion":"descriptive equivalent steady-state measurements only; no transport speed winner asserted"}
+        report={"independent_source_count":len(source_ids),"durable_enqueue_count":len(gateway_ids),
+            "attempted_count":len({row[1] for row in event_rows if row[0]=="mqtt_publish_started"}),
+            "application_ack_count":len(acked_ids),"telemetry_count":len(telemetry_rows),
+            "receipt_count":len(receipt_rows),"missing_ids":len(gateway_ids-telemetry_rows),
+            "unknown_ids":len(telemetry_rows-gateway_ids),
+            "duplicate_telemetry_rows":sum(1 for count in counts.values() if count != 1),
+            "queue_pending_end":final_gateway_queue["metrics"]["pending"],
+            "queue_inflight_end":final_gateway_queue["metrics"]["in_flight"],
+            "sqlite_integrity":integrity,"outage_sampling_continued":len(offline_sources)>=100,
+            "broker_restart_reconnected":consumer.connected.is_set(),
+            "broker_session_loss_recovered":offline_ids <= acked_ids,
+            "same_file_gateway_restart_recovered":offline_ids <= acked_ids,
+            "puback_without_commit_kept_sqlite_pending":d_puback_without_commit_pending,
+            "commit_without_application_ack_kept_sqlite_pending":e_commit_without_app_ack_pending,
+            "same_id_retry_after_withheld_ack":event_count("mqtt_publish_started",e_id)>=2,
+            "delete_only_after_valid_application_ack":(d_puback_without_commit_pending
+                and e_commit_without_app_ack_pending and valid_ack_preceded_deletion(d_id)
+                and valid_ack_preceded_deletion(e_id)),
+            "duplicate_delivery_idempotent":dup_counts.get(duplicate_id)==1,
+            "out_of_order_kept_latest_snapshot":str(snapshot.message_id)==newer_id,
+            "security_acl_passed":all(acl_results.values()),
+            "payload_identity_mismatch_rejected":payload_identity_mismatch_rejected,
+            "invalid_credentials_rejected":acl_results["invalid_credentials_rejected"],
+            "invalid_tls_ca_rejected":acl_results["invalid_tls_ca_rejected"],
+            "forged_ack_rejected":d_forged_ack_left_pending,"graceful_shutdown":graceful_status.get("drain_timed_out") is False,
+            "connection_budget":{"role_limit":4,"api_pool_size":3,"max_overflow":0,
+                "reserved_connections":1,"planned_total_with_reserve":4,
+                "peak_runtime_sessions":peak_sessions},
+            "outage_seconds":round(outage_seconds,3),
+            "offline_source_count":len(offline_sources),"offline_queue_peak":max(pending_samples,default=0),
+            "backlog_recovery_seconds":round(backlog_recovery_seconds,3),
+            "latency_populations_ms":latency_population_summaries,
+            "sampling_cadence":sampling_cadence,
+            "equivalent_steady_state_comparison":comparison,
+            "consumer_metrics":consumer.metrics,"acl_results":acl_results,
+            "measurements":{"source_to_application_ack_ms":{"count":len(source_to_ack),
+                "p50":_percentile(source_to_ack,.5),"p95":_percentile(source_to_ack,.95),
+                "max":max(source_to_ack,default=None)},
+                "mqtt_transport_latency_ms":{"count":len(transport_ms),"p50":_percentile(transport_ms,.5),
+                    "p95":_percentile(transport_ms,.95),"max":max(transport_ms,default=None)},
+                "gateway_cpu_percent":{"count":len(cpu_values),"p50":_percentile(cpu_values,.5),
+                    "p95":_percentile(cpu_values,.95),"max":max(cpu_values,default=None)},
+                "gateway_rss_bytes":{"count":len(proc_samples_final),"p50":_percentile(proc_samples_final,.5),
+                    "p95":_percentile(proc_samples_final,.95),"max":max(proc_samples_final,default=None)},
+                "publish_frequency_per_second":{"count":1,"p50":round(publish_events/elapsed_total,3),
+                    "p95":round(publish_events/elapsed_total,3),"max":round(publish_events/elapsed_total,3)},
+                "retry_count":{"count":1,"p50":retry_count,"p95":retry_count,"max":retry_count},
+                "max_inflight":{"count":len(inflight_samples),"p50":_percentile(inflight_samples,.5),
+                    "p95":_percentile(inflight_samples,.95),"max":max(inflight_samples,default=None)}}}
+        failures=evaluate_mqtt_acceptance(report)
+        assert failures == [], {"failures":failures,"report":report}
+        print("::notice title=Phase 2.5.1 MQTT PostgreSQL E2E::"+json.dumps(report,sort_keys=True,separators=(",",":")))
+    finally:
+        watcher_stop.set(); watcher.join(timeout=5)
+        if proc is not None and proc.poll() is None:
+            proc.kill(); proc.wait(timeout=10)
+        control["persist_release"].set(); control["ack_release"].set()
+        consumer.close(drain_timeout=5)
+        sim_stop.set(); sim_thread.join(timeout=10)
+        if sim_error: raise AssertionError(f"OPC UA simulator failed: {sim_error}")

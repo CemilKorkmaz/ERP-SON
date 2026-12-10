@@ -39,10 +39,15 @@ services:
       GATEWAY_TOKEN: ${GATEWAY_TOKEN:-demo-gateway-token}
       MQTT_HOST: mqtt
       MQTT_PORT: 1883
-      MQTT_ACK_LISTENER_ENABLED: "true"
+      MQTT_INGESTION_ENABLED: "true"
       MQTT_USERNAME: ${MQTT_USERNAME:-}
       MQTT_PASSWORD: ${MQTT_PASSWORD:-}
       MQTT_TLS_CA: ${MQTT_TLS_CA:-}
+      MQTT_ACK_SECRETS: ${MQTT_ACK_SECRETS:-}
+      AUTHORIZED_GATEWAYS: ${AUTHORIZED_GATEWAYS:-}
+      ERPSON_DB_POOL_SIZE: 3
+      ERPSON_DB_MAX_OVERFLOW: 0
+      ERPSON_DB_RESERVED_CONNECTIONS: 1
       DEMO_VIEWER_TOKEN: ${DEMO_VIEWER_TOKEN:-demo-viewer-token}
       DEMO_OPERATOR_TOKEN: ${DEMO_OPERATOR_TOKEN:-demo-operator-token}
       DEMO_ADMIN_TOKEN: ${DEMO_ADMIN_TOKEN:-demo-admin-token}
@@ -50,23 +55,6 @@ services:
     depends_on:
       migrate: {condition: service_completed_successfully}
       mqtt: {condition: service_started}
-    networks: [private]
-  ingestion:
-    build:
-      context: .
-      dockerfile: backend/Dockerfile
-    command: ["python", "worker.py"]
-    environment:
-      APP_ENV: ${APP_ENV:-demo}
-      DATABASE_URL: postgresql+psycopg://erp:${POSTGRES_PASSWORD:-local-demo-change-me}@postgres:5432/industrial_erp
-      MQTT_HOST: mqtt
-      MQTT_PORT: 1883
-      MQTT_USERNAME: ${MQTT_USERNAME:-}
-      MQTT_PASSWORD: ${MQTT_PASSWORD:-}
-      MQTT_TLS_CA: ${MQTT_TLS_CA:-}
-      AUTHORIZED_GATEWAYS: ${AUTHORIZED_GATEWAYS:-}
-      MQTT_ACK_SECRETS: ${MQTT_ACK_SECRETS:-}
-    depends_on: [backend, mqtt]
     networks: [private]
   simulator:
     build:

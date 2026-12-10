@@ -1,48 +1,143 @@
 import json
+import threading
+import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
-import backend.worker as worker
+from uuid import uuid4
+
+from backend.app.mqtt_ingestion import MqttIngestionConsumer
+from mqtt_protocol import parse_topic, topic_for, validate_application_ack, validate_telemetry_envelope
+
+IDENTITY = ("demo-tenant", "demo-factory", "demo-gateway")
+ACK_SECRET = "unit-test-mqtt-application-ack-key-32-bytes"
+
+
+class FakeInfo:
+    rc = 0
+
 
 class FakeMqttClient:
-    def __init__(self): self.published=[]
-    def publish(self,topic,payload,qos): self.published.append((topic,json.loads(payload),qos))
+    def __init__(self): self.published = []; self.subscriptions = []
+    def subscribe(self, subscriptions):
+        self.subscriptions = list(subscriptions)
+        return 0, 19
+    def publish(self, topic, payload, qos, retain):
+        self.published.append((topic, json.loads(payload), qos, retain))
+        return FakeInfo()
 
-def test_worker_publishes_application_ack_only_after_sync_persist(monkeypatch):
-    durable=[]
-    monkeypatch.setattr(worker,'persist_sync',lambda payload: durable.append(str(payload.message_id)) or True)
-    client=FakeMqttClient()
-    body={'schema_version':1,'message_id':'6862c095-3fb5-4ca5-86da-87b6a3ccbe62','tenant_id':'demo-tenant',
-        'factory_id':'demo-factory','gateway_id':'demo-gateway','machine_id':'furnace-melt-01',
-        'timestamp':datetime.now(timezone.utc).isoformat(),'source':'simulation','quality':'GOOD',
-        'values':{'temperature_actual':700}}
-    message=SimpleNamespace(topic='v1/demo-tenant/demo-factory/demo-gateway/telemetry',payload=json.dumps(body).encode())
-    worker.on_message(client,None,message)
-    assert durable==[body['message_id']]
-    topic,ack,qos=client.published[0]
-    assert topic=='v1/demo-tenant/demo-factory/demo-gateway/ingestion-ack' and qos==1
-    assert ack['accepted'] is True and ack['duplicate'] is False and ack['message_id']==body['message_id']
-    assert (ack['tenant_id'],ack['factory_id'],ack['gateway_id'])==('demo-tenant','demo-factory','demo-gateway')
-    from gateway.core import _ack_signature
-    assert ack['signature']==_ack_signature(worker.ACK_SECRETS['demo-tenant/demo-factory/demo-gateway'],ack)
 
-def test_worker_rejects_topic_payload_identity_mismatch():
-    client=FakeMqttClient()
-    body={'tenant_id':'other-demo-tenant','factory_id':'other-demo-factory','gateway_id':'other-demo-gateway'}
-    message=SimpleNamespace(topic='v1/demo-tenant/demo-factory/demo-gateway/telemetry',payload=json.dumps(body).encode())
-    worker.on_message(client,None,message)
-    assert client.published==[]
+def make_payload(message_id=None, identity=IDENTITY):
+    return {"schema_version": 1, "message_id": message_id or str(uuid4()),
+        "tenant_id": identity[0], "factory_id": identity[1], "gateway_id": identity[2],
+        "machine_id": "furnace-melt-01", "timestamp": datetime.now(timezone.utc).isoformat(),
+        "source": "simulation", "quality": "GOOD", "values": {"temperature_actual": 700.0}}
 
-def test_worker_retries_duplicate_receipt_and_does_not_ack_failed_transaction(monkeypatch):
-    client=FakeMqttClient()
-    body={'schema_version':1,'message_id':'6862c095-3fb5-4ca5-86da-87b6a3ccbe62','tenant_id':'demo-tenant',
-        'factory_id':'demo-factory','gateway_id':'demo-gateway','machine_id':'furnace-melt-01',
-        'timestamp':datetime.now(timezone.utc).isoformat(),'source':'simulation','quality':'GOOD','values':{}}
-    message=SimpleNamespace(topic='v1/demo-tenant/demo-factory/demo-gateway/telemetry',payload=json.dumps(body).encode())
-    monkeypatch.setattr(worker,'persist_sync',lambda _payload:False)
-    worker.on_message(client,None,message)
-    assert client.published[0][1]['accepted'] is True and client.published[0][1]['duplicate'] is True
-    client.published.clear()
-    def fail(_payload): raise RuntimeError('database transaction failed')
-    monkeypatch.setattr(worker,'persist_sync',fail)
-    worker.on_message(client,None,message)
-    assert client.published==[]
+
+def make_consumer(persist, **kwargs):
+    allowed = {"/".join(IDENTITY): "gw-demo"}
+    consumer = MqttIngestionConsumer(persist=persist, telemetry_model=kwargs.pop("telemetry_model"),
+        allowed_gateways=allowed, ack_secrets={"/".join(IDENTITY): ACK_SECRET}, host="localhost", port=18883,
+        username="consumer", password="consumer-test-password", tls_ca_file=None, app_env="test", **kwargs)
+    fake = FakeMqttClient()
+    consumer.client = fake
+    return consumer, fake
+
+
+def send(consumer, body, *, topic=None, qos=1, retain=False):
+    envelope = {"schema_version": 1, "batch_id": str(uuid4()),
+        "message_id": body["message_id"], "telemetry": body}
+    msg = SimpleNamespace(topic=topic or topic_for(*IDENTITY, "telemetry"),
+        payload=json.dumps(envelope).encode(), qos=qos, retain=retain)
+    consumer._on_message(None, None, msg)
+    return envelope
+
+
+def test_consumer_subscribes_only_to_explicitly_allowlisted_gateway_topics():
+    from backend.app.main import TelemetryIn
+    consumer, client = make_consumer(lambda _payload: True, telemetry_model=TelemetryIn)
+    consumer._on_connect(client, None, None, 0, None)
+    assert client.subscriptions == [(topic_for(*IDENTITY, "telemetry"), 1)]
+    assert "v1/+/+/+/telemetry" not in {topic for topic, _qos in client.subscriptions}
+    # It does not issue a wildcard subscription for arbitrary tenant identities.
+    consumer.close()
+
+
+def test_consumer_commits_before_signed_qos1_nonretained_application_ack():
+    from backend.app.main import TelemetryIn
+    committed = []
+    consumer, client = make_consumer(lambda payload: committed.append(str(payload.message_id)) or True,
+                                      telemetry_model=TelemetryIn)
+    body = make_payload()
+    envelope = send(consumer, body)
+    consumer._queue.join()
+    assert committed == [body["message_id"]]
+    topic, ack, qos, retain = client.published[0]
+    assert topic == topic_for(*IDENTITY, "ingestion-ack")
+    assert qos == 1 and retain is False and ack["accepted"] is True
+    assert ack["database_commit"] == "committed"
+    verified = validate_application_ack(ack, secret=ACK_SECRET, identity=IDENTITY,
+        message_id=body["message_id"], batch_id=envelope["batch_id"])
+    assert verified["duplicate"] is False
+    consumer.close()
+
+
+def test_consumer_acknowledges_idempotent_duplicate_but_not_failed_database_commit():
+    from backend.app.main import TelemetryIn
+    consumer, client = make_consumer(lambda _payload: False, telemetry_model=TelemetryIn)
+    body = make_payload()
+    send(consumer, body); consumer._queue.join()
+    assert client.published[0][1]["duplicate"] is True
+    consumer.close()
+
+    def failed(_payload): raise RuntimeError("private database details are not logged")
+    consumer, client = make_consumer(failed, telemetry_model=TelemetryIn)
+    send(consumer, make_payload()); consumer._queue.join()
+    assert client.published == []
+    consumer.close()
+
+
+def test_consumer_rejects_scope_mismatch_wrong_topic_retained_and_qos0():
+    from backend.app.main import TelemetryIn
+    consumer, client = make_consumer(lambda _payload: True, telemetry_model=TelemetryIn)
+    body = make_payload()
+    send(consumer, body, topic=topic_for("other-tenant", "other-factory", "other-gateway", "telemetry"))
+    send(consumer, make_payload(identity=("other-tenant", "other-factory", "other-gateway")))
+    send(consumer, make_payload(), retain=True)
+    send(consumer, make_payload(), qos=0)
+    consumer._queue.join()
+    assert client.published == []
+    assert consumer.metrics["rejected"] == 4
+    consumer.close()
+
+
+def test_commit_can_succeed_while_application_ack_is_withheld():
+    from backend.app.main import TelemetryIn
+    release = threading.Event()
+    persisted = []
+    def before_ack(_message_id): release.wait(2)
+    consumer, client = make_consumer(lambda payload: persisted.append(str(payload.message_id)) or True,
+        telemetry_model=TelemetryIn, before_ack_publish=before_ack)
+    body = make_payload()
+    send(consumer, body)
+    deadline = time.monotonic() + 1
+    while not persisted and time.monotonic() < deadline: time.sleep(.01)
+    assert persisted == [body["message_id"]]
+    assert client.published == []
+    release.set(); consumer._queue.join()
+    assert len(client.published) == 1
+    consumer.close()
+
+
+def test_wire_schema_scopes_topics_and_requires_stable_message_and_batch_ids():
+    body = make_payload()
+    batch_id = str(uuid4())
+    envelope = {"schema_version": 1, "batch_id": batch_id,
+        "message_id": body["message_id"], "telemetry": body}
+    parsed_batch, parsed_mid, parsed_payload = validate_telemetry_envelope(envelope)
+    assert (parsed_batch, parsed_mid, parsed_payload) == (batch_id, body["message_id"], body)
+    assert parse_topic(topic_for(*IDENTITY, "telemetry"), "telemetry") == IDENTITY
+    for malformed in ({**envelope, "message_id": str(uuid4())}, {**envelope, "unexpected": True},
+                      {**envelope, "schema_version": True}):
+        try: validate_telemetry_envelope(malformed)
+        except ValueError: pass
+        else: raise AssertionError("malformed envelope unexpectedly accepted")

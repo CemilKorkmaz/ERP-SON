@@ -1,9 +1,9 @@
 """OPC UA polling plus durable SQLite store-and-forward delivery."""
 from __future__ import annotations
-import hashlib, hmac, json, os, re, sqlite3, time, uuid, threading, statistics, logging, math
+import json, os, re, sqlite3, time, uuid, threading, statistics, logging, math
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 import httpx
 from gateway.shutdown_progress import ShutdownProgress
 
@@ -148,6 +148,9 @@ class StoreAndForward:
                 self._audit_locked("generated", message_id)
                 self._audit_locked("lane_assigned_live" if lane == "live" else "lane_assigned_history", message_id)
             self.db.commit()
+            if self.audit_enabled:
+                self._audit_locked("durable_enqueue_commit", message_id)
+                self.db.commit()
         return message_id
 
     def refresh_lanes(self, live_window_seconds: float = 30) -> None:
@@ -188,6 +191,7 @@ class StoreAndForward:
                     cur=self.db.execute("UPDATE outbound SET lease_owner=?,lease_until=? WHERE message_id=? AND (lease_owner IS NULL OR lease_until<=?)",(worker_id,now+lease_seconds,mid,now))
                     if cur.rowcount==1:
                         claimed.append((mid,json.loads(raw)))
+                        self._audit_locked("eligible", mid)
                         self._audit_locked("claimed", mid)
                         self._audit_locked(f"lane_claimed_{lane}", mid)
                 self.db.commit(); return claimed
@@ -266,59 +270,287 @@ class StoreAndForward:
             self.db.execute("UPDATE outbound SET lease_owner=NULL,lease_until=NULL WHERE lease_until<=?",(time.time(),))
             self.db.close()
 
-def _ack_signature(secret: str, body: dict[str, Any]) -> str:
-    fields = (body.get("tenant_id"), body.get("factory_id"), body.get("gateway_id"),
-              body.get("message_id"), body.get("accepted"), body.get("duplicate"))
-    canonical = "\n".join(str(value).lower() if isinstance(value, bool) else str(value or "") for value in fields)
-    return hmac.new(secret.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+class DeliveryTransport(Protocol):
+    """Common outbound transport contract. Both implementations retain SQLite ACK ownership."""
+    def send_lane_once(self, lane: str, worker_id: str | None = None) -> int: ...
+    def heartbeat(self, metrics: dict[str, Any]) -> bool: ...
+    def close(self) -> None: ...
+
 
 class MqttDelivery:
-    """QoS 1 publisher; signed backend ACK after DB commit removes only pending rows."""
+    """Bounded QoS-1 publisher that deletes outbox rows only after signed DB-commit ACKs."""
     def __init__(self, store: StoreAndForward, config: dict[str, Any]):
         import paho.mqtt.client as mqtt
+        from mqtt_protocol import topic_for, validate_identity
+        from mqtt_runtime import ReconnectingMqttLoop, configure_client
+
         self.store, self.config = store, config
-        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=config.get("gateway_id", "factory-gateway"))
-        if config.get("username"): self.client.username_pw_set(config["username"], config.get("password"))
-        if config.get("tls_ca_file"): self.client.tls_set(ca_certs=config["tls_ca_file"])
-        self.topic_prefix = config["topic_prefix"].rstrip("/")
-        topic_parts = self.topic_prefix.split("/")
-        if len(topic_parts) != 4 or topic_parts[0] != "v1":
-            raise ValueError("topic_prefix must be v1/{tenant}/{factory}/{gateway}")
-        self.ack_topic = self.topic_prefix + "/ingestion-ack"
-        self.telemetry_topic = self.topic_prefix + "/telemetry"
+        self.identity = validate_identity(config.get("tenant_id"), config.get("factory_id"), config.get("gateway_id"))
+        self.telemetry_topic = topic_for(*self.identity, "telemetry")
+        self.ack_topic = topic_for(*self.identity, "ingestion-ack")
+        self.health_topic = topic_for(*self.identity, "health")
         self.ack_secret = config.get("ack_secret") or os.getenv("MQTT_ACK_SECRET")
-        if not self.ack_secret:
+        if not isinstance(self.ack_secret, str) or len(self.ack_secret) < 32:
             if os.getenv("APP_ENV", "local").lower() not in {"local", "demo", "test"}:
-                raise RuntimeError("MQTT_ACK_SECRET is required for production ACK verification")
-            self.ack_secret = "local-demo-only-mqtt-ack-key-change-before-deployment"
+                raise RuntimeError("A per-Gateway MQTT application ACK secret is required")
+            raise ValueError("MQTT application ACK secret must be at least 32 characters")
+        self.max_inflight = int(config.get("mqtt_max_inflight", 16))
+        self.max_queued = int(config.get("mqtt_max_queued", max(32, self.max_inflight)))
+        self.puback_timeout = float(config.get("mqtt_puback_timeout_seconds", 3.0))
+        self.app_ack_timeout = float(config.get("mqtt_application_ack_timeout_seconds", 8.0))
+        self.lease_seconds = float(config.get("mqtt_lease_seconds", max(20.0, self.puback_timeout + self.app_ack_timeout + 5)))
+        if not 1 <= self.max_inflight <= 32 or not self.max_inflight <= self.max_queued <= 128:
+            raise ValueError("MQTT in-flight and queued message limits are outside bounded ranges")
+        if not 0.1 <= self.puback_timeout <= 30 or not 0.1 <= self.app_ack_timeout <= 60:
+            raise ValueError("MQTT acknowledgement timeouts are outside bounded ranges")
+        if not self.puback_timeout + self.app_ack_timeout + 1 <= self.lease_seconds <= 120:
+            raise ValueError("MQTT queue lease must cover both bounded acknowledgement timeouts")
+        client_id = "gw-" + "-".join(self.identity)
+        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id,
+                                  protocol=mqtt.MQTTv5)
+        configure_client(self.client, app_env=os.getenv("APP_ENV", "local"),
+            username=config.get("mqtt_username") or os.getenv("MQTT_USERNAME"),
+            password=config.get("mqtt_password") or os.getenv("MQTT_PASSWORD"),
+            tls_ca_file=config.get("mqtt_tls_ca_file") or os.getenv("MQTT_TLS_CA"),
+            tls_cert_file=config.get("mqtt_tls_cert_file") or os.getenv("MQTT_TLS_CERT"),
+            tls_key_file=config.get("mqtt_tls_key_file") or os.getenv("MQTT_TLS_KEY"), max_inflight=self.max_inflight,
+            max_queued=self.max_queued)
+        self._condition = threading.Condition()
+        self._send_lock = threading.Lock()
+        self._active: dict[str, dict[str, Any]] = {}
+        self._connected = threading.Event()
+        self.metrics = {"published": 0, "broker_puback": 0, "application_ack": 0,
+                        "application_ack_duplicate": 0, "application_ack_timeout": 0,
+                        "publish_error": 0, "inflight_max_observed": 0,
+                        "transport_latency_ms": [], "application_ack_latency_ms": []}
+        self.client.on_connect = self._on_connect
+        self.client.on_subscribe = self._on_subscribe
+        self.client.on_disconnect = self._on_disconnect
         self.client.on_message = self._on_message
-        self.client.connect(config.get("mqtt_host", "127.0.0.1"), int(config.get("mqtt_port", 1883)), 30)
-        self.client.loop_start()
-        self.client.subscribe(self.ack_topic, qos=1)
+        host = config.get("mqtt_host", "127.0.0.1")
+        port = int(config.get("mqtt_port", 1883))
+        self.network = ReconnectingMqttLoop(self.client, host, port,
+            keepalive=int(config.get("mqtt_keepalive_seconds", 30)),
+            session_expiry_seconds=int(config.get("mqtt_session_expiry_seconds", 3600)),
+            reconnect_min_seconds=float(config.get("mqtt_reconnect_min_seconds", .25)),
+            reconnect_max_seconds=float(config.get("mqtt_reconnect_max_seconds", 15)))
+        self.network.start()
+
+    def _record_sample(self, name: str, value: float) -> None:
+        values = self.metrics[name]
+        values.append(float(value))
+        if len(values) > 4096:
+            del values[:len(values)-4096]
+
+    @staticmethod
+    def _percentile(values: list[float], q: float) -> float | None:
+        if not values: return None
+        ordered = sorted(values)
+        return round(ordered[min(len(ordered)-1, max(0, int((len(ordered)-1)*q)))], 3)
+
+    def metrics_snapshot(self) -> dict[str, Any]:
+        return {"published": self.metrics["published"], "broker_puback": self.metrics["broker_puback"],
+            "application_ack": self.metrics["application_ack"],
+            "application_ack_duplicate": self.metrics["application_ack_duplicate"],
+            "application_ack_timeout": self.metrics["application_ack_timeout"],
+            "publish_error": self.metrics["publish_error"],
+            "inflight_max_observed": self.metrics["inflight_max_observed"],
+            "transport_latency_ms": {"count": len(self.metrics["transport_latency_ms"]),
+                "p50": self._percentile(self.metrics["transport_latency_ms"], .5),
+                "p95": self._percentile(self.metrics["transport_latency_ms"], .95),
+                "max": max(self.metrics["transport_latency_ms"], default=None)},
+            "application_ack_latency_ms": {"count": len(self.metrics["application_ack_latency_ms"]),
+                "p50": self._percentile(self.metrics["application_ack_latency_ms"], .5),
+                "p95": self._percentile(self.metrics["application_ack_latency_ms"], .95),
+                "max": max(self.metrics["application_ack_latency_ms"], default=None)}}
+
+    def _on_connect(self, client, _userdata, _flags, reason_code, _properties):
+        if int(reason_code) != 0:
+            self._connected.clear()
+            return
+        self._connected.clear()
+        result, mid = client.subscribe(self.ack_topic, qos=1)
+        if result == 0: self._subscribe_mid = mid
+
+    def _on_subscribe(self, _client, _userdata, mid, reason_codes, _properties):
+        if mid == getattr(self, "_subscribe_mid", None) and reason_codes and all(int(code) < 0x80 for code in reason_codes):
+            self._connected.set()
+
+    def _on_disconnect(self, _client, _userdata, _disconnect_flags, _reason_code, _properties):
+        self._connected.clear()
+        with self._condition:
+            self._condition.notify_all()
+
     def _on_message(self, _client, _userdata, message):
+        from mqtt_protocol import parse_topic, validate_application_ack
         try:
-            if message.topic != self.ack_topic: return
-            body = json.loads(message.payload)
-            tenant, factory, gateway = self.topic_prefix.split("/")[1:]
-            if (body.get("tenant_id"), body.get("factory_id"), body.get("gateway_id")) != (tenant, factory, gateway): return
-            message_id = str(body.get("message_id") or "")
-            if body.get("accepted") is not True or not message_id or not self.store.contains(message_id): return
-            received = str(body.get("signature") or "")
-            expected = _ack_signature(self.ack_secret, body)
-            if not hmac.compare_digest(received, expected): return
-            self.store.acknowledged(message_id)
-        except (ValueError, KeyError, TypeError): pass
-    def flush_once(self) -> int:
-        sent = 0
-        for message_id, payload in self.store.pending_fair(100):
-            try:
-                info = self.client.publish(self.telemetry_topic, json.dumps(payload), qos=1)
-                info.wait_for_publish(timeout=5)
-                if info.is_published(): sent += 1
-                else: self.store.failed(message_id, "MQTT broker did not confirm QoS 1 publish")
-            except Exception as exc: self.store.failed(message_id, str(exc))
-        return sent
-    def close(self): self.client.loop_stop(); self.client.disconnect()
+            if message.retain or message.qos != 1 or message.topic != self.ack_topic:
+                return
+            if len(message.payload) > 8192:
+                return
+            ack = json.loads(message.payload)
+            identity = parse_topic(message.topic, "ingestion-ack")
+            if identity != self.identity or not isinstance(ack, dict):
+                return
+            message_id, batch_id = ack.get("message_id"), ack.get("batch_id")
+            with self._condition:
+                active = self._active.get(message_id)
+                if not active or active["batch_id"] != batch_id:
+                    return
+                verified = validate_application_ack(ack, secret=self.ack_secret, identity=self.identity,
+                    message_id=message_id, batch_id=batch_id)
+                active["ack"] = verified
+                ack_received_at = time.monotonic()
+                active["application_ack_received_monotonic"] = ack_received_at
+                app_ack_elapsed_ms = max(0.0, (ack_received_at-active.get("published_at", ack_received_at))*1000)
+                if getattr(self.store, "audit_enabled", False):
+                    with self.store.lock:
+                        self.store._audit_locked("mqtt_database_commit_confirmed", message_id,
+                            remote_utc=verified["committed_at"])
+                        self.store._audit_locked("mqtt_application_ack_received", message_id,
+                            duration_ms=app_ack_elapsed_ms)
+                        self.store.db.commit()
+                self._condition.notify_all()
+        except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+            return
+
+    def _claim_fair(self, owner: str):
+        cap = self.max_inflight
+        if cap == 1:
+            first, second = ("live", "history") if getattr(self, "_next_single_lane", "live") == "live" else ("history", "live")
+            self._next_single_lane = second
+            claimed = self.store.claim(first, 1, owner, self.lease_seconds)
+            return claimed or self.store.claim(second, 1, owner, self.lease_seconds)
+        live = self.store.claim("live", max(1, cap // 2), owner, self.lease_seconds)
+        history = self.store.claim("history", max(1, cap - len(live)), owner, self.lease_seconds)
+        claimed_live = self.store.claim("live", max(0, cap - len(live) - len(history)), owner, self.lease_seconds) if len(live) + len(history) < cap else []
+        live.extend(claimed_live)
+        selected = []
+        for index in range(max(len(live), len(history))):
+            if index < len(live) and len(selected) < cap: selected.append(live[index])
+            if index < len(history) and len(selected) < cap: selected.append(history[index])
+        return selected
+
+    def send_lane_once(self, lane: str = "live", worker_id: str | None = None) -> int:
+        # The shared cap is across all scheduler lanes and callers, not per invocation.
+        if not self._send_lock.acquire(blocking=False):
+            return 0
+        try:
+            return self._send_batch_once(lane, worker_id)
+        finally:
+            self._send_lock.release()
+
+    def _send_batch_once(self, lane: str = "live", worker_id: str | None = None) -> int:
+        del lane  # MQTT fairly drains both existing SQLite scheduling lanes.
+        if not self._connected.is_set():
+            return 0
+        from mqtt_protocol import telemetry_envelope
+        owner = worker_id or f"mqtt-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+        batch = self._claim_fair(owner)
+        if not batch:
+            return 0
+        batch_id = str(uuid.uuid4())
+        now = time.monotonic()
+        with self._condition:
+            for message_id, _payload in batch:
+                self._active[message_id] = {"batch_id": batch_id, "ack": None, "worker_id": owner,
+                                            "published_at": now, "puback": False}
+            self.metrics["inflight_max_observed"] = max(self.metrics["inflight_max_observed"], len(batch))
+        published = []
+        try:
+            if self.store.audit_enabled:
+                with self.store.lock:
+                    for message_id, _payload in batch:
+                        self.store._audit_locked("mqtt_publish_started", message_id)
+                    self.store.db.commit()
+            for message_id, payload in batch:
+                envelope = telemetry_envelope(payload, batch_id)
+                published_at = time.monotonic()
+                info = self.client.publish(self.telemetry_topic,
+                    json.dumps(envelope, separators=(",", ":"), allow_nan=False), qos=1, retain=False)
+                if info.rc != 0:
+                    raise RuntimeError("mqtt_publish_rejected")
+                with self._condition:
+                    if message_id in self._active:
+                        self._active[message_id]["published_at"] = published_at
+                published.append((message_id, info, published_at))
+                self.metrics["published"] += 1
+            # PUBACK is tracked as transport evidence only. It never authorizes SQLite deletion.
+            puback_deadline = time.monotonic() + self.puback_timeout
+            for message_id, info, started in published:
+                remaining = max(0.0, puback_deadline - time.monotonic())
+                try:
+                    info.wait_for_publish(timeout=remaining)
+                except (ValueError, RuntimeError):
+                    pass
+                if info.is_published():
+                    with self._condition:
+                        active = self._active.get(message_id)
+                        if active and active["batch_id"] == batch_id:
+                            active["puback"] = True
+                    latency_ms = max(0.0, (time.monotonic()-started)*1000)
+                    self.metrics["broker_puback"] += 1
+                    self._record_sample("transport_latency_ms", latency_ms)
+                    if self.store.audit_enabled:
+                        with self.store.lock:
+                            self.store._audit_locked("mqtt_broker_puback", message_id, duration_ms=latency_ms)
+                            self.store.db.commit()
+            ack_deadline = time.monotonic() + self.app_ack_timeout
+            with self._condition:
+                while time.monotonic() < ack_deadline and any(
+                        self._active.get(mid, {}).get("ack") is None for mid, _ in batch):
+                    self._condition.wait(timeout=min(.1, max(0.0, ack_deadline-time.monotonic())))
+            acknowledged = 0
+            for message_id, _payload in batch:
+                with self._condition:
+                    active = self._active.get(message_id)
+                    ack = active.get("ack") if active and active.get("batch_id") == batch_id else None
+                if ack and self.store.acknowledged(message_id, worker_id=owner, duplicate=ack["duplicate"]):
+                    acknowledged += 1
+                    self.metrics["application_ack"] += 1
+                    if ack["duplicate"]: self.metrics["application_ack_duplicate"] += 1
+                    active_snapshot = self._active.get(message_id, {})
+                    ack_received = active_snapshot.get("application_ack_received_monotonic")
+                    published_at = active_snapshot.get("published_at", now)
+                    if isinstance(ack_received, (int, float)):
+                        self._record_sample("application_ack_latency_ms",
+                            max(0.0, (ack_received-published_at)*1000))
+                else:
+                    self.store.failed(message_id, "application_ack_timeout", worker_id=owner)
+                    self.metrics["application_ack_timeout"] += 1
+        except Exception as exc:
+            self.metrics["publish_error"] += 1
+            category = type(exc).__name__ if type(exc).__name__ in {"RuntimeError", "ValueError", "OSError"} else "mqtt_publish_error"
+            for message_id, _payload in batch:
+                self.store.failed(message_id, category, worker_id=owner)
+        finally:
+            with self._condition:
+                for message_id, _payload in batch:
+                    current = self._active.get(message_id)
+                    if current and current.get("batch_id") == batch_id:
+                        self._active.pop(message_id, None)
+                self._condition.notify_all()
+        return acknowledged
+
+    def heartbeat(self, metrics: dict[str, Any]) -> bool:
+        if not self._connected.is_set(): return False
+        try:
+            body = {"schema_version": 1, "tenant_id": self.identity[0], "factory_id": self.identity[1],
+                "gateway_id": self.identity[2], "observed_at": datetime.now(timezone.utc).isoformat(),
+                "pending_count": int(metrics.get("pending", 0)),
+                "live_pending": int(metrics.get("live_pending", 0)),
+                "history_pending": int(metrics.get("history_pending", 0)),
+                "in_flight": int(metrics.get("in_flight", 0))}
+            info = self.client.publish(self.health_topic, json.dumps(body, separators=(",", ":")),
+                                       qos=1, retain=False)
+            info.wait_for_publish(timeout=2)
+            return info.is_published()
+        except Exception:
+            return False
+
+    def close(self) -> None:
+        self.network.close(timeout=3)
+
 
 class GatewayMetrics:
     def __init__(self):
@@ -558,6 +790,28 @@ class HttpDelivery:
 
     def close(self):self.client.close()
 
+
+def create_delivery(config: dict[str, Any], store: StoreAndForward, token: str | None = None) -> DeliveryTransport:
+    """Select exactly one explicitly configured transport; HTTP remains the safe default."""
+    transport = config.get("transport", "http")
+    if transport == "mqtt":
+        return MqttDelivery(store, config)
+    if transport != "http":
+        raise ValueError("transport must be either 'http' or 'mqtt'")
+    if not token:
+        raise RuntimeError("HTTP transport requires a Gateway API token")
+    timeout=float(config.get("http_timeout_seconds",8))
+    return HttpDelivery(store,config["backend_url"],token,timeout=timeout,
+        batch_size=int(config.get("batch_size",100)),max_concurrency=int(config.get("max_concurrency",2)),
+        identity={key:str(config[key]) for key in ("tenant_id","factory_id","gateway_id")},
+        connect_timeout=float(config.get("http_connect_timeout_seconds",min(timeout,5))),
+        read_timeout=float(config.get("http_read_timeout_seconds",timeout)),
+        write_timeout=float(config.get("http_write_timeout_seconds",timeout)),
+        pool_timeout=float(config.get("http_pool_timeout_seconds",min(timeout,5))),
+        max_connections=int(config.get("http_max_connections",int(config.get("max_concurrency",2))+2)),
+        keepalive_connections=int(config.get("http_max_keepalive_connections",int(config.get("max_concurrency",2))+2)),
+        run_id=config.get("benchmark_run_id"))
+
 async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
                      metrics: GatewayMetrics | None = None,
                      stop_event=None) -> None:
@@ -666,30 +920,19 @@ def run_http_gateway(config_path: str) -> None:
     import asyncio, sys
     logging.basicConfig(level=getattr(logging,str(os.getenv("GATEWAY_LOG_LEVEL","INFO")).upper(),logging.INFO),
         format="%(asctime)s %(levelname)s %(message)s",stream=sys.stdout,force=True)
-    config=json.loads(Path(config_path).read_text(encoding="utf-8"));transport=config.get("transport","mqtt")
+    config=json.loads(Path(config_path).read_text(encoding="utf-8"));transport=config.get("transport","http")
+    if transport not in {"http", "mqtt"}:
+        raise ValueError("transport must be either 'http' or 'mqtt'")
     progress=ShutdownProgress(config.get("shutdown_status_path"))
-    token=None
-    if transport!="mqtt":
-        token=os.getenv("GATEWAY_TOKEN")
-        if not token:
-            if os.getenv("APP_ENV","local").lower() not in {"local","demo","test"}:raise RuntimeError("GATEWAY_TOKEN is required outside local/demo/test mode")
-            token="demo-gateway-token"
+    token=os.getenv("GATEWAY_TOKEN")
+    if transport == "http" and not token:
+        if os.getenv("APP_ENV","local").lower() not in {"local","demo","test"}:
+            raise RuntimeError("GATEWAY_TOKEN is required outside local/demo/test mode")
+        token="demo-gateway-token"
     store=StoreAndForward(config.get("sqlite_path","gateway-data/gateway.sqlite3"),
         audit_enabled=bool(config.get("e2e_audit_enabled",False)))
     stats=GatewayMetrics()
-    if transport=="mqtt":delivery=MqttDelivery(store,config)
-    else:
-        timeout=float(config.get("http_timeout_seconds",8))
-        delivery=HttpDelivery(store,config["backend_url"],token,timeout=timeout,
-            batch_size=int(config.get("batch_size",100)),max_concurrency=int(config.get("max_concurrency",2)),
-            identity={key:str(config[key]) for key in ("tenant_id","factory_id","gateway_id")},
-            connect_timeout=float(config.get("http_connect_timeout_seconds",min(timeout,5))),
-            read_timeout=float(config.get("http_read_timeout_seconds",timeout)),
-            write_timeout=float(config.get("http_write_timeout_seconds",timeout)),
-            pool_timeout=float(config.get("http_pool_timeout_seconds",min(timeout,5))),
-            max_connections=int(config.get("http_max_connections",int(config.get("max_concurrency",2))+2)),
-            keepalive_connections=int(config.get("http_max_keepalive_connections",int(config.get("max_concurrency",2))+2)),
-            run_id=config.get("benchmark_run_id"))
+    delivery=create_delivery(config, store, token)
     logging.info("gateway_start transport=%s tenant=%s factory=%s gateway=%s poll_interval_s=%s batch_size=%s concurrency=%s queue=%s",
         transport,config.get("tenant_id","n/a"),config.get("factory_id","n/a"),config.get("gateway_id","n/a"),
         config.get("poll_interval_seconds",2),config.get("batch_size",100),getattr(delivery,"max_concurrency",1),store.metrics())
@@ -764,21 +1007,22 @@ def run_http_gateway(config_path: str) -> None:
             while True:
                 if stop_event.is_set() and collector_stopped.is_set():
                     if store.count()==0 or time.monotonic()>=drain_deadline["at"]:return
-                sent=await asyncio.to_thread(delivery.flush_once)
-                if sent:logging.info("mqtt_publish_confirmed count=%d queue=%s",sent,store.metrics())
+                acknowledged=await asyncio.to_thread(delivery.send_lane_once)
+                if acknowledged:logging.info("mqtt_application_ack_committed count=%d queue=%s",acknowledged,store.metrics())
                 if stop_event.is_set():await asyncio.sleep(.25)
-                else:await sleep_or_stop(float(config.get("flush_interval_seconds",1)))
+                else:await sleep_or_stop(float(config.get("flush_interval_seconds",.25)))
         drain_deadline={"at":float("inf")}
         collector=asyncio.create_task(poll_opcua(config,store,stats,stop_event),name="opcua-collector")
-        if transport=="mqtt":sender_tasks.append(asyncio.create_task(mqtt_sender(),name="mqtt-sender"))
+        if transport=="mqtt":
+            sender_tasks.append(asyncio.create_task(mqtt_sender(),name="mqtt-sender"))
         else:
             live_workers=max(1,min(delivery.max_concurrency-1,int(config.get("live_sender_workers",1))))
             history_workers=max(1,delivery.max_concurrency-live_workers)
             sender_tasks.extend(asyncio.create_task(sender("live"),name=f"live-telemetry-sender-{i}") for i in range(live_workers))
             sender_tasks.extend(asyncio.create_task(sender("history"),name=f"history-batch-sender-{i}") for i in range(history_workers))
-            heartbeat_task=asyncio.create_task(heartbeat_loop(),name="gateway-heartbeat")
-            report_task=asyncio.create_task(report_loop(),name="gateway-metrics")
-            background_tasks.extend((heartbeat_task,report_task))
+        heartbeat_task=asyncio.create_task(heartbeat_loop(),name="gateway-heartbeat")
+        report_task=asyncio.create_task(report_loop(),name="gateway-metrics")
+        background_tasks.extend((heartbeat_task,report_task))
         try:
             await stop_event.wait()
         finally:
@@ -825,6 +1069,7 @@ def run_http_gateway(config_path: str) -> None:
             queue=store.metrics()
             drain_duration=time.monotonic()-drain_started
             sender_totals=delivery.metrics.totals_snapshot() if transport!="mqtt" else {}
+            mqtt_metrics=delivery.metrics_snapshot() if transport=="mqtt" else None
             status={"shutdown_reason":shutdown_reason["value"],"shutdown_duration_seconds":round(shutdown_duration,3),
                 "queue_drain_duration_seconds":round(drain_duration,3),"queue_start":queue_start,
                 "queue_end":queue["pending"],"in_flight_end":queue["in_flight"],
@@ -837,6 +1082,7 @@ def run_http_gateway(config_path: str) -> None:
                 "sender_acknowledged":sender_totals.get("ack",0),
                 "sender_inserted":sender_totals.get("inserted",0),
                 "sender_idempotent_duplicates":sender_totals.get("duplicate",0),
+                "mqtt_transport_metrics":mqtt_metrics,
                 "drain_timed_out":bool(queue["pending"] and time.monotonic()>=drain_deadline["at"])}
             progress.update(**status)
             logging.info("gateway_shutdown reason=%s shutdown_duration_s=%.3f queue_drain_duration_s=%.3f queue_start=%d queue_end=%d in_flight=%d error_queue=%d blocked=%d drain_timed_out=%s",

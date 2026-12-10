@@ -1,0 +1,177 @@
+"""Bounded MQTT ingestion consumer. Calls the canonical DB ingestion service before ACKing."""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import threading
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from mqtt_protocol import (make_application_ack, parse_topic, topic_for,
+                           validate_telemetry_envelope)
+from mqtt_runtime import ReconnectingMqttLoop, configure_client
+
+MAX_TELEMETRY_BYTES = 128 * 1024
+
+
+@dataclass(frozen=True)
+class _WorkItem:
+    identity: tuple[str, str, str]
+    batch_id: str
+    message_id: str
+    payload: Any
+
+
+class MqttIngestionConsumer:
+    """One bounded subscriber sharing the API process's existing SQLAlchemy engine/pool."""
+    def __init__(self, *, persist: Callable[[Any], bool], telemetry_model: Any,
+                 allowed_gateways: dict[str, Any], ack_secrets: dict[str, str],
+                 host: str, port: int, username: str | None, password: str | None,
+                 tls_ca_file: str | None, app_env: str, tls_cert_file: str | None = None,
+                 tls_key_file: str | None = None, queue_size: int = 32,
+                 max_inflight: int = 16, session_expiry_seconds: int = 3600,
+                 on_committed: Callable[[Any, bool], None] | None = None,
+                 before_persist: Callable[[str], None] | None = None,
+                 before_ack_publish: Callable[[str], None] | None = None):
+        import paho.mqtt.client as mqtt
+        if not 1 <= queue_size <= 128:
+            raise ValueError("MQTT ingestion queue must be bounded to 1..128 messages")
+        if not isinstance(allowed_gateways, dict) or not allowed_gateways:
+            raise RuntimeError("MQTT ingestion requires an explicit Gateway allowlist")
+        if not isinstance(ack_secrets, dict) or set(allowed_gateways) - set(ack_secrets):
+            raise RuntimeError("Every authorized MQTT Gateway requires its own application ACK secret")
+        if any(not isinstance(secret, str) or len(secret) < 32 for secret in ack_secrets.values()):
+            raise RuntimeError("MQTT application ACK secrets must be at least 32 characters")
+        self.persist, self.telemetry_model = persist, telemetry_model
+        self.allowed_gateways = allowed_gateways
+        self.telemetry_topics = []
+        for identity_key in sorted(allowed_gateways):
+            parts = identity_key.split("/") if isinstance(identity_key, str) else []
+            if len(parts) != 3:
+                raise RuntimeError("MQTT allowlist keys must be tenant/factory/Gateway identities")
+            self.telemetry_topics.append(topic_for(*parts, "telemetry"))
+        self.ack_secrets = ack_secrets
+        self.on_committed = on_committed
+        self.before_persist = before_persist
+        self.before_ack_publish = before_ack_publish
+        self._queue: queue.Queue[_WorkItem | None] = queue.Queue(maxsize=queue_size)
+        self.connected = threading.Event()
+        self._accepting = threading.Event(); self._accepting.set()
+        self._stopping = threading.Event()
+        self._drain_after_stop = False
+        self._worker = threading.Thread(target=self._consume, name="mqtt-ingestion-db-worker", daemon=True)
+        self._worker.start()
+        self.metrics = {"received": 0, "accepted": 0, "duplicates": 0, "rejected": 0,
+                        "queue_full": 0, "ack_published": 0, "ack_publish_error": 0}
+        client_id = f"erp-ingest-{os.getpid()}"
+        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id, protocol=mqtt.MQTTv5)
+        configure_client(self.client, app_env=app_env, username=username, password=password,
+            tls_ca_file=tls_ca_file, tls_cert_file=tls_cert_file, tls_key_file=tls_key_file,
+            max_inflight=max_inflight, max_queued=max(32, max_inflight))
+        self.client.on_connect = self._on_connect
+        self.client.on_subscribe = self._on_subscribe
+        self.client.on_disconnect = self._on_disconnect
+        self.client.on_message = self._on_message
+        self.network = ReconnectingMqttLoop(self.client, host, port,
+            session_expiry_seconds=session_expiry_seconds)
+
+    @staticmethod
+    def _identity_key(identity: tuple[str, str, str]) -> str:
+        return "/".join(identity)
+
+    def start(self) -> None:
+        self.network.start()
+
+    def _on_connect(self, client, _userdata, _flags, reason_code, _properties):
+        self.connected.clear()
+        if int(reason_code) == 0:
+            subscriptions = [(topic, 1) for topic in self.telemetry_topics]
+            result, mid = client.subscribe(subscriptions)
+            if result == 0: self._subscribe_mid = mid
+
+    def _on_subscribe(self, _client, _userdata, mid, reason_codes, _properties):
+        if mid == getattr(self, "_subscribe_mid", None) and reason_codes and all(int(code) < 0x80 for code in reason_codes):
+            self.connected.set()
+
+    def _on_disconnect(self, _client, _userdata, _disconnect_flags, _reason_code, _properties):
+        self.connected.clear()
+
+    def _on_message(self, _client, _userdata, message):
+        from mqtt_protocol import parse_topic
+        try:
+            if (not self._accepting.is_set() or message.retain or message.qos != 1
+                    or len(message.payload) > MAX_TELEMETRY_BYTES):
+                self.metrics["rejected"] += 1
+                return
+            identity = parse_topic(message.topic, "telemetry")
+            identity_key = self._identity_key(identity)
+            if identity_key not in self.allowed_gateways:
+                self.metrics["rejected"] += 1
+                return
+            envelope = json.loads(message.payload)
+            batch_id, message_id, raw_payload = validate_telemetry_envelope(envelope)
+            if (raw_payload.get("tenant_id"), raw_payload.get("factory_id"), raw_payload.get("gateway_id")) != identity:
+                self.metrics["rejected"] += 1
+                return
+            payload = self.telemetry_model.model_validate(raw_payload)
+            item = _WorkItem(identity, batch_id, message_id, payload)
+            self._queue.put_nowait(item)
+            self.metrics["received"] += 1
+        except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+            self.metrics["rejected"] += 1
+        except queue.Full:
+            # Paho's QoS 1 receipt is only broker transport evidence; no application ACK is emitted.
+            # The Gateway retains and retries the stable SQLite message ID.
+            self.metrics["queue_full"] += 1
+
+    def _consume(self) -> None:
+        while not self._stopping.is_set() or (self._drain_after_stop and not self._queue.empty()):
+            try:
+                item = self._queue.get(timeout=.2)
+            except queue.Empty:
+                continue
+            try:
+                if self.before_persist:
+                    self.before_persist(item.message_id, item.batch_id)
+                created = self.persist(item.payload)
+                # The shared persistence function returns only after the DB transaction commits.
+                if self.on_committed:
+                    self.on_committed(item.payload, created)
+                if self.before_ack_publish:
+                    self.before_ack_publish(item.message_id)
+                key = self._identity_key(item.identity)
+                ack = make_application_ack(secret=self.ack_secrets[key], identity=item.identity,
+                    message_id=item.message_id, batch_id=item.batch_id, duplicate=not created)
+                topic = topic_for(*item.identity, "ingestion-ack")
+                info = self.client.publish(topic, json.dumps(ack, separators=(",", ":"), allow_nan=False),
+                                           qos=1, retain=False)
+                if info.rc == 0:
+                    self.metrics["ack_published"] += 1
+                else:
+                    self.metrics["ack_publish_error"] += 1
+                self.metrics["accepted"] += 1
+                if not created: self.metrics["duplicates"] += 1
+            except Exception:
+                # Do not log payloads, message IDs, topics, secrets, SQL, or exception text.
+                self.metrics["rejected"] += 1
+            finally:
+                self._queue.task_done()
+
+    def close(self, drain_timeout: float = 5.0) -> None:
+        self._accepting.clear()
+        # Wait for in-progress DB work for a bounded interval. Missing app ACKs are retried from SQLite.
+        if self._worker.is_alive():
+            join_thread = threading.Thread(target=self._queue.join, daemon=True)
+            join_thread.start(); join_thread.join(max(0.0, min(drain_timeout, 30.0)))
+            drained = not join_thread.is_alive()
+            self._drain_after_stop = drained
+            self._stopping.set()
+            if not drained:
+                # Bound shutdown; discard uncommitted in-memory work so its sender retries from SQLite.
+                while True:
+                    try: self._queue.get_nowait()
+                    except queue.Empty: break
+                    else: self._queue.task_done()
+            self._worker.join(timeout=max(.1, min(drain_timeout, 5.0)))
+        self.network.close(timeout=3)

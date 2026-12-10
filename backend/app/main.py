@@ -222,46 +222,26 @@ class Hub:
             self.queue.task_done()
 
 hub = Hub()
-class MqttAckListener:
-    """API-process subscriber republishes worker-committed MQTT messages to WebSocket clients."""
-    def __init__(self) -> None:
-        self.loop = None
-        self.client = None
-    def start(self) -> None:
-        if os.getenv("MQTT_ACK_LISTENER_ENABLED", "false").lower() != "true": return
-        import paho.mqtt.client as mqtt
-        self.loop = asyncio.get_running_loop()
-        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="erp-api-ack-listener")
-        if os.getenv("MQTT_USERNAME"): self.client.username_pw_set(os.environ["MQTT_USERNAME"], os.getenv("MQTT_PASSWORD"))
-        if os.getenv("MQTT_TLS_CA"): self.client.tls_set(ca_certs=os.environ["MQTT_TLS_CA"])
-        self.client.on_connect = lambda client, _ud, _flags, rc, _props: client.subscribe("v1/+/+/+/ingestion-ack", qos=1) if rc == 0 else None
-        self.client.on_message = self._on_message
-        self.client.connect_async(os.getenv("MQTT_HOST", "127.0.0.1"), int(os.getenv("MQTT_PORT", "1883")), 30)
-        self.client.loop_start()
-    def _on_message(self, _client, _userdata, message) -> None:
-        try:
-            ack = json.loads(message.payload)
-            if not ack.get("accepted") or not ack.get("message_id"): return
-            parts = message.topic.split("/")
-            if len(parts) != 5 or parts[0] != "v1" or parts[4] != "ingestion-ack": return
-            _v, tenant, factory, gateway, _kind = parts
-            with SessionLocal() as db:
-                row = db.scalar(select(Telemetry).where(Telemetry.message_id == ack["message_id"],
-                    Telemetry.tenant_id == tenant, Telemetry.factory_id == factory, Telemetry.gateway_id == gateway))
-                if row is None: return
-                payload = _serialize(row)
-            if self.loop and not self.loop.is_closed():
-                asyncio.run_coroutine_threadsafe(hub.publish({"type":"telemetry","data":payload}), self.loop)
-        except Exception as exc:
-            exception_class = type(exc).__name__
-            safe_class = exception_class if exception_class in _SAFE_EXCEPTION_CLASSES else "Other"
-            logging.getLogger("erp.telemetry.mqtt").warning(json.dumps({
-                "event": "mqtt_ingestion_ack_rejected", "exception_class": safe_class},
-                sort_keys=True, separators=(",", ":")))
-    def stop(self) -> None:
-        if self.client: self.client.loop_stop(); self.client.disconnect()
+def _mqtt_gateway_config() -> tuple[dict[str, Any], dict[str, str]]:
+    """Load a deployment allowlist and per-Gateway ACK keys; only local demo has fixtures."""
+    app_env = os.getenv("APP_ENV", "local").lower()
+    if app_env in {"local", "demo", "test"}:
+        default_identity = "demo-tenant/demo-factory/demo-gateway"
+        allowed_default = {default_identity: "local-demo"}
+        secret_default = {default_identity: "local-demo-only-mqtt-ack-key-change-before-deployment"}
+    else:
+        allowed_default, secret_default = {}, {}
+    try:
+        allowed = json.loads(os.getenv("AUTHORIZED_GATEWAYS") or json.dumps(allowed_default))
+        secrets = json.loads(os.getenv("MQTT_ACK_SECRETS") or json.dumps(secret_default))
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("MQTT Gateway allowlist and ACK secrets must be valid JSON objects") from exc
+    if not isinstance(allowed, dict) or not isinstance(secrets, dict):
+        raise RuntimeError("MQTT Gateway allowlist and ACK secrets must be JSON objects")
+    return allowed, secrets
 
-mqtt_ack_listener = MqttAckListener()
+
+mqtt_ingestion_consumer = None
 
 def ensure_local_demo_seed() -> None:
     """Seed two isolated demo tenants and the simulator registry only in local mode."""
@@ -312,13 +292,32 @@ def ensure_local_demo_seed() -> None:
 
 @asynccontextmanager
 async def lifespan(_app):
+    global mqtt_ingestion_consumer
     ensure_local_demo_seed()
     hub.start()
-    mqtt_ack_listener.start()
+    consumer_enabled = os.getenv("MQTT_INGESTION_ENABLED", "false").lower() == "true"
+    if consumer_enabled:
+        from .mqtt_ingestion import MqttIngestionConsumer
+        allowed, ack_secrets = _mqtt_gateway_config()
+        loop = asyncio.get_running_loop()
+        def committed_to_ui(payload, created):
+            if created and not loop.is_closed():
+                asyncio.run_coroutine_threadsafe(
+                    hub.publish({"type": "telemetry", "data": payload.model_dump(mode="json")}), loop)
+        mqtt_ingestion_consumer = MqttIngestionConsumer(persist=persist_sync,
+            telemetry_model=TelemetryIn, allowed_gateways=allowed, ack_secrets=ack_secrets,
+            host=os.getenv("MQTT_HOST", "127.0.0.1"), port=int(os.getenv("MQTT_PORT", "1883")),
+            username=os.getenv("MQTT_USERNAME"), password=os.getenv("MQTT_PASSWORD"),
+            tls_ca_file=os.getenv("MQTT_TLS_CA"), tls_cert_file=os.getenv("MQTT_TLS_CERT"),
+            tls_key_file=os.getenv("MQTT_TLS_KEY"), app_env=os.getenv("APP_ENV", "local"),
+            on_committed=committed_to_ui)
+        mqtt_ingestion_consumer.start()
     try: yield
     finally:
         await hub.stop()
-        mqtt_ack_listener.stop()
+        if mqtt_ingestion_consumer:
+            mqtt_ingestion_consumer.close()
+            mqtt_ingestion_consumer = None
         # Dispose idle QueuePool connections at graceful shutdown so session-mode pooler
         # backends are released rather than retained by a stopped API process.
         engine.dispose()
