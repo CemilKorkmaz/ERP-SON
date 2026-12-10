@@ -59,6 +59,7 @@ class MqttIngestionConsumer:
         self.connected = threading.Event()
         self._connect_reason_code: int | None = None
         self._subscribe_reason_codes: tuple[int, ...] = ()
+        self._subscribe_error_category: str | None = None
         self._accepting = threading.Event(); self._accepting.set()
         self._stopping = threading.Event()
         self._drain_after_stop = False
@@ -93,8 +94,12 @@ class MqttIngestionConsumer:
             self.metrics["connect_rejected"] += 1
         if int(reason_code) == 0:
             subscriptions = [(topic, 1) for topic in self.telemetry_topics]
-            result, mid = client.subscribe(subscriptions)
-            if result == 0: self._subscribe_mid = mid
+            try:
+                result, mid = client.subscribe(subscriptions)
+                if result == 0: self._subscribe_mid = mid
+                else: self._subscribe_error_category = "subscribe_enqueue_rejected"
+            except Exception as exc:
+                self._subscribe_error_category = type(exc).__name__[:64]
 
     def _on_subscribe(self, _client, _userdata, mid, reason_codes, _properties):
         if mid != getattr(self, "_subscribe_mid", None): return

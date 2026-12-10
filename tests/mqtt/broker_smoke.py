@@ -28,12 +28,15 @@ def main() -> int:
     consumer.start()
     try:
         if not consumer.connected.wait(10):
-            print("MQTT broker smoke failed: " + repr({
+            details = {
                 "network_error": consumer.network.last_error_category,
                 "connect_reason": consumer._connect_reason_code,
                 "subscribe_reasons": consumer._subscribe_reason_codes,
+                "subscribe_error": consumer._subscribe_error_category,
                 "metrics": consumer.metrics,
-            }), file=sys.stderr)
+            }
+            print("::error title=MQTT broker smoke::" + repr(details))
+            print("MQTT broker smoke failed: " + repr(details), file=sys.stderr)
             return 1
         print("MQTT TLS/authentication/exact-topic SUBACK smoke passed")
         return 0
