@@ -38,7 +38,7 @@ def _close(client):
         client.loop_stop()
 
 
-def _publish_denial(client, topic, connection, *, retain=False):
+def _publish_denial(client, topic, payload, connection, *, retain=False):
     published = {}
     done = threading.Event()
     def on_publish(_client, _userdata, mid, reason_code, _properties):
