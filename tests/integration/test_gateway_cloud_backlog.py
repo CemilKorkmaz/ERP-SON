@@ -1479,6 +1479,32 @@ def _mqtt_queue_state(path: Path):
     return result
 
 
+def _mqtt_summary_before_http(queue_state: dict, gateway_log_summary: dict, *,
+        consumer_metrics: dict, consumer_queue_size: int, consumer_unfinished_tasks: int) -> dict:
+    """Separate, bounded MQTT evidence using StoreAndForward.audit_summary's set/count schema."""
+    audit = queue_state["audit"]
+    categories = gateway_log_summary.get("categories", {})
+    failure_events = [item for category in ("gateway_sender_failed",
+        "gateway_sender_recoverable_failure", "gateway_mqtt_failure")
+        for item in categories.get(category, []) if isinstance(item, dict)]
+    return {"queue_metrics": queue_state["metrics"],
+        "durable_generated_ids": len(audit.get("generated_ids", set())),
+        "acknowledged_ids": len(audit.get("acknowledged_ids", set())),
+        "retry_events": int(audit.get("retry_count", 0)),
+        "duplicate_ack_events": int(audit.get("duplicate_count", 0)),
+        "duplicate_enqueue_events": int(audit.get("duplicate_enqueue_count", 0)),
+        "sender_failure_event_count": len(failure_events),
+        "sender_exception_classes": sorted({item.get(key) for item in failure_events
+            for key in ("exception_class", "source_exception_class", "primary_exception_class",
+                "recovery_exception_class") if isinstance(item.get(key), str)}),
+        "paho_return_codes": sorted({item["paho_return_code"] for item in failure_events
+            if type(item.get("paho_return_code")) is int}),
+        "paho_return_symbols": sorted({item["paho_return_symbol"] for item in failure_events
+            if isinstance(item.get("paho_return_symbol"), str)}),
+        "consumer": {"metrics": dict(consumer_metrics), "queue_size": int(consumer_queue_size),
+            "unfinished_tasks": int(consumer_unfinished_tasks)}}
+
+
 def _mqtt_readonly_diagnostic_snapshot(path: Path):
     """Bounded, read-only aggregate snapshot; always closes its observer connection."""
     if not path.is_file():
@@ -2665,21 +2691,9 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         assert control["persist_release"].is_set() and control["ack_release"].is_set()
         mqtt_final_state = _mqtt_queue_state(sqlite_path)
         mqtt_gateway_summary = _gateway_log_summary(log_path)
-        sender_failure_events = [item for category in ("gateway_sender_failed",
-            "gateway_sender_recoverable_failure", "gateway_mqtt_failure")
-            for item in mqtt_gateway_summary["categories"].get(category, [])]
-        mqtt_summary = {"queue_metrics": mqtt_final_state["metrics"],
-            "audit_events": {key: value.get("events", 0) for key, value in mqtt_final_state["audit"].items()},
-            "sender_failure_event_count": len(sender_failure_events),
-            "sender_exception_classes": sorted({item.get(key) for item in sender_failure_events
-                for key in ("exception_class", "source_exception_class", "primary_exception_class",
-                    "recovery_exception_class") if isinstance(item.get(key), str)}),
-            "paho_return_codes": sorted({item["paho_return_code"] for item in sender_failure_events
-                if type(item.get("paho_return_code")) is int}),
-            "paho_return_symbols": sorted({item["paho_return_symbol"] for item in sender_failure_events
-                if isinstance(item.get("paho_return_symbol"), str)}),
-            "consumer": {"metrics": dict(consumer.metrics), "queue_size": consumer._queue.qsize(),
-                "unfinished_tasks": consumer._queue.unfinished_tasks}}
+        mqtt_summary = _mqtt_summary_before_http(mqtt_final_state, mqtt_gateway_summary,
+            consumer_metrics=dict(consumer.metrics), consumer_queue_size=consumer._queue.qsize(),
+            consumer_unfinished_tasks=consumer._queue.unfinished_tasks)
         print("::notice title=Phase 2.5.1 MQTT summary before HTTP::" +
             json.dumps(mqtt_summary, sort_keys=True, separators=(",", ":")))
         try:

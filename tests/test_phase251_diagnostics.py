@@ -12,6 +12,7 @@ from tests.integration.test_gateway_cloud_backlog import (
     _hold_control_fault,
     _release_control_fault,
     _gateway_log_summary,
+    _mqtt_summary_before_http,
     _mqtt_readonly_diagnostic_snapshot,
     _runtime_db_diagnostic_snapshot,
     _write_phase251_diagnostics,
@@ -60,6 +61,23 @@ def test_targeted_fault_holds_retries_until_atomic_release_and_disarm(stage):
         assert _control_fault_hold_count(control, lock, stage) == 2
     finally:
         _release_control_fault(control, lock, stage)
+
+
+def test_mqtt_summary_preserves_set_based_audit_and_sender_codes_before_http():
+    summary = _mqtt_summary_before_http({
+        "metrics": {"pending": 0, "in_flight": 0},
+        "audit": {"generated_ids": {"id-1", "id-2"}, "acknowledged_ids": {"id-1", "id-2"},
+            "retry_count": 3, "duplicate_count": 1, "duplicate_enqueue_count": 0}},
+        {"categories": {"gateway_mqtt_failure": [{"exception_class": "MqttPublishFailure",
+            "source_exception_class": "OSError", "paho_return_code": 4,
+            "paho_return_symbol": "CONN_REFUSED"}]}},
+        consumer_metrics={"persisted": 2}, consumer_queue_size=0, consumer_unfinished_tasks=0)
+    assert summary["durable_generated_ids"] == summary["acknowledged_ids"] == 2
+    assert summary["retry_events"] == 3
+    assert summary["sender_exception_classes"] == ["MqttPublishFailure", "OSError"]
+    assert summary["paho_return_codes"] == [4]
+    assert summary["paho_return_symbols"] == ["CONN_REFUSED"]
+    assert summary["consumer"]["unfinished_tasks"] == 0
 
 
 def test_phase251_diagnostic_artifacts_are_bounded_safe_json_and_markdown(tmp_path, monkeypatch):
