@@ -1462,7 +1462,13 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
                 f"queue={current_state['metrics']}, consumer={consumer.metrics}, "
                 f"acked={len(current_state['audit']['acknowledged_ids'])}, "
                 f"retries={current_state['audit']['retry_count']}, gateway_events={event_counts}")
-        proc.terminate(); proc.wait(timeout=25); proc=None
+        proc.terminate()
+        try:
+            proc.wait(timeout=105)
+        except subprocess.TimeoutExpired as exc:
+            shutdown_state = json.loads(status_path.read_text()) if status_path.exists() else None
+            raise AssertionError(f"Gateway graceful shutdown exceeded its 90-second drain budget: {shutdown_state}") from exc
+        proc = None
         control["pause_persist"] = True
         proc = start_gateway()
         # D: broker PUBACK succeeds while the API consumer is deliberately paused before DB commit.
