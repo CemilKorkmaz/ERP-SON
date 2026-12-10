@@ -315,7 +315,7 @@ async def lifespan(_app):
             if created and not loop.is_closed():
                 asyncio.run_coroutine_threadsafe(
                     hub.publish({"type": "telemetry", "data": payload.model_dump(mode="json")}), loop)
-        mqtt_ingestion_consumer = MqttIngestionConsumer(persist=persist_sync,
+        mqtt_ingestion_consumer = MqttIngestionConsumer(persist=persist_sync, persist_batch=persist_batch_sync,
             telemetry_model=TelemetryIn, allowed_gateways=allowed, ack_secrets=ack_secrets,
             host=os.getenv("MQTT_HOST", "127.0.0.1"), port=int(os.getenv("MQTT_PORT", "1883")),
             username=os.getenv("MQTT_USERNAME"), password=os.getenv("MQTT_PASSWORD"),

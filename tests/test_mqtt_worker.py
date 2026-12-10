@@ -132,6 +132,71 @@ def test_commit_can_succeed_while_application_ack_is_withheld():
     consumer.close()
 
 
+def test_consumer_batches_database_commit_before_per_message_application_acks():
+    from backend.app.main import TelemetryIn
+    batches = []
+    committed = []
+    bodies = [make_payload() for _ in range(3)]
+
+    def persist_batch(payloads):
+        batches.append([str(payload.message_id) for payload in payloads])
+        return [{"accepted": True, "duplicate": index == 1}
+                for index, _payload in enumerate(payloads)]
+
+    consumer, client = make_consumer(lambda _payload: (_ for _ in ()).throw(AssertionError("single persist used")),
+        telemetry_model=TelemetryIn, persist_batch=persist_batch, worker_count=1,
+        on_committed=lambda payload, created: committed.append((str(payload.message_id), created)))
+    # Hold the worker's idle loop until the bounded test batch has been queued.
+    consumer._stopping.set()
+    consumer._drain_after_stop = True
+    for body in bodies:
+        send(consumer, body)
+    consumer._queue.join()
+
+    assert batches == [[body["message_id"] for body in bodies]]
+    assert committed == [(bodies[0]["message_id"], True), (bodies[2]["message_id"], True)]
+    assert [item[1]["duplicate"] for item in client.published] == [False, True, False]
+    assert consumer.metrics["accepted"] == consumer.metrics["ack_published"] == 3
+    consumer.close()
+
+
+def test_consumer_keeps_batched_persistence_scoped_to_one_gateway():
+    from backend.app.main import TelemetryIn
+    second_identity = ("demo-tenant", "other-factory", "other-gateway")
+    allowed = {"/".join(IDENTITY): "gw-one", "/".join(second_identity): "gw-two"}
+    secrets = {key: ACK_SECRET for key in allowed}
+    persisted_scopes = []
+    consumer = MqttIngestionConsumer(persist=lambda _payload: True, telemetry_model=TelemetryIn,
+        allowed_gateways=allowed, ack_secrets=secrets, host="localhost", port=18883,
+        username="consumer", password="consumer-test-password", tls_ca_file=None, app_env="test",
+        persist_batch=lambda payloads: (persisted_scopes.append({
+            (p.tenant_id, p.factory_id, p.gateway_id) for p in payloads}) or
+            [{"accepted": True, "duplicate": False} for _ in payloads]), worker_count=1)
+    consumer.client = FakeMqttClient()
+    consumer._stopping.set()
+    consumer._drain_after_stop = True
+    send(consumer, make_payload())
+    send(consumer, make_payload(identity=second_identity),
+        topic=topic_for(*second_identity, "telemetry"))
+    consumer._queue.join()
+    assert persisted_scopes == [{IDENTITY}, {second_identity}]
+    assert len(consumer.client.published) == 2
+    consumer.close()
+
+
+def test_consumer_does_not_ack_failed_batch_items():
+    from backend.app.main import TelemetryIn
+    consumer, client = make_consumer(lambda _payload: True, telemetry_model=TelemetryIn,
+        persist_batch=lambda payloads: [{"accepted": False, "duplicate": False} for _ in payloads])
+    consumer._stopping.set()
+    consumer._drain_after_stop = True
+    send(consumer, make_payload())
+    consumer._queue.join()
+    assert client.published == []
+    assert consumer.metrics["rejected"] == 1
+    consumer.close()
+
+
 def test_consumer_uses_bounded_parallel_db_workers_for_backlog_recovery():
     from backend.app.main import TelemetryIn
     rendezvous = threading.Barrier(2)

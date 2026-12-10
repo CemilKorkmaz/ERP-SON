@@ -1316,7 +1316,8 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
             control["ack_entered"].set()
             control["ack_release"].wait(20)
 
-    consumer = MqttIngestionConsumer(persist=ctx["main"].persist_sync, telemetry_model=TelemetryIn,
+    consumer = MqttIngestionConsumer(persist=ctx["main"].persist_sync,
+        persist_batch=ctx["main"].persist_batch_sync, telemetry_model=TelemetryIn,
         allowed_gateways={identity_key: user}, ack_secrets={identity_key: ack_secret},
         host=host, port=port, username=consumer_user, password=consumer_password,
         tls_ca_file=ca_file, app_env="cloud_test", queue_size=32, max_inflight=16,

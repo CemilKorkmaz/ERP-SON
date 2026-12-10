@@ -5,6 +5,7 @@ import json
 import os
 import queue
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -34,7 +35,9 @@ class MqttIngestionConsumer:
                  session_expiry_seconds: int = 3600,
                  on_committed: Callable[[Any, bool], None] | None = None,
                  before_persist: Callable[[str], None] | None = None,
-                 before_ack_publish: Callable[[str], None] | None = None):
+                 before_ack_publish: Callable[[str], None] | None = None,
+                 persist_batch: Callable[[list[Any]], list[dict[str, Any]]] | None = None,
+                 batch_size: int = 32):
         import paho.mqtt.client as mqtt
         if not 1 <= queue_size <= 128:
             raise ValueError("MQTT ingestion queue must be bounded to 1..128 messages")
@@ -47,7 +50,10 @@ class MqttIngestionConsumer:
             raise RuntimeError("Every authorized MQTT Gateway requires its own application ACK secret")
         if any(not isinstance(secret, str) or len(secret) < 32 for secret in ack_secrets.values()):
             raise RuntimeError("MQTT application ACK secrets must be at least 32 characters")
-        self.persist, self.telemetry_model = persist, telemetry_model
+        if not 1 <= batch_size <= 50:
+            raise ValueError("MQTT ingestion batch size must be bounded to 1..50 messages")
+        self.persist, self.persist_batch, self.batch_size = persist, persist_batch, batch_size
+        self.telemetry_model = telemetry_model
         self.allowed_gateways = allowed_gateways
         self.telemetry_topics = []
         for identity_key in sorted(allowed_gateways):
@@ -157,35 +163,82 @@ class MqttIngestionConsumer:
     def _consume(self) -> None:
         while not self._stopping.is_set() or (self._drain_after_stop and not self._queue.empty()):
             try:
-                item = self._queue.get(timeout=.2)
+                first = self._queue.get(timeout=.2)
             except queue.Empty:
                 continue
+            items = [first]
+            if self.persist_batch:
+                collect_until = time.monotonic() + .01
+                while len(items) < self.batch_size:
+                    remaining = collect_until - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        items.append(self._queue.get(timeout=remaining))
+                    except queue.Empty:
+                        break
+            outcomes: list[dict[str, Any] | None] = [None] * len(items)
             try:
-                if self.before_persist:
-                    self.before_persist(item.message_id, item.batch_id)
-                created = self.persist(item.payload)
-                # The shared persistence function returns only after the DB transaction commits.
-                if self.on_committed:
-                    self.on_committed(item.payload, created)
-                if self.before_ack_publish:
-                    self.before_ack_publish(item.message_id)
-                key = self._identity_key(item.identity)
-                ack = make_application_ack(secret=self.ack_secrets[key], identity=item.identity,
-                    message_id=item.message_id, batch_id=item.batch_id, duplicate=not created)
-                topic = topic_for(*item.identity, "ingestion-ack")
-                info = self.client.publish(topic, json.dumps(ack, separators=(",", ":"), allow_nan=False),
-                                           qos=1, retain=False)
-                if info.rc == 0:
-                    self._increment_metric("ack_published")
-                else:
-                    self._increment_metric("ack_publish_error")
-                self._increment_metric("accepted")
-                if not created: self._increment_metric("duplicates")
+                for item in items:
+                    if self.before_persist:
+                        self.before_persist(item.message_id, item.batch_id)
             except Exception:
-                # Do not log payloads, message IDs, topics, secrets, SQL, or exception text.
-                self._increment_metric("rejected")
+                # A failed hook is never acknowledged; SQLite keeps the stable IDs for retry.
+                self._increment_metric("rejected", len(items))
+            else:
+                if self.persist_batch:
+                    grouped: dict[tuple[str, str, str], list[int]] = {}
+                    for index, item in enumerate(items):
+                        grouped.setdefault(item.identity, []).append(index)
+                    for indexes in grouped.values():
+                        try:
+                            result = self.persist_batch([items[index].payload for index in indexes])
+                            if not isinstance(result, list) or len(result) != len(indexes):
+                                raise RuntimeError("MQTT batch persistence returned an invalid outcome set")
+                            for index, outcome in zip(indexes, result):
+                                outcomes[index] = outcome
+                        except Exception:
+                            # Keep independent Gateway scopes moving; failed groups remain retryable.
+                            self._increment_metric("rejected", len(indexes))
+                else:
+                    for index, item in enumerate(items):
+                        try:
+                            created = self.persist(item.payload)
+                            outcomes[index] = {"accepted": True, "duplicate": not created}
+                        except Exception:
+                            self._increment_metric("rejected")
+            try:
+                for item, outcome in zip(items, outcomes):
+                    if outcome is None:
+                        continue
+                    if not outcome.get("accepted"):
+                        self._increment_metric("rejected")
+                        continue
+                    duplicate = bool(outcome.get("duplicate"))
+                    try:
+                        # persist_batch returns only after its shared transaction commits.
+                        if self.on_committed and not duplicate:
+                            self.on_committed(item.payload, True)
+                        if self.before_ack_publish:
+                            self.before_ack_publish(item.message_id)
+                        key = self._identity_key(item.identity)
+                        ack = make_application_ack(secret=self.ack_secrets[key], identity=item.identity,
+                            message_id=item.message_id, batch_id=item.batch_id, duplicate=duplicate)
+                        topic = topic_for(*item.identity, "ingestion-ack")
+                        info = self.client.publish(topic, json.dumps(ack, separators=(",", ":"), allow_nan=False),
+                                                   qos=1, retain=False)
+                        if info.rc == 0:
+                            self._increment_metric("ack_published")
+                        else:
+                            self._increment_metric("ack_publish_error")
+                        self._increment_metric("accepted")
+                        if duplicate: self._increment_metric("duplicates")
+                    except Exception:
+                        # Do not log payloads, message IDs, topics, secrets, SQL, or exception text.
+                        self._increment_metric("rejected")
             finally:
-                self._queue.task_done()
+                for _item in items:
+                    self._queue.task_done()
 
     def close(self, drain_timeout: float = 5.0) -> None:
         self._accepting.clear()
