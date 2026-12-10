@@ -1308,9 +1308,9 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
 
     def before_ack(message_id):
         with control_lock:
-            should_pause = control["pause_ack"]
-            if should_pause:
-                control["pause_ack"] = False
+            target = control["ack_target"]
+            should_pause = control["pause_ack"] and (target is None or target == message_id)
+            if should_pause and target is None:
                 control["ack_target"] = message_id
         if should_pause:
             control["ack_entered"].set()
