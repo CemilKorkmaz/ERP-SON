@@ -86,7 +86,9 @@ def test_gateway_persists_batch_of_valid_application_acks_before_counting_them()
     delivery._connected = threading.Event(); delivery._connected.set()
     delivery.metrics = {"published": 0, "broker_puback": 0, "application_ack": 0,
         "application_ack_duplicate": 0, "application_ack_timeout": 0, "publish_error": 0,
-        "inflight_max_observed": 0, "transport_latency_ms": [], "application_ack_latency_ms": []}
+        "inflight_max_observed": 0, "send_calls": 0, "busy_skips": 0,
+        "disconnected_skips": 0, "empty_claims": 0, "claimed_batches": 0,
+        "claimed_messages": 0, "transport_latency_ms": [], "application_ack_latency_ms": []}
 
     class Publisher:
         def publish(self, topic, payload, qos, retain):

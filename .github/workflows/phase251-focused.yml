@@ -1,7 +1,30 @@
 name: Phase 2.5.1 Focused MQTT PostgreSQL Integration
 
 on:
+  push:
+    branches:
+      - 'arena/4f3d5417-erp-son'
+    paths:
+      - '.github/workflows/phase251-focused.yml'
+      - 'backend/**'
+      - 'gateway/**'
+      - 'mqtt_protocol.py'
+      - 'mqtt_runtime.py'
+      - 'simulator/**'
+      - 'tests/integration/test_gateway_cloud_backlog.py'
+      - 'tests/integration/mqtt_security_helpers.py'
+      - 'tests/mqtt/**'
+      - 'scripts/mqtt_acceptance.py'
+      - 'scripts/gateway_soak_harness.py'
+      - 'scripts/cloud_gateway_backlog_e2e.py'
+      - 'scripts/gateway_backlog_harness.py'
+      - 'backend/requirements.txt'
+      - 'tests/test_phase251_diagnostics.py'
   workflow_dispatch:
+
+concurrency:
+  group: phase251-focused-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -45,9 +68,12 @@ jobs:
         run: tests/mqtt/start_mosquitto_ci.sh >> "$GITHUB_ENV"
       - name: Smoke-test broker TLS, credentials, and exact Gateway-topic SUBACK
         run: python tests/mqtt/broker_smoke.py
-      - name: Run focused real MQTT, OPC UA, FastAPI, SQLite, and PostgreSQL integration
+      - name: Run sequential Phase 2.4.2 then real MQTT, OPC UA, FastAPI, SQLite, and PostgreSQL integration
         shell: bash
-        run: pytest -q -s --tb=long tests/integration/test_gateway_cloud_backlog.py::test_phase251_real_mqtt_postgres_transport_contract
+        run: >-
+          pytest -q -s --tb=long
+          tests/integration/test_gateway_cloud_backlog.py::test_phase242_short_real_gateway_soak_on_disposable_postgres
+          tests/integration/test_gateway_cloud_backlog.py::test_phase251_real_mqtt_postgres_transport_contract
       - name: Upload sanitized Phase 2.5.1 diagnostics
         if: always()
         uses: actions/upload-artifact@v4

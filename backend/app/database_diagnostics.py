@@ -45,7 +45,8 @@ SAFE_SUBTYPES = {
     "other_database_error",
 }
 SAFE_SQLSTATE = re.compile(r"^[0-9A-Z]{5}$")
-SAFE_PROCESS_LABELS = {"cloud_api", "cloud_preflight", "phase231_benchmark", "opcua_e2e", "other"}
+SAFE_PROCESS_LABELS = {"cloud_api", "cloud_preflight", "phase231_benchmark", "opcua_e2e",
+    "phase242_soak_api", "other"}
 
 _stage_context: ContextVar[str | None] = ContextVar("erp_db_diagnostic_stage", default=None)
 _lock = threading.RLock()
@@ -379,7 +380,8 @@ def record_failure(stage_name: str, exc: BaseException, duration_ms: float | Non
                 "auth_connection_open", "auth_pre_ping"}
             or classification["error_category"] in {"connection_failure", "pool_timeout",
                 "database_authentication_failure", "database_operational_error", "postgres_connection_limit"})
-    fields = {"failure_stage": safe_stage, **classification, "failure_count": 1}
+    fields = {"failure_stage": safe_stage, **classification, "failure_count": 1,
+        "process_label": process_label()}
     if duration_ms is not None:
         fields["duration_ms"] = round(max(0.0, float(duration_ms)), 3)
     emit_event("database_connection_failure", fields)
@@ -416,7 +418,7 @@ def pool_event(kind: str, connection_record=None, exception: BaseException | Non
         connect_stage = "auth_connection_open" if current_stage() == "auth_pool_checkout" else "pool_connect"
         record_timing("connection_establishment_ms", connect_stage, elapsed_ms)
         emit_event("database_connection_opened", {"failure_stage": connect_stage,
-            "duration_ms": round(elapsed_ms, 3)})
+            "duration_ms": round(elapsed_ms, 3), "process_label": process_label()})
         return
     if kind == "checkout":
         with _lock:
@@ -441,7 +443,7 @@ def pool_event(kind: str, connection_record=None, exception: BaseException | Non
             "connection_invalidated": True, "failure_subtype": classification.get("failure_subtype", "stale_connection_recovered"),
             "exception_class": classification.get("exception_class", "Other"),
             "driver_exception_class": classification.get("driver_exception_class", "Other"),
-            "sqlstate": classification.get("sqlstate")})
+            "sqlstate": classification.get("sqlstate"), "process_label": process_label()})
         return
     if kind == "close":
         with _lock:

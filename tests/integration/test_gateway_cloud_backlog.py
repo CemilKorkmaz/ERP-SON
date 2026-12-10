@@ -1035,6 +1035,24 @@ def test_late_older_gateway_history_keeps_newer_machine_snapshot(real_api_postgr
                     for field, value in backup.items(): setattr(current, field, value)
 
 
+def _phase242_role_sessions(ctx, app_name):
+    try:
+        with ctx["admin"].connect() as connection:
+            rows = connection.execute(text("""
+                SELECT pid, state FROM pg_stat_activity
+                WHERE usename=:role AND application_name=:app_name
+                  AND datname=current_database()
+                ORDER BY pid
+            """), {"role": ctx["role"], "app_name": app_name}).all()
+        return {"backend_pids": [int(row[0]) for row in rows],
+            "session_count": len(rows),
+            "by_state": {state: sum(1 for row in rows if row[1] == state)
+                for state in sorted({row[1] for row in rows})}}
+    except Exception as exc:
+        return {"backend_pids": [], "session_count": None,
+            "query_error_class": type(exc).__name__}
+
+
 @pytest.mark.integration
 def test_phase242_short_real_gateway_soak_on_disposable_postgres(real_api_postgres, tmp_path):
     """180-second shared-acceptance regression; deliberately not a one-hour soak."""
@@ -1066,11 +1084,13 @@ def test_phase242_short_real_gateway_soak_on_disposable_postgres(real_api_postgr
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from backend.app import main
+from backend.app.database import instrument_pool
 engine=create_engine(os.environ['PHASE242_RUNTIME_DSN'],
     connect_args={'options': '-csearch_path=' + os.environ['PHASE242_SCHEMA'],
                   'application_name': os.environ['PHASE242_APP_NAME'], 'connect_timeout': 5},
     pool_size=3, max_overflow=0, pool_timeout=20, pool_pre_ping=True,
     pool_reset_on_return='rollback')
+instrument_pool(engine, pool_size=3, max_overflow=0, pool_timeout=20, connect_timeout=5)
 main.engine=engine
 main.SessionLocal=sessionmaker(bind=engine, expire_on_commit=False)
 main.APP_ENV='cloud_test'
@@ -1079,34 +1099,92 @@ main._test_db_rtt_ms=0
 uvicorn.run(main.app, host='127.0.0.1', port=int(os.environ['PHASE242_API_PORT']),
             log_level='error', access_log=False, lifespan='off')
 """, encoding="utf-8")
+    phase242_app_name = ctx["app_name"] + "_soak242"
+    ctx["phase242_app_name"] = phase242_app_name
+    ctx["phase242_lifecycle"] = {"process_pid": None, "process_alive_before_stop": None,
+        "process_alive_at_mqtt_start": None, "sessions_before_stop": None,
+        "sessions_after_stop": None, "release_verified": False}
     api_env = {**os.environ, "PYTHONPATH": str(ROOT), "APP_ENV": "cloud_test",
         "PHASE242_RUNTIME_DSN": ctx["runtime_url"].render_as_string(hide_password=False),
-        "PHASE242_SCHEMA": ctx["schema"], "PHASE242_APP_NAME": ctx["app_name"],
-        "PHASE242_GATEWAY_TOKEN": ctx["token"], "PHASE242_API_PORT": str(api_port)}
-    api_log = (tmp_path / "phase242_api.log").open("wb")
-    api_process = subprocess.Popen([sys.executable, str(api_script)], cwd=ROOT,
-        env=api_env, stdin=subprocess.DEVNULL, stdout=api_log, stderr=subprocess.STDOUT)
-    api_log.close()
-    ctx["phase242_api_process"] = api_process
-    api_url = f"http://127.0.0.1:{api_port}"
-    import httpx
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline:
-        if api_process.poll() is not None:
-            raise AssertionError("disposable soak API subprocess exited during startup")
-        try:
-            if httpx.get(api_url + "/ready", timeout=1).status_code == 200: break
-        except httpx.HTTPError:
+        "PHASE242_SCHEMA": ctx["schema"], "PHASE242_APP_NAME": phase242_app_name,
+        "PHASE242_GATEWAY_TOKEN": ctx["token"], "PHASE242_API_PORT": str(api_port),
+        "ERPSON_DB_PROCESS_LABEL": "phase242_soak_api"}
+    diagnostics_before_soak = _runtime_db_diagnostic_snapshot(ctx["diagnostics_file"])
+    api_process = None
+    try:
+        with (tmp_path / "phase242_api.log").open("wb") as api_log:
+            api_process = subprocess.Popen([sys.executable, str(api_script)], cwd=ROOT,
+                env=api_env, stdin=subprocess.DEVNULL, stdout=api_log, stderr=subprocess.STDOUT)
+        ctx["phase242_api_process"] = api_process
+        api_url = f"http://127.0.0.1:{api_port}"
+        import httpx
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if api_process.poll() is not None:
+                raise AssertionError("disposable soak API subprocess exited during startup")
+            try:
+                if httpx.get(api_url + "/ready", timeout=1).status_code == 200: break
+            except httpx.HTTPError:
+                time.sleep(.1)
+        else:
+            raise AssertionError("disposable soak API subprocess did not become ready")
+        run = asyncio.run(run_profile(profile="short", workdir=tmp_path / "phase242-short",
+            api_url=api_url, token=ctx["token"], run_id=run_id,
+            tenant_id=ctx["tenant_id"], factory_id=ctx["factory_id"], gateway_id=ctx["gateway_id"],
+            machine_ids=ctx["machine_ids"], api_pid=api_process.pid, generation_seconds=180,
+            fault_plan=((45, 30),), recovery_window_seconds=30))
+        settlement = asyncio.run(_settle_api(api_url, ctx["token"], run_id, timeout=60))
+        assert settlement["settled"] is True, settlement
+    finally:
+        active_exception = sys.exc_info()[0] is not None
+        before = _phase242_role_sessions(ctx, phase242_app_name)
+        diagnostics_before_stop = _runtime_db_diagnostic_snapshot(ctx["diagnostics_file"])
+        process_alive_before_stop = bool(api_process and api_process.poll() is None)
+        process_exit_code = None
+        forced_kill = False
+        cleanup_error_class = None
+        if api_process is not None and api_process.poll() is None:
+            try:
+                api_process.terminate()
+                process_exit_code = api_process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                forced_kill = True
+                try:
+                    api_process.kill()
+                    process_exit_code = api_process.wait(timeout=5)
+                except Exception as cleanup_exc:
+                    cleanup_error_class = type(cleanup_exc).__name__
+            except Exception as cleanup_exc:
+                cleanup_error_class = type(cleanup_exc).__name__
+        elif api_process is not None:
+            process_exit_code = api_process.poll()
+        after = _phase242_role_sessions(ctx, phase242_app_name)
+        diagnostics_after_stop = _runtime_db_diagnostic_snapshot(ctx["diagnostics_file"])
+        deadline = time.monotonic() + 10
+        while after.get("session_count") not in (0, None) and time.monotonic() < deadline:
             time.sleep(.1)
-    else:
-        raise AssertionError("disposable soak API subprocess did not become ready")
-    run = asyncio.run(run_profile(profile="short", workdir=tmp_path / "phase242-short",
-        api_url=api_url, token=ctx["token"], run_id=run_id,
-        tenant_id=ctx["tenant_id"], factory_id=ctx["factory_id"], gateway_id=ctx["gateway_id"],
-        machine_ids=ctx["machine_ids"], api_pid=api_process.pid, generation_seconds=180,
-        fault_plan=((45, 30),), recovery_window_seconds=30))
-    settlement = asyncio.run(_settle_api(api_url, ctx["token"], run_id, timeout=60))
-    assert settlement["settled"] is True, settlement
+            after = _phase242_role_sessions(ctx, phase242_app_name)
+        release_verified = (api_process is not None and api_process.poll() is not None
+            and after.get("session_count") == 0)
+        ctx["phase242_lifecycle"] = {"process_pid": api_process.pid if api_process else None,
+            "process_exit_code": process_exit_code, "forced_kill": forced_kill,
+            "cleanup_error_class": cleanup_error_class,
+            "process_alive_before_stop": process_alive_before_stop,
+            "process_alive_after_soak": process_alive_before_stop,
+            "sessions_before_stop": before, "sessions_after_stop": after,
+            "diagnostics_before_start": diagnostics_before_soak,
+            "diagnostics_before_stop": diagnostics_before_stop,
+            "diagnostics_after_stop": diagnostics_after_stop,
+            "phase242_physical_connections_opened": max(0,
+                diagnostics_before_stop.get("connection_opens_by_process", {}).get("phase242_soak_api", 0)
+                - diagnostics_before_soak.get("connection_opens_by_process", {}).get("phase242_soak_api", 0)),
+            "phase242_sqlstate_53300_failures": sum(item.get("count", 0)
+                for item in diagnostics_before_stop.get("connection_failures", [])
+                if item.get("process_label") == "phase242_soak_api" and item.get("sqlstate") == "53300"),
+            "release_verified": release_verified}
+        if not active_exception and not release_verified:
+            raise AssertionError("Phase 2.4.2 API subprocess or runtime DB sessions remained after test-local cleanup: "
+                f"{ctx['phase242_lifecycle']}")
 
     class Recorder:
         def __init__(self):
@@ -1244,19 +1322,31 @@ def _mqtt_readonly_diagnostic_snapshot(path: Path):
         db.execute("PRAGMA query_only=ON")
         now = time.time()
         row = db.execute("""
+            WITH clock(t) AS (VALUES(?))
             SELECT count(*),
                    coalesce(sum(CASE WHEN lane='live' AND error_blocked=0 THEN 1 ELSE 0 END),0),
                    coalesce(sum(CASE WHEN lane='history' AND error_blocked=0 THEN 1 ELSE 0 END),0),
                    coalesce(sum(CASE WHEN error_blocked=1 THEN 1 ELSE 0 END),0),
-                   coalesce(sum(CASE WHEN lease_until>? THEN 1 ELSE 0 END),0),
+                   coalesce(sum(CASE WHEN lease_until>clock.t THEN 1 ELSE 0 END),0),
+                   coalesce(sum(CASE WHEN lane='live' AND error_blocked=0 AND retry_after<=clock.t
+                       AND (lease_owner IS NULL OR lease_until<=clock.t) THEN 1 ELSE 0 END),0),
+                   coalesce(sum(CASE WHEN error_blocked=0 AND retry_after<=clock.t
+                       AND (lease_owner IS NULL OR lease_until<=clock.t) THEN 1 ELSE 0 END),0),
+                   coalesce(sum(CASE WHEN retry_after>clock.t THEN 1 ELSE 0 END),0),
+                   coalesce(sum(CASE WHEN lane='live' AND lease_until>clock.t THEN 1 ELSE 0 END),0),
+                   count(DISTINCT CASE WHEN lease_until>clock.t THEN lease_owner END),
+                   coalesce(max(CASE WHEN lease_until>clock.t THEN lease_until-clock.t END),0),
                    min(created_at), max(created_at)
-            FROM outbound
+            FROM outbound, clock
         """, (now,)).fetchone()
         error_queue = int(db.execute("SELECT count(*) FROM error_queue").fetchone()[0])
         event_rows = db.execute("""
             SELECT event, count(*), count(DISTINCT message_id)
             FROM gateway_audit
-            WHERE event IN ('generated','http_request_started','http_response_received',
+            WHERE event IN ('source_read','generated','durable_enqueue_commit','eligible','claimed',
+                'lane_claimed_live','lane_claimed_history','mqtt_publish_started','mqtt_broker_puback',
+                'mqtt_database_commit_confirmed','mqtt_application_ack_received','valid_ack_received',
+                'sqlite_ack_commit_complete','http_request_started','http_response_received',
                 'acknowledged','duplicate_ack','retry','rejected')
             GROUP BY event
         """).fetchall()
@@ -1267,13 +1357,17 @@ def _mqtt_readonly_diagnostic_snapshot(path: Path):
     try:
         timestamps = [datetime.fromisoformat(value).replace(tzinfo=timezone.utc)
             if datetime.fromisoformat(value).tzinfo is None else datetime.fromisoformat(value).astimezone(timezone.utc)
-            for value in (row[5], row[6]) if value]
+            for value in (row[11], row[12]) if value]
         ages = [max(0.0, (datetime.now(timezone.utc) - stamp).total_seconds()) for stamp in timestamps]
     except (ValueError, TypeError):
         ages = []
     metrics = {"pending": int(row[0]), "live_pending": int(row[1]),
         "history_pending": int(row[2]), "blocked_pending": int(row[3]),
-        "in_flight": int(row[4]), "error_queue": error_queue,
+        "in_flight": int(row[4]), "live_claimable": int(row[5]),
+        "all_claimable": int(row[6]), "retry_deferred": int(row[7]),
+        "live_leased": int(row[8]), "active_lease_owner_count": int(row[9]),
+        "max_remaining_lease_seconds": round(float(row[10]), 3),
+        "error_queue": error_queue,
         "oldest_pending_age_seconds": round(max(ages), 2) if ages else 0.0,
         "newest_pending_age_seconds": round(min(ages), 2) if ages else 0.0}
     audit = {event: {"events": int(count), "unique_ids": int(unique_ids)}
@@ -1291,7 +1385,8 @@ def _gateway_log_summary(path: Path | None):
     except OSError:
         return {"available": False, "line_count": 0, "categories": {}}
     categories = {"gateway_start": [], "gateway_batch": [], "gateway_batch_failed": [],
-        "gateway_batch_retry": [], "gateway_sender_failed": [], "gateway_shutdown": []}
+        "gateway_batch_retry": [], "gateway_sender_failed": [], "gateway_shutdown": [],
+        "gateway_metrics": []}
     for line in lines:
         if "gateway_start " in line:
             match = re.search(r"transport=(http|mqtt).*poll_interval_s=([0-9.]+).*batch_size=([0-9]+).*concurrency=([0-9]+)", line)
@@ -1313,6 +1408,58 @@ def _gateway_log_summary(path: Path | None):
             match = re.search(r"queue_start=([0-9]+) queue_end=([0-9]+).*drain_timed_out=(True|False)", line)
             if match: categories["gateway_shutdown"].append({"queue_start": int(match.group(1)),
                 "queue_end": int(match.group(2)), "drain_timed_out": match.group(3) == "True"})
+        elif "gateway_metrics " in line:
+            try:
+                payload = json.loads(line.split("gateway_metrics ", 1)[1])
+                numeric_keys = ("opcua_connected", "poll_interval_seconds", "new_messages",
+                    "total_generated", "total_acknowledged", "live_pending", "history_pending",
+                    "pending", "in_flight", "blocked_pending", "error_queue", "oldest_pending_age_seconds",
+                    "newest_pending_age_seconds", "retry", "rejected", "timeouts", "opcua_read_errors",
+                    "opcua_reconnects", "acked_per_second", "new_per_second", "net_queue_delta")
+                stats = {key: payload.get(key) for key in numeric_keys
+                    if isinstance(payload.get(key), (bool, int, float)) or payload.get(key) is None}
+                delivery = payload.get("mqtt_delivery") if isinstance(payload.get("mqtt_delivery"), dict) else {}
+                delivery_keys = ("published", "broker_puback", "application_ack", "application_ack_duplicate",
+                    "application_ack_timeout",
+                    "publish_error", "inflight_max_observed", "send_calls", "busy_skips",
+                    "disconnected_skips", "empty_claims", "claimed_batches", "claimed_messages",
+                    "transport_ready", "network_loop_alive", "active_messages", "send_lock_busy",
+                    "max_inflight_configured", "puback_timeout_seconds", "application_ack_timeout_seconds",
+                    "lease_seconds")
+                mqtt_state = {key: delivery.get(key) for key in delivery_keys
+                    if isinstance(delivery.get(key), (bool, int, float)) or delivery.get(key) is None}
+                raw_network_error = delivery.get("network_error_category")
+                if isinstance(raw_network_error, str):
+                    raw_network_error = raw_network_error.split("@", 1)[0]
+                    allowed_network_errors = {"network_loop_error", "connect_timeout", "OSError",
+                        "ConnectionError", "ConnectionRefusedError", "TimeoutError", "RuntimeError",
+                        "ValueError", "gaierror", "SSLError"}
+                    mqtt_state["network_error_category"] = (raw_network_error
+                        if raw_network_error in allowed_network_errors else "other")
+                else:
+                    mqtt_state["network_error_category"] = None
+                for metric in ("transport_latency_ms", "application_ack_latency_ms"):
+                    value = delivery.get(metric)
+                    if isinstance(value, dict):
+                        mqtt_state[metric] = {key: value.get(key) for key in ("count", "p50", "p95", "max")}
+                scheduler = payload.get("mqtt_scheduler") if isinstance(payload.get("mqtt_scheduler"), dict) else {}
+                scheduler_keys = ("loop_iterations", "send_calls", "in_send_call", "last_send_duration_ms",
+                    "last_send_exception_class", "zero_ack_returns", "acknowledged_messages", "sender_task_count")
+                scheduler_state = {key: scheduler.get(key) for key in scheduler_keys
+                    if isinstance(scheduler.get(key), (bool, int, float)) or scheduler.get(key) is None}
+                raw_send_exception = scheduler.get("last_send_exception_class")
+                scheduler_state["last_send_exception_class"] = (raw_send_exception
+                    if raw_send_exception in {None, "RuntimeError", "ValueError", "OSError",
+                        "TimeoutError", "OperationalError", "ConnectionError"} else "other")
+                scheduler_state["sender_tasks"] = [{"name": task.get("name") if task.get("name") == "mqtt-sender" else "other",
+                    "done": task.get("done") is True, "cancelled": task.get("cancelled") is True,
+                    "exception_class": task.get("exception_class") if task.get("exception_class") in
+                        {None, "RuntimeError", "ValueError", "OSError", "TimeoutError", "OperationalError"} else "other"}
+                    for task in scheduler.get("sender_tasks", []) if isinstance(task, dict)][:8]
+                categories["gateway_metrics"].append({"stats": stats, "mqtt_delivery": mqtt_state,
+                    "mqtt_scheduler": scheduler_state})
+            except (ValueError, TypeError, KeyError):
+                pass
         elif "gateway_batch " in line:
             match = re.search(r"lane=(live|history) sent=([0-9]+) acked=([0-9]+).*retry=([0-9]+) rejected=([0-9]+)", line)
             if match: categories["gateway_batch"].append({"lane": match.group(1),
@@ -1322,14 +1469,39 @@ def _gateway_log_summary(path: Path | None):
         "categories": {key: values[-100:] for key, values in categories.items()}}
 
 
+def _gateway_shutdown_snapshot(path: Path | None):
+    if path is None or not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    allowed = ("shutdown_reason", "shutdown_duration_seconds", "queue_drain_duration_seconds",
+        "queue_start", "queue_end", "in_flight_end", "error_queue_end", "blocked_end",
+        "sender_retry_count", "sender_timeouts", "sender_rejected", "sender_acknowledged",
+        "sender_inserted", "sender_idempotent_duplicates", "drain_timed_out")
+    result = {key: raw.get(key) for key in allowed
+        if isinstance(raw.get(key), (bool, int, float, str)) or raw.get(key) is None}
+    metrics = raw.get("mqtt_transport_metrics")
+    if isinstance(metrics, dict):
+        result["mqtt_transport_metrics"] = {key: metrics.get(key) for key in (
+            "published", "broker_puback", "application_ack", "application_ack_timeout",
+            "publish_error", "inflight_max_observed", "send_calls", "busy_skips",
+            "disconnected_skips", "empty_claims", "claimed_batches", "claimed_messages",
+            "transport_ready", "network_loop_alive", "active_messages", "send_lock_busy")}
+    return result
+
+
 def _runtime_db_diagnostic_snapshot(path: Path):
     if not path.is_file():
-        return {"available": False, "event_counts": {}, "connection_failures": []}
+        return {"available": False, "event_counts": {}, "connection_opens_by_process": {},
+            "connection_failures": []}
     try:
         lines = path.read_bytes()[-256 * 1024:].decode("utf-8", errors="replace").splitlines()
     except OSError:
-        return {"available": False, "event_counts": {}, "connection_failures": []}
-    event_counts, failures = {}, []
+        return {"available": False, "event_counts": {}, "connection_opens_by_process": {},
+            "connection_failures": []}
+    event_counts, failures, connection_opens_by_process = {}, [], {}
     allow_events = {"database_connection_failure", "database_connection_opened",
         "database_connection_invalidated", "database_stage_timing", "database_pool_summary",
         "gateway_authorization"}
@@ -1342,18 +1514,25 @@ def _runtime_db_diagnostic_snapshot(path: Path):
         if name not in allow_events:
             continue
         event_counts[name] = event_counts.get(name, 0) + 1
+        process_label = item.get("process_label")
+        process_label = process_label if process_label in {"cloud_api", "cloud_preflight",
+            "phase231_benchmark", "opcua_e2e", "phase242_soak_api"} else "other"
+        if name == "database_connection_opened":
+            connection_opens_by_process[process_label] = connection_opens_by_process.get(process_label, 0) + 1
         if name == "database_connection_failure":
             failures.append({key: item.get(key) for key in (
                 "failure_stage", "error_category", "sqlstate", "failure_subtype",
-                "exception_class", "driver_exception_class", "connection_invalidated", "retryable")})
+                "exception_class", "driver_exception_class", "connection_invalidated", "retryable")}
+                | {"process_label": process_label})
     failure_counts = {}
     for item in failures:
         key = (item.get("failure_stage"), item.get("error_category"), item.get("sqlstate"),
-               item.get("failure_subtype"))
+               item.get("failure_subtype"), item.get("process_label"))
         failure_counts[key] = failure_counts.get(key, 0) + 1
     return {"available": True, "event_counts": event_counts,
+        "connection_opens_by_process": connection_opens_by_process,
         "connection_failures": [{"failure_stage": key[0], "error_category": key[1],
-            "sqlstate": key[2], "failure_subtype": key[3], "count": count}
+            "sqlstate": key[2], "failure_subtype": key[3], "process_label": key[4], "count": count}
             for key, count in sorted(failure_counts.items())],
         "recent_connection_failures": failures[-50:]}
 
@@ -1373,7 +1552,12 @@ def _runtime_role_session_snapshot(ctx):
         sessions = []
         for row in rows:
             app_name = row["application_name"] if isinstance(row["application_name"], str) else ""
-            component = "shared_api_pool" if app_name == ctx.get("app_name") else "other_or_unmatched"
+            if app_name == ctx.get("app_name"):
+                component = "fixture_api_pool"
+            elif app_name == ctx.get("phase242_app_name"):
+                component = "phase242_soak_subprocess_pool"
+            else:
+                component = "other_or_unmatched"
             sessions.append({"backend_pid": int(row["pid"]), "component": component,
                 "state": row["state"] if row["state"] in {"active", "idle", "idle in transaction", "idle in transaction (aborted)"} else "other",
                 "wait_event_type": row["wait_event_type"] if row["wait_event_type"] in {"Client", "IO", "Lock", "LWLock", "Timeout", "Activity", "IPC", "Extension", None} else "other",
@@ -1420,6 +1604,7 @@ def _runtime_pool_snapshot(ctx):
         "currently_checked_out_backend_pids": active_pids,
         "opened_backend_pids": opened_pids,
         "role_sessions": _runtime_role_session_snapshot(ctx),
+        "phase242_lifecycle": dict(ctx.get("phase242_lifecycle") or {}),
         "sqlalchemy_diagnostics": database_diagnostics.pool_snapshot(pool,
             pool_size=3, max_overflow=0, pool_timeout=20, connect_timeout=5),
         "sanitized_database_events": _runtime_db_diagnostic_snapshot(ctx["diagnostics_file"])}
@@ -1600,6 +1785,23 @@ def _http_comparator_diagnostic(*, ctx, sqlite_path: Path, manifest_path: Path,
             "opcua_simulator_stopped": False}}
 
 
+def _targeted_persisted_source_counts(ctx, source_ids):
+    if not source_ids or len(source_ids) > 5000:
+        return {"telemetry_ids": None, "receipt_ids": None}
+    from sqlalchemy import func, select
+    from backend.app.models import Telemetry, TelemetryIngestionReceipt
+    try:
+        with ctx["AdminSession"]() as db:
+            telemetry_count = db.scalar(select(func.count(func.distinct(Telemetry.message_id))).where(
+                Telemetry.message_id.in_(source_ids)))
+            receipt_count = db.scalar(select(func.count(func.distinct(TelemetryIngestionReceipt.message_id))).where(
+                TelemetryIngestionReceipt.message_id.in_(source_ids)))
+        return {"telemetry_ids": int(telemetry_count or 0), "receipt_ids": int(receipt_count or 0)}
+    except Exception as exc:
+        return {"telemetry_ids": None, "receipt_ids": None,
+            "query_error_class": type(exc).__name__}
+
+
 def _safe_http_comparator_diagnostic(**kwargs):
     try:
         return _http_comparator_diagnostic(**kwargs)
@@ -1714,6 +1916,21 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         snapshot = _runtime_pool_snapshot(ctx)
         snapshot["checkpoint"] = label
         snapshot["elapsed_monotonic_seconds"] = round(time.monotonic() - test_started_at, 3)
+        phase242_proc = ctx.get("phase242_api_process")
+        phase242_lifecycle = dict(ctx.get("phase242_lifecycle") or {})
+        if label == "before_mqtt_consumer_start" and phase242_lifecycle:
+            phase242_lifecycle["process_alive_at_mqtt_start"] = bool(
+                phase242_proc is not None and phase242_proc.poll() is None)
+            phase242_lifecycle["runtime_sessions_at_mqtt_start"] = {
+                "session_count": sum(item["component"] == "phase242_soak_subprocess_pool"
+                    for item in snapshot["role_sessions"].get("sessions", [])),
+                "backend_pids": [item["backend_pid"] for item in snapshot["role_sessions"].get("sessions", [])
+                    if item["component"] == "phase242_soak_subprocess_pool"]}
+            phase242_lifecycle["release_verified_before_mqtt_start"] = (
+                not phase242_lifecycle["process_alive_at_mqtt_start"]
+                and phase242_lifecycle["runtime_sessions_at_mqtt_start"]["session_count"] == 0)
+            ctx["phase242_lifecycle"].update(phase242_lifecycle)
+        snapshot["phase242_lifecycle"] = phase242_lifecycle
         if connection_checkpoints:
             baseline_failures = connection_checkpoints[0]["sqlalchemy_diagnostics"].get("connection_failures", [])
             current_failures = snapshot["sqlalchemy_diagnostics"].get("connection_failures", [])
@@ -1729,16 +1946,30 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
             current_db_failures = snapshot["sanitized_database_events"].get("connection_failures", [])
             def db_failure_map(items):
                 return {(item.get("failure_stage"), item.get("error_category"), item.get("sqlstate"),
-                    item.get("failure_subtype")): int(item.get("count", 0)) for item in items}
+                    item.get("failure_subtype"), item.get("process_label")): int(item.get("count", 0))
+                    for item in items}
             baseline_db_map, current_db_map = db_failure_map(baseline_db_failures), db_failure_map(current_db_failures)
             snapshot["postgres_failure_delta_since_consumer_baseline"] = [
                 {"failure_stage": key[0], "error_category": key[1], "sqlstate": key[2],
-                 "failure_subtype": key[3], "count": max(0, current_db_map.get(key, 0)-baseline_db_map.get(key, 0))}
+                 "failure_subtype": key[3], "process_label": key[4],
+                 "count": max(0, current_db_map.get(key, 0)-baseline_db_map.get(key, 0))}
                 for key in current_db_map if current_db_map.get(key, 0) > baseline_db_map.get(key, 0)]
+            baseline_opens = connection_checkpoints[0]["sanitized_database_events"].get(
+                "connection_opens_by_process", {})
+            current_opens = snapshot["sanitized_database_events"].get("connection_opens_by_process", {})
+            snapshot["physical_connection_open_delta_since_consumer_baseline"] = {
+                label: max(0, current_opens.get(label, 0)-baseline_opens.get(label, 0))
+                for label in set(baseline_opens) | set(current_opens)
+                if current_opens.get(label, 0) > baseline_opens.get(label, 0)}
         connection_checkpoints.append(snapshot)
         return snapshot
     test_started_at = time.monotonic()
-    connection_checkpoint("before_mqtt_consumer_start")
+    startup_connections = connection_checkpoint("before_mqtt_consumer_start")
+    phase242_lifecycle = ctx.get("phase242_lifecycle")
+    if phase242_lifecycle:
+        assert phase242_lifecycle.get("release_verified_before_mqtt_start") is True, {
+            "phase242_lifecycle": phase242_lifecycle,
+            "role_sessions": startup_connections["role_sessions"]}
     identity = (ctx["tenant_id"], ctx["factory_id"], ctx["gateway_id"])
     identity_key = "/".join(identity)
     ack_secret = os.environ["ERPSON_MQTT_ACK_SECRET"]
@@ -1861,7 +2092,7 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
     inflight_samples = []
     gateway_env = os.environ.copy()
     gateway_env.update({"PYTHONPATH": str(ROOT), "APP_ENV": "cloud_test", "PYTHONUNBUFFERED": "1",
-        "GATEWAY_LOG_LEVEL": "WARNING"})
+        "GATEWAY_LOG_LEVEL": "INFO"})
 
     def start_gateway(path=config_path, output_log=log_path):
         return subprocess.Popen([sys.executable, str(ROOT / "gateway/core.py"), "--config", str(path)],
@@ -2395,6 +2626,8 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
                     queue_path = sqlite_path if sqlite_path.is_file() else None
                     queue_state = _mqtt_readonly_diagnostic_snapshot(queue_path) if queue_path else None
                     audit_counts = (queue_state or {}).get("audit", {})
+                    source_ids = read_source_ids() if "read_source_ids" in locals() else set()
+                    persisted_counts = _targeted_persisted_source_counts(ctx, source_ids)
                     connection_snapshot = connection_checkpoint("test_failure")
                     phase251_diagnostic = {"schema_version": 1, "tested_commit": os.getenv("GITHUB_SHA"),
                         "scenario_reached": current_stage, "scenario_status": dict(scenario_status),
@@ -2404,7 +2637,8 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
                         "workload_counts": {"durable_generated_ids": audit_counts.get("generated", {}).get("unique_ids"),
                             "attempted_ids": audit_counts.get("mqtt_publish_started", {}).get("unique_ids"),
                             "acknowledged_ids": audit_counts.get("acknowledged", {}).get("unique_ids"),
-                            "persisted_telemetry_ids": None, "persisted_receipt_ids": None},
+                            "persisted_telemetry_ids": persisted_counts["telemetry_ids"],
+                            "persisted_receipt_ids": persisted_counts["receipt_ids"]},
                         "consumer": {"connected": consumer.connected.is_set(),
                             "queue_size": consumer._queue.qsize(),
                             "unfinished_tasks": consumer._queue.unfinished_tasks,
@@ -2413,6 +2647,7 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
                         "gateway_process": {"pid": proc.pid if proc else None,
                             "exit_status": proc.poll() if proc else None},
                         "gateway_log_summary": _gateway_log_summary(log_path),
+                        "gateway_shutdown_status": _gateway_shutdown_snapshot(status_path),
                         "cleanup": {"gateway_terminated": False, "consumer_closed": False,
                             "opcua_simulator_stopped": False}}
             _try_write_phase251_diagnostics(phase251_diagnostic)

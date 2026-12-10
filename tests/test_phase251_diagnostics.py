@@ -4,6 +4,7 @@ import json
 from tests.integration.test_gateway_cloud_backlog import (
     _gateway_log_summary,
     _mqtt_readonly_diagnostic_snapshot,
+    _runtime_db_diagnostic_snapshot,
     _write_phase251_diagnostics,
 )
 
@@ -41,11 +42,11 @@ def test_mqtt_diagnostic_snapshot_uses_readonly_aggregate_and_closes_connection(
         db.execute("PRAGMA foreign_keys=ON")
         db.executescript("""
             CREATE TABLE outbound(message_id TEXT, lane TEXT, error_blocked INTEGER,
-                lease_until REAL, created_at TEXT);
+                lease_until REAL, created_at TEXT, retry_after REAL, lease_owner TEXT);
             CREATE TABLE error_queue(id INTEGER PRIMARY KEY);
             CREATE TABLE gateway_audit(event TEXT, message_id TEXT);
-            INSERT INTO outbound VALUES('one','live',0,0,'2026-12-05T00:00:00+00:00');
-            INSERT INTO outbound VALUES('two','history',1,9999999999,'2026-12-05T00:00:01+00:00');
+            INSERT INTO outbound VALUES('one','live',0,0,'2026-12-05T00:00:00+00:00',0,NULL);
+            INSERT INTO outbound VALUES('two','history',1,9999999999,'2026-12-05T00:00:01+00:00',0,'owner-two');
             INSERT INTO gateway_audit VALUES('generated','one');
             INSERT INTO gateway_audit VALUES('http_request_started','one');
             INSERT INTO gateway_audit VALUES('acknowledged','one');
@@ -57,11 +58,62 @@ def test_mqtt_diagnostic_snapshot_uses_readonly_aggregate_and_closes_connection(
     assert snapshot["metrics"]["live_pending"] == 1
     assert snapshot["metrics"]["blocked_pending"] == 1
     assert snapshot["metrics"]["in_flight"] == 1
+    assert snapshot["metrics"]["live_claimable"] == 1
+    assert snapshot["metrics"]["all_claimable"] == 1
+    assert snapshot["metrics"]["retry_deferred"] == 0
+    assert snapshot["metrics"]["live_leased"] == 0
+    assert snapshot["metrics"]["active_lease_owner_count"] == 1
+    assert snapshot["metrics"]["max_remaining_lease_seconds"] > 0
     assert snapshot["audit"]["generated"]["unique_ids"] == 1
     assert snapshot["audit"]["http_request_started"]["events"] == 1
     assert snapshot["audit"]["acknowledged"]["unique_ids"] == 1
     with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
         assert db.execute("SELECT count(*) FROM outbound").fetchone()[0] == 2
+
+
+def test_runtime_db_snapshot_attributes_pool_opens_and_connection_limit_failures(tmp_path):
+    path = tmp_path / "runtime-db.jsonl"
+    events = [
+        {"event": "database_connection_opened", "failure_stage": "pool_connect",
+         "process_label": "phase242_soak_api", "duration_ms": 12.0},
+        {"event": "database_connection_failure", "failure_stage": "pool_connect",
+         "error_category": "postgres_connection_limit", "sqlstate": "53300",
+         "failure_subtype": "postgres_connection_limit", "process_label": "phase242_soak_api",
+         "exception_class": "TooManyConnections", "raw": "secret"},
+    ]
+    path.write_text("".join(json.dumps(item) + "\n" for item in events), encoding="utf-8")
+
+    snapshot = _runtime_db_diagnostic_snapshot(path)
+    assert snapshot["connection_opens_by_process"]["phase242_soak_api"] == 1
+    assert snapshot["connection_failures"] == [{"failure_stage": "pool_connect",
+        "error_category": "postgres_connection_limit", "sqlstate": "53300",
+        "failure_subtype": "postgres_connection_limit", "process_label": "phase242_soak_api",
+        "count": 1}]
+    assert "secret" not in json.dumps(snapshot)
+
+
+def test_gateway_log_summary_sanitizes_mqtt_sender_metrics(tmp_path):
+    log = tmp_path / "gateway.log"
+    log.write_text("gateway_metrics " + json.dumps({
+        "pending": 969, "in_flight": 0, "unknown_token": "do-not-copy",
+        "mqtt_delivery": {"application_ack": 60, "claimed_messages": 60,
+            "transport_ready": True, "network_error_category": "OSError@send_packet:17",
+            "secret": "password-value"},
+        "mqtt_scheduler": {"loop_iterations": 12, "zero_ack_returns": 1,
+            "last_send_exception_class": "RuntimeError", "sender_tasks": [
+                {"name": "mqtt-sender", "done": False, "cancelled": False,
+                 "exception_class": None, "secret": "do-not-copy"}]}}) + "\n", encoding="utf-8")
+
+    summary = _gateway_log_summary(log)
+    metrics = summary["categories"]["gateway_metrics"][0]
+    assert metrics["stats"]["pending"] == 969
+    assert metrics["mqtt_delivery"]["application_ack"] == 60
+    assert metrics["mqtt_delivery"]["network_error_category"] == "OSError"
+    assert metrics["mqtt_scheduler"]["last_send_exception_class"] == "RuntimeError"
+    assert metrics["mqtt_scheduler"]["sender_tasks"] == [{"name": "mqtt-sender",
+        "done": False, "cancelled": False, "exception_class": None}]
+    assert "do-not-copy" not in json.dumps(summary)
+    assert "password-value" not in json.dumps(summary)
 
 
 def test_gateway_log_summary_returns_allowlisted_categories_only(tmp_path):

@@ -349,6 +349,8 @@ class MqttDelivery:
         self.metrics = {"published": 0, "broker_puback": 0, "application_ack": 0,
                         "application_ack_duplicate": 0, "application_ack_timeout": 0,
                         "publish_error": 0, "inflight_max_observed": 0,
+                        "send_calls": 0, "busy_skips": 0, "disconnected_skips": 0,
+                        "empty_claims": 0, "claimed_batches": 0, "claimed_messages": 0,
                         "transport_latency_ms": [], "application_ack_latency_ms": []}
         self.client.on_connect = self._on_connect
         self.client.on_subscribe = self._on_subscribe
@@ -382,6 +384,19 @@ class MqttDelivery:
             "application_ack_timeout": self.metrics["application_ack_timeout"],
             "publish_error": self.metrics["publish_error"],
             "inflight_max_observed": self.metrics["inflight_max_observed"],
+            "send_calls": self.metrics["send_calls"], "busy_skips": self.metrics["busy_skips"],
+            "disconnected_skips": self.metrics["disconnected_skips"],
+            "empty_claims": self.metrics["empty_claims"],
+            "claimed_batches": self.metrics["claimed_batches"],
+            "claimed_messages": self.metrics["claimed_messages"],
+            "transport_ready": self._connected.is_set(),
+            "network_loop_alive": bool(self.network.thread and self.network.thread.is_alive()),
+            "network_error_category": self.network.last_error_category,
+            "active_messages": len(self._active), "send_lock_busy": self._send_lock.locked(),
+            "max_inflight_configured": self.max_inflight,
+            "puback_timeout_seconds": self.puback_timeout,
+            "application_ack_timeout_seconds": self.app_ack_timeout,
+            "lease_seconds": self.lease_seconds,
             "transport_latency_ms": {"count": len(self.metrics["transport_latency_ms"]),
                 "p50": self._percentile(self.metrics["transport_latency_ms"], .5),
                 "p95": self._percentile(self.metrics["transport_latency_ms"], .95),
@@ -452,7 +467,9 @@ class MqttDelivery:
 
     def send_lane_once(self, lane: str = "live", worker_id: str | None = None) -> int:
         # The shared cap is across all scheduler lanes and callers, not per invocation.
+        self.metrics["send_calls"] += 1
         if not self._send_lock.acquire(blocking=False):
+            self.metrics["busy_skips"] += 1
             return 0
         try:
             return self._send_batch_once(lane, worker_id)
@@ -462,12 +479,16 @@ class MqttDelivery:
     def _send_batch_once(self, lane: str = "live", worker_id: str | None = None) -> int:
         del lane  # MQTT fairly drains both existing SQLite scheduling lanes.
         if not self._connected.is_set():
+            self.metrics["disconnected_skips"] += 1
             return 0
         from mqtt_protocol import telemetry_envelope
         owner = worker_id or f"mqtt-{os.getpid()}-{uuid.uuid4().hex[:12]}"
         batch = self._claim_fair(owner)
         if not batch:
+            self.metrics["empty_claims"] += 1
             return 0
+        self.metrics["claimed_batches"] += 1
+        self.metrics["claimed_messages"] += len(batch)
         batch_id = str(uuid.uuid4())
         now = time.monotonic()
         with self._condition:
@@ -978,6 +999,9 @@ def run_http_gateway(config_path: str) -> None:
         import signal
         stop_event=asyncio.Event();collector_stopped=asyncio.Event()
         sender_tasks=[];background_tasks=[];heartbeat_task=None;report_task=None
+        mqtt_scheduler={"loop_iterations":0,"send_calls":0,"in_send_call":False,
+            "last_send_duration_ms":None,"last_send_exception_class":None,
+            "zero_ack_returns":0,"acknowledged_messages":0}
         shutdown_reason={"value":"normal_exit"};shutdown_started={"at":None}
         drain_timeout=float(config.get("shutdown_drain_timeout_seconds",20))
         collector_timeout=float(config.get("shutdown_collector_timeout_seconds",12))
@@ -1039,13 +1063,46 @@ def run_http_gateway(config_path: str) -> None:
                 await sleep_or_stop(interval)
                 if not stop_event.is_set():
                     snapshot=stats.snapshot(store,float(config.get("poll_interval_seconds",2)),bool(stats.opcua_connected))
+                    if transport=="mqtt":
+                        task_health=[]
+                        for task in sender_tasks:
+                            error_class=None
+                            if task.done() and not task.cancelled():
+                                try:
+                                    error=task.exception()
+                                    error_class=type(error).__name__ if error is not None else None
+                                except Exception as exc:
+                                    error_class=type(exc).__name__
+                            task_health.append({"name":task.get_name(),"done":task.done(),
+                                "cancelled":task.cancelled(),"exception_class":error_class})
+                        snapshot["mqtt_delivery"]=delivery.metrics_snapshot()
+                        snapshot["mqtt_scheduler"]={**mqtt_scheduler,
+                            "sender_tasks":task_health,
+                            "sender_task_count":len(sender_tasks)}
                     logging.info("gateway_metrics %s",json.dumps(snapshot,sort_keys=True,separators=(",",":")))
         async def mqtt_sender():
             while True:
                 if stop_event.is_set() and collector_stopped.is_set():
                     if store.count()==0 or time.monotonic()>=drain_deadline["at"]:return
-                acknowledged=await asyncio.to_thread(delivery.send_lane_once)
-                if acknowledged:logging.info("mqtt_application_ack_committed count=%d queue=%s",acknowledged,store.metrics())
+                mqtt_scheduler["loop_iterations"]+=1
+                mqtt_scheduler["send_calls"]+=1
+                started=time.monotonic()
+                mqtt_scheduler["in_send_call"]=True
+                try:
+                    acknowledged=await asyncio.to_thread(delivery.send_lane_once)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    mqtt_scheduler["last_send_exception_class"]=type(exc).__name__
+                    raise
+                finally:
+                    mqtt_scheduler["in_send_call"]=False
+                    mqtt_scheduler["last_send_duration_ms"]=round((time.monotonic()-started)*1000,3)
+                if acknowledged:
+                    mqtt_scheduler["acknowledged_messages"]+=int(acknowledged)
+                    logging.info("mqtt_application_ack_committed count=%d queue=%s",acknowledged,store.metrics())
+                else:
+                    mqtt_scheduler["zero_ack_returns"]+=1
                 if stop_event.is_set():await asyncio.sleep(.25)
                 else:await sleep_or_stop(float(config.get("flush_interval_seconds",.25)))
         drain_deadline={"at":float("inf")}
