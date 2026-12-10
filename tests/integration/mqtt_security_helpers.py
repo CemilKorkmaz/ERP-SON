@@ -18,7 +18,11 @@ def _connect(host, port, ca_file, username, password, *, client_id, protocol=mqt
         connect_reason=int(getattr(reason, "value", reason))), connected.set())
     client.on_disconnect = lambda _c, _u, _flags, reason, _p: result["disconnect_reason_codes"].append(
         int(getattr(reason, "value", reason)))
-    client.connect(host, port, keepalive=10, clean_start=True)
+    if protocol == mqtt.MQTTv5:
+        client.connect(host, port, keepalive=10, clean_start=True)
+    else:
+        # MQTT 3.1.1 clean-session is configured on Client; Paho rejects v5 clean_start here.
+        client.connect(host, port, keepalive=10)
     client.loop_start()
     connected.wait(4)
     return client, result
