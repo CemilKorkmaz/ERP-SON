@@ -1366,7 +1366,7 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
     config = {"tenant_id": identity[0], "factory_id": identity[1], "gateway_id": identity[2],
         "source": "simulation", "transport": "mqtt", "mqtt_host": host, "mqtt_port": port,
         "mqtt_username": user, "mqtt_password": password, "mqtt_tls_ca_file": ca_file,
-        "ack_secret": ack_secret, "mqtt_max_inflight": 8, "mqtt_max_queued": 16,
+        "ack_secret": ack_secret, "mqtt_max_inflight": 32, "mqtt_max_queued": 64,
         "mqtt_puback_timeout_seconds": 1.0, "mqtt_application_ack_timeout_seconds": 2.0,
         "mqtt_lease_seconds": 8.0, "mqtt_reconnect_min_seconds": .1,
         "mqtt_reconnect_max_seconds": 2.0, "mqtt_session_expiry_seconds": 3600,
@@ -1452,8 +1452,16 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
             lambda: (lambda m: m["pending"] == 0 and m["in_flight"] == 0)(
                 _mqtt_queue_state(sqlite_path)["metrics"]), 60)
         if not steady_queue_drained:
+            current_state = _mqtt_queue_state(sqlite_path)
+            audit_rows = _mqtt_audit_rows(sqlite_path)
+            watched_events = ("mqtt_publish_started", "mqtt_broker_puback",
+                "mqtt_application_ack_received", "sqlite_ack_commit_complete", "retry")
+            event_counts = {name: sum(1 for row in audit_rows if row[0] == name)
+                for name in watched_events}
             raise AssertionError("MQTT steady-state outbox did not drain before fault injection within 60 seconds: "
-                f"queue={_mqtt_queue_state(sqlite_path)['metrics']}, consumer={consumer.metrics}")
+                f"queue={current_state['metrics']}, consumer={consumer.metrics}, "
+                f"acked={len(current_state['audit']['acknowledged_ids'])}, "
+                f"retries={current_state['audit']['retry_count']}, gateway_events={event_counts}")
         proc.terminate(); proc.wait(timeout=25); proc=None
         control["pause_persist"] = True
         proc = start_gateway()
