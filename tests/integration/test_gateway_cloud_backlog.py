@@ -2411,9 +2411,12 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         inflight_samples.append(e_state["metrics"]["in_flight"])
         e_commit_without_app_ack_pending = e_id in e_state["ids"]
         assert e_commit_without_app_ack_pending
-        assert _wait_until(lambda: event_count("mqtt_publish_started", e_id) >= 2
-            and _control_fault_hold_count(control, control_lock, "ack") >= 2, 12), \
-            "withheld application ACK did not hold the target across same-ID retransmission"
+        # The ACK hook intentionally blocks the single consumer worker. The retry is
+        # proven at the Gateway publish boundary; requiring the hook to run twice before
+        # release would deadlock behind that same held worker.
+        assert _wait_until(lambda: event_count("mqtt_publish_started", e_id) >= 2, 12), \
+            "Gateway did not republish the same target ID while its application ACK was withheld"
+        assert _control_fault_hold_count(control, control_lock, "ack") == 1
         assert e_id in _mqtt_queue_state(sqlite_path)["ids"]
         assert event_count("valid_ack_received", e_id) == 0
         assert event_count("sqlite_ack_commit_complete", e_id) == 0
