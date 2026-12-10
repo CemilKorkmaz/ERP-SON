@@ -21,7 +21,8 @@ def evaluate_mqtt_acceptance(report: dict[str, Any]) -> list[str]:
         failures.append("mqtt_queue_not_drained")
     if report.get("sqlite_integrity") != "ok":
         failures.append("mqtt_sqlite_integrity_failed")
-    for flag in ("outage_sampling_continued", "broker_restart_reconnected", "broker_session_loss_recovered",
+    for flag in ("outage_sampling_continued", "broker_restart_reconnected",
+                 "sender_operational_after_recoverable_failure", "broker_session_loss_recovered",
                  "same_file_gateway_restart_recovered",
                  "puback_without_commit_kept_sqlite_pending", "commit_without_application_ack_kept_sqlite_pending",
                  "same_id_retry_after_withheld_ack", "delete_only_after_valid_application_ack",

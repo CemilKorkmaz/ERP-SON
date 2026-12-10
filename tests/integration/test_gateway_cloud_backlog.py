@@ -1521,17 +1521,53 @@ def _mqtt_readonly_diagnostic_snapshot(path: Path):
     return {"metrics": metrics, "audit": audit}
 
 
-def _gateway_log_summary(path: Path | None):
+def _sanitize_sender_failure(value):
+    if not isinstance(value, dict):
+        return None
+    class_re = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,79}$")
+    function_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,79}$")
+    result = {}
+    for key in ("component", "operation", "stage"):
+        item = value.get(key)
+        if isinstance(item, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,80}", item):
+            result[key] = item
+    for key in ("exception_class", "source_exception_class", "primary_exception_class",
+                "recovery_exception_class", "sqlite_error_name"):
+        item = value.get(key)
+        if isinstance(item, str) and class_re.fullmatch(item):
+            result[key] = item
+    function = value.get("source_function")
+    if isinstance(function, str) and function_re.fullmatch(function):
+        result["source_function"] = function
+    for key in ("source_line", "paho_return_code", "sqlite_error_code", "sender_loop_iterations",
+                "last_successful_send_calls", "last_successful_ack_count", "consecutive_failures"):
+        item = value.get(key)
+        if type(item) is int and 0 <= item <= 2**31 - 1:
+            result[key] = item
+    age = value.get("seconds_since_last_success")
+    if isinstance(age, (int, float)) and 0 <= age <= 1e9:
+        result["seconds_since_last_success"] = round(float(age), 3)
+    for key in ("primary", "recoverable", "fatal"):
+        if type(value.get(key)) is bool:
+            result[key] = value[key]
+    symbol = value.get("paho_return_symbol")
+    if isinstance(symbol, str) and re.fullmatch(r"[A-Z_]{1,32}", symbol):
+        result["paho_return_symbol"] = symbol
+    return result or None
+
+
+def _gateway_log_summary(path: Path | None, start_offset: int = 0):
     if path is None or not path.is_file():
         return {"available": False, "line_count": 0, "categories": {}}
     try:
-        data = path.read_bytes()[-512 * 1024:]
+        data = path.read_bytes()[max(0, int(start_offset)):][-512 * 1024:]
         lines = data.decode("utf-8", errors="replace").splitlines()
     except OSError:
         return {"available": False, "line_count": 0, "categories": {}}
     categories = {"gateway_start": [], "gateway_batch": [], "gateway_batch_failed": [],
-        "gateway_batch_retry": [], "gateway_sender_failed": [], "gateway_shutdown": [],
-        "gateway_metrics": []}
+        "gateway_batch_retry": [], "gateway_sender_failed": [],
+        "gateway_sender_recoverable_failure": [], "gateway_mqtt_failure": [],
+        "gateway_shutdown": [], "gateway_metrics": []}
     for line in lines:
         if "gateway_start " in line:
             match = re.search(r"transport=(http|mqtt).*poll_interval_s=([0-9.]+).*batch_size=([0-9]+).*concurrency=([0-9]+)", line)
@@ -1547,8 +1583,23 @@ def _gateway_log_summary(path: Path | None):
             if match: categories["gateway_batch_retry"].append({"lane": match.group(1),
                 "category": match.group(2), "batch_size": int(match.group(3))})
         elif "gateway_sender_failed " in line:
-            match = re.search(r"lane=(live|history) category=([A-Za-z0-9_]+)", line)
-            if match: categories["gateway_sender_failed"].append({"lane": match.group(1), "category": match.group(2)})
+            raw = line.split("gateway_sender_failed ", 1)[1]
+            try: parsed = _sanitize_sender_failure(json.loads(raw))
+            except (json.JSONDecodeError, TypeError): parsed = None
+            if parsed: categories["gateway_sender_failed"].append(parsed)
+            else:
+                match = re.search(r"lane=(live|history) category=([A-Za-z0-9_]+)", line)
+                if match: categories["gateway_sender_failed"].append({"lane": match.group(1), "category": match.group(2)})
+        elif "gateway_sender_recoverable_failure " in line:
+            raw = line.split("gateway_sender_recoverable_failure ", 1)[1]
+            try: parsed = _sanitize_sender_failure(json.loads(raw))
+            except (json.JSONDecodeError, TypeError): parsed = None
+            if parsed: categories["gateway_sender_recoverable_failure"].append(parsed)
+        elif "gateway_mqtt_failure " in line:
+            raw = line.split("gateway_mqtt_failure ", 1)[1]
+            try: parsed = _sanitize_sender_failure(json.loads(raw))
+            except (json.JSONDecodeError, TypeError): parsed = None
+            if parsed: categories["gateway_mqtt_failure"].append(parsed)
         elif "gateway_shutdown " in line:
             match = re.search(r"queue_start=([0-9]+) queue_end=([0-9]+).*drain_timed_out=(True|False)", line)
             if match: categories["gateway_shutdown"].append({"queue_start": int(match.group(1)),
@@ -1573,6 +1624,7 @@ def _gateway_log_summary(path: Path | None):
                     "lease_seconds")
                 mqtt_state = {key: delivery.get(key) for key in delivery_keys
                     if isinstance(delivery.get(key), (bool, int, float)) or delivery.get(key) is None}
+                mqtt_state["last_failure"] = _sanitize_sender_failure(delivery.get("last_failure"))
                 raw_network_error = delivery.get("network_error_category")
                 if isinstance(raw_network_error, str):
                     raw_network_error = raw_network_error.split("@", 1)[0]
@@ -1595,11 +1647,26 @@ def _gateway_log_summary(path: Path | None):
                 raw_send_exception = scheduler.get("last_send_exception_class")
                 scheduler_state["last_send_exception_class"] = (raw_send_exception
                     if raw_send_exception in {None, "RuntimeError", "ValueError", "OSError",
-                        "TimeoutError", "OperationalError", "ConnectionError"} else "other")
+                        "TimeoutError", "OperationalError", "ConnectionError", "MqttPublishFailure",
+                        "MqttRecoveryFailure", "KeyError", "UnboundLocalError"} else "other")
+                raw_lifecycle = scheduler.get("sender_lifecycle") if isinstance(scheduler.get("sender_lifecycle"), dict) else {}
+                lifecycle_keys = ("healthy", "successful_send_calls", "last_ack_count",
+                    "consecutive_recoverable_failures", "seconds_since_last_success",
+                    "last_exception_class", "fatal_exception_class")
+                lifecycle_state = {key: raw_lifecycle.get(key) for key in lifecycle_keys
+                    if isinstance(raw_lifecycle.get(key), (bool, int, float)) or raw_lifecycle.get(key) is None}
+                for key in ("last_exception_class", "fatal_exception_class"):
+                    raw_class = raw_lifecycle.get(key)
+                    if isinstance(raw_class, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,79}", raw_class):
+                        lifecycle_state[key] = raw_class
+                lifecycle_state["last_failure"] = _sanitize_sender_failure(raw_lifecycle.get("last_failure"))
+                scheduler_state["sender_lifecycle"] = lifecycle_state
                 scheduler_state["sender_tasks"] = [{"name": task.get("name") if task.get("name") == "mqtt-sender" else "other",
                     "done": task.get("done") is True, "cancelled": task.get("cancelled") is True,
                     "exception_class": task.get("exception_class") if task.get("exception_class") in
-                        {None, "RuntimeError", "ValueError", "OSError", "TimeoutError", "OperationalError"} else "other"}
+                        {None, "RuntimeError", "ValueError", "OSError", "TimeoutError", "OperationalError",
+                         "ConnectionError", "MqttPublishFailure", "MqttRecoveryFailure", "KeyError",
+                         "UnboundLocalError"} else "other"}
                     for task in scheduler.get("sender_tasks", []) if isinstance(task, dict)][:8]
                 categories["gateway_metrics"].append({"stats": stats, "mqtt_delivery": mqtt_state,
                     "mqtt_scheduler": scheduler_state})
@@ -1624,9 +1691,21 @@ def _gateway_shutdown_snapshot(path: Path | None):
     allowed = ("shutdown_reason", "shutdown_duration_seconds", "queue_drain_duration_seconds",
         "queue_start", "queue_end", "in_flight_end", "error_queue_end", "blocked_end",
         "sender_retry_count", "sender_timeouts", "sender_rejected", "sender_acknowledged",
-        "sender_inserted", "sender_idempotent_duplicates", "drain_timed_out")
+        "sender_inserted", "sender_idempotent_duplicates", "drain_timed_out",
+        "mqtt_sender_healthy", "mqtt_sender_fatal_exception_class")
     result = {key: raw.get(key) for key in allowed
         if isinstance(raw.get(key), (bool, int, float, str)) or raw.get(key) is None}
+    lifecycle = raw.get("mqtt_sender_lifecycle")
+    if isinstance(lifecycle, dict):
+        result["mqtt_sender_lifecycle"] = {key: lifecycle.get(key) for key in (
+            "healthy", "successful_send_calls", "last_ack_count", "consecutive_recoverable_failures",
+            "seconds_since_last_success")
+            if isinstance(lifecycle.get(key), (bool, int, float)) or lifecycle.get(key) is None}
+        for key in ("last_exception_class", "fatal_exception_class"):
+            value = lifecycle.get(key)
+            if isinstance(value, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,79}", value):
+                result["mqtt_sender_lifecycle"][key] = value
+        result["mqtt_sender_lifecycle"]["last_failure"] = _sanitize_sender_failure(lifecycle.get("last_failure"))
     metrics = raw.get("mqtt_transport_metrics")
     if isinstance(metrics, dict):
         result["mqtt_transport_metrics"] = {key: metrics.get(key) for key in (
@@ -2490,6 +2569,7 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         current_stage = "mqtt_offline_backlog_recovery"
         scenario_status["mqtt_broker_session_loss_reconnected"] = "passed"
         connection_checkpoint("before_same_file_gateway_restart")
+        mqtt_restart_log_offset = log_path.stat().st_size if log_path.is_file() else 0
         restart_started = time.monotonic()
         proc = start_gateway()
         # Read only the witness IDs at a low cadence; full queue/audit snapshots here repeatedly
@@ -2503,6 +2583,33 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
                 f"offline={len(offline_ids)}, acked={len(acked_offline)}, "
                 f"queue={current_state['metrics']}, consumer={consumer.metrics}, "
                 f"connected={consumer.connected.is_set()}, gateway_exit={proc.poll()}")
+        mqtt_restart_summary = _gateway_log_summary(log_path, mqtt_restart_log_offset)
+        restart_metric_samples = mqtt_restart_summary["categories"].get("gateway_metrics", [])
+        sender_progress_samples = []
+        for metric_sample in restart_metric_samples:
+            scheduler_sample = metric_sample.get("mqtt_scheduler", {})
+            lifecycle_sample = scheduler_sample.get("sender_lifecycle", {})
+            tasks = scheduler_sample.get("sender_tasks", [])
+            if (lifecycle_sample.get("healthy") is True
+                    and any(task.get("name") == "mqtt-sender" and not task.get("done")
+                        for task in tasks)
+                    and int(scheduler_sample.get("send_calls") or 0) > 0):
+                sender_progress_samples.append({"send_calls": scheduler_sample["send_calls"],
+                    "successful_send_calls": lifecycle_sample.get("successful_send_calls"),
+                    "acknowledged_messages": scheduler_sample.get("acknowledged_messages"),
+                    "publish_errors": metric_sample.get("mqtt_delivery", {}).get("publish_error")})
+        if sender_progress_samples:
+            mqtt_sender_recovery_evidence = sender_progress_samples[-1]
+        else:
+            restart_log_text = log_path.read_bytes()[mqtt_restart_log_offset:].decode("utf-8", errors="replace")
+            ack_commit_counts = [int(value) for value in re.findall(
+                r"mqtt_application_ack_committed count=([0-9]+)", restart_log_text)]
+            assert ack_commit_counts and proc.poll() is None, {
+                "restart_gateway_log_summary": mqtt_restart_summary,
+                "gateway_exit": proc.poll(), "ack_commit_log_count": len(ack_commit_counts)}
+            mqtt_sender_recovery_evidence = {"source": "mqtt_application_ack_committed",
+                "committed_ack_messages": sum(ack_commit_counts), "gateway_process_alive": True,
+                "publish_errors": None}
         backlog_recovery_seconds = time.monotonic()-restart_started
         scenario_status["mqtt_offline_backlog_recovery"] = "passed"
         connection_checkpoint("after_offline_backlog_recovery")
@@ -2767,6 +2874,8 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
             "queue_inflight_end":final_gateway_queue["metrics"]["in_flight"],
             "sqlite_integrity":integrity,"outage_sampling_continued":len(offline_sources)>=100,
             "broker_restart_reconnected":consumer.connected.is_set(),
+            "sender_operational_after_recoverable_failure":bool(mqtt_sender_recovery_evidence),
+            "sender_recovery_evidence":mqtt_sender_recovery_evidence,
             "broker_session_loss_recovered":offline_ids <= acked_ids,
             "same_file_gateway_restart_recovered":offline_ids <= acked_ids,
             "puback_without_commit_kept_sqlite_pending":d_puback_without_commit_pending,

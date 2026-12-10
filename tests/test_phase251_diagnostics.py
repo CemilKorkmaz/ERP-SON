@@ -145,6 +145,25 @@ def test_runtime_db_snapshot_attributes_pool_opens_and_connection_limit_failures
     assert "secret" not in json.dumps(snapshot)
 
 
+def test_gateway_log_summary_preserves_allowlisted_sender_exception_evidence(tmp_path):
+    log = tmp_path / "gateway.log"
+    log.write_text("""2026-12-05 ERROR gateway_sender_failed {"component":"gateway","operation":"send_lane_once","stage":"mqtt_publish","exception_class":"UnboundLocalError","source_function":"_send_batch_once","source_line":550,"primary":true,"fatal":true,"paho_return_code":15,"paho_return_symbol":"QUEUE_SIZE","payload":"never-copy-secret"}
+2026-12-05 ERROR gateway_mqtt_failure {"component":"gateway","operation":"send_batch","stage":"mqtt_publish","exception_class":"MqttPublishFailure","source_exception_class":"OSError","source_function":"_send_batch_once","source_line":500,"primary":true,"recoverable":true,"paho_return_code":15,"paho_return_symbol":"QUEUE_SIZE","password":"never-copy-this"}
+""", encoding="utf-8")
+
+    summary = _gateway_log_summary(log)
+    failed = summary["categories"]["gateway_sender_failed"][0]
+    assert failed["exception_class"] == "UnboundLocalError"
+    assert failed["source_function"] == "_send_batch_once"
+    assert failed["source_line"] == 550
+    assert failed["paho_return_symbol"] == "QUEUE_SIZE"
+    publish = summary["categories"]["gateway_mqtt_failure"][0]
+    assert publish["exception_class"] == "MqttPublishFailure"
+    assert publish["source_exception_class"] == "OSError"
+    assert publish["primary"] is True
+    assert "never-copy" not in json.dumps(summary)
+
+
 def test_gateway_log_summary_sanitizes_mqtt_sender_metrics(tmp_path):
     log = tmp_path / "gateway.log"
     log.write_text("gateway_metrics " + json.dumps({

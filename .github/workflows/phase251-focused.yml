@@ -71,7 +71,8 @@ jobs:
       - name: Run sequential Phase 2.4.2 then real MQTT, OPC UA, FastAPI, SQLite, and PostgreSQL integration
         shell: bash
         run: >-
-          pytest -q -s --tb=long
+          pytest -q tests/test_mqtt_sender_failures.py tests/test_phase251_diagnostics.py
+          && pytest -q -s --tb=long
           tests/integration/test_gateway_cloud_backlog.py::test_phase242_short_real_gateway_soak_on_disposable_postgres
           tests/integration/test_gateway_cloud_backlog.py::test_phase251_real_mqtt_postgres_transport_contract
       - name: Upload sanitized Phase 2.5.1 diagnostics

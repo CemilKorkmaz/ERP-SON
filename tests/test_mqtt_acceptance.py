@@ -14,6 +14,7 @@ def valid_report():
         "missing_ids": 0, "unknown_ids": 0, "duplicate_telemetry_rows": 0,
         "queue_pending_end": 0, "queue_inflight_end": 0, "sqlite_integrity": "ok",
         "outage_sampling_continued": True, "broker_restart_reconnected": True,
+        "sender_operational_after_recoverable_failure": True,
         "broker_session_loss_recovered": True,
         "same_file_gateway_restart_recovered": True, "puback_without_commit_kept_sqlite_pending": True,
         "commit_without_application_ack_kept_sqlite_pending": True, "same_id_retry_after_withheld_ack": True,
