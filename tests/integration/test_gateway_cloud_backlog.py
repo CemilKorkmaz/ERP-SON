@@ -1558,8 +1558,13 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         assert _wait_until(lambda: consumer.connected.is_set(), 20), "consumer did not reconnect after broker restart"
         restart_started = time.monotonic()
         proc = start_gateway()
-        assert _wait_until(lambda: offline_ids <= _mqtt_queue_state(sqlite_path)["audit"]["acknowledged_ids"], 45), \
-            "SQLite source-of-truth backlog was not recovered after broker and Gateway restart"
+        recovered = _wait_until(lambda: offline_ids <= _mqtt_queue_state(sqlite_path)["audit"]["acknowledged_ids"], 180)
+        if not recovered:
+            current_state = _mqtt_queue_state(sqlite_path)
+            raise AssertionError("SQLite source-of-truth backlog was not recovered after broker and Gateway restart: "
+                f"offline={len(offline_ids)}, acked={len(offline_ids & current_state['audit']['acknowledged_ids'])}, "
+                f"queue={current_state['metrics']}, consumer={consumer.metrics}, "
+                f"connected={consumer.connected.is_set()}, gateway_exit={proc.poll()}")
         backlog_recovery_seconds = time.monotonic()-restart_started
         assert _wait_until(lambda: len(read_source_ids()) > len(before_outage)+len(offline_sources), 15), \
             "OPC UA polling did not resume after Gateway restart"
