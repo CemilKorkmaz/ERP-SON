@@ -23,6 +23,9 @@ from sqlalchemy.orm import sessionmaker
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from api_fixture_lifecycle import (ApiFixtureLifecycleError, reset_fault_state, start_fixture_server,
+    stop_fixture_server, stop_subprocess, verify_fixture_readiness)
 
 
 class ApiFaultAndDelayASGI:
@@ -225,48 +228,57 @@ def real_api_postgres(tmp_path_factory):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = int(sock.getsockname()[1])
-    import uvicorn
-    server = uvicorn.Server(uvicorn.Config(state, host="127.0.0.1", port=port,
-                                           log_level="error", lifespan="off"))
-    server_thread = threading.Thread(target=server.run, daemon=True)
-    server_thread.start()
-    deadline = time.monotonic() + 15
-    import httpx
     api_url = f"http://127.0.0.1:{port}"
-    while time.monotonic() < deadline:
-        try:
-            response = httpx.get(api_url + "/ready", timeout=1)
-            if response.status_code == 200:
-                break
-        except Exception:
-            time.sleep(.05)
-    else:
-        raise AssertionError("disposable actual FastAPI app did not become ready")
     fixture_context = {"admin": admin, "admin_engine": admin_schema, "AdminSession": AdminSession,
         "runtime_engine": runtime_engine, "RuntimeSession": RuntimeSession,
         "runtime_pool_observation": pool_observation,
+        "runtime_pool_budget": {"pool_size": 3, "max_overflow": 0,
+            "role_connection_limit": 4, "reserved_connections": 1},
         "role": role, "schema": schema, "token": token, "app_name": app_name,
-        "api_url": api_url, "state": state, "server": server, "server_thread": server_thread,
+        "api_url": api_url, "api_host": "127.0.0.1", "api_port": port,
+        "state": state, "server": None, "server_thread": None,
         "registry": registry, "diagnostics_file": diagnostics_file,
         "main": main, "runtime_url": runtime_url,
         "machine_ids": tuple(MACHINES), "tenant_id": TENANT_A,
         "factory_id": FACTORY, "gateway_id": GATEWAY}
     try:
+        assert start_fixture_server(fixture_context, timeout=15) == 200
         yield fixture_context
     finally:
         soak_api = fixture_context.get("phase242_api_process")
-        if soak_api is not None and soak_api.poll() is None:
-            soak_api.terminate()
-            try: soak_api.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                soak_api.kill(); soak_api.wait(timeout=5)
-        server.should_exit = True
-        server_thread.join(timeout=10)
-        runtime_engine.dispose()
+        subprocess_cleanup = stop_subprocess(soak_api, terminate_timeout=10, kill_timeout=5)
+        fixture_context["phase242_api_process"] = None
+        fixture_stop_error = None
+        for _attempt in range(3):
+            try:
+                stop_fixture_server(fixture_context, timeout=10)
+                fixture_stop_error = None
+                break
+            except Exception as stop_exc:
+                fixture_stop_error = type(stop_exc).__name__
+                time.sleep(.1)
+        if fixture_stop_error is None:
+            runtime_engine.dispose()
         admin_schema.dispose()
-        with admin.begin() as connection:
-            connection.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-            connection.exec_driver_sql(f'DROP ROLE "{role}"')
+        lingering_phase242_sessions = None
+        phase242_app_name = fixture_context.get("phase242_app_name")
+        if phase242_app_name and subprocess_cleanup["process_stopped"]:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                try:
+                    lingering_phase242_sessions = _phase242_role_sessions(fixture_context, phase242_app_name)
+                    if lingering_phase242_sessions.get("session_count") == 0:
+                        break
+                except Exception:
+                    lingering_phase242_sessions = {"query_error_class": "session_check_failed"}
+                    break
+                time.sleep(.1)
+        subprocess_released = subprocess_cleanup["process_stopped"] and (
+            not phase242_app_name or (lingering_phase242_sessions or {}).get("session_count") == 0)
+        if subprocess_released and fixture_stop_error is None:
+            with admin.begin() as connection:
+                connection.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+                connection.exec_driver_sql(f'DROP ROLE "{role}"')
         admin.dispose()
         (main.engine, main.SessionLocal, main.APP_ENV, main.GATEWAY_TOKEN, main._test_db_rtt_ms,
          old_label, old_expected, old_application, old_registry, old_diagnostics) = old_values
@@ -277,6 +289,12 @@ def real_api_postgres(tmp_path_factory):
                            ("ERPSON_CLOUD_DIAGNOSTICS_FILE", old_diagnostics)):
             if value is None: os.environ.pop(key, None)
             else: os.environ[key] = value
+        if fixture_stop_error:
+            raise ApiFixtureLifecycleError("fixture_teardown", fixture_stop_error)
+        if not subprocess_released:
+            raise AssertionError("Phase 2.4.2 subprocess/session cleanup incomplete; schema retained: "
+                f"process_stopped={subprocess_cleanup['process_stopped']}, "
+                f"session_count={(lingering_phase242_sessions or {}).get('session_count')}")
 
 
 def _payload(message_id: str, machine_id: str, ctx, *, stamp=None) -> dict:
@@ -1218,8 +1236,7 @@ def test_phase242_short_real_gateway_soak_on_disposable_postgres(real_api_postgr
     # The fixture normally serves FastAPI in a thread for faster regressions. For the soak
     # resource profile, run the same real app in a distinct subprocess so API RSS/threads/Fds
     # are not conflated with pytest's process.
-    ctx["server"].should_exit = True
-    ctx["server_thread"].join(timeout=10)
+    stop_fixture_server(ctx, timeout=10)
     ctx["runtime_engine"].dispose()
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -1285,33 +1302,19 @@ uvicorn.run(main.app, host='127.0.0.1', port=int(os.environ['PHASE242_API_PORT']
         before = _phase242_role_sessions(ctx, phase242_app_name)
         diagnostics_before_stop = _runtime_db_diagnostic_snapshot(ctx["diagnostics_file"])
         process_alive_before_stop = bool(api_process and api_process.poll() is None)
-        process_exit_code = None
-        forced_kill = False
-        cleanup_error_class = None
-        if api_process is not None and api_process.poll() is None:
-            try:
-                api_process.terminate()
-                process_exit_code = api_process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                forced_kill = True
-                try:
-                    api_process.kill()
-                    process_exit_code = api_process.wait(timeout=5)
-                except Exception as cleanup_exc:
-                    cleanup_error_class = type(cleanup_exc).__name__
-            except Exception as cleanup_exc:
-                cleanup_error_class = type(cleanup_exc).__name__
-        elif api_process is not None:
-            process_exit_code = api_process.poll()
+        process_cleanup = stop_subprocess(api_process, terminate_timeout=10, kill_timeout=5)
+        process_exit_code = process_cleanup["exit_code"]
+        forced_kill = process_cleanup["forced_kill"]
+        cleanup_error_class = process_cleanup["cleanup_error_class"]
         after = _phase242_role_sessions(ctx, phase242_app_name)
         diagnostics_after_stop = _runtime_db_diagnostic_snapshot(ctx["diagnostics_file"])
         deadline = time.monotonic() + 10
         while after.get("session_count") not in (0, None) and time.monotonic() < deadline:
             time.sleep(.1)
             after = _phase242_role_sessions(ctx, phase242_app_name)
-        release_verified = (api_process is not None and api_process.poll() is not None
-            and after.get("session_count") == 0)
-        ctx["phase242_lifecycle"] = {"process_pid": api_process.pid if api_process else None,
+        process_stopped = api_process is None or api_process.poll() is not None
+        release_verified = process_stopped and after.get("session_count") == 0
+        lifecycle = {"process_pid": api_process.pid if api_process else None,
             "process_exit_code": process_exit_code, "forced_kill": forced_kill,
             "cleanup_error_class": cleanup_error_class,
             "process_alive_before_stop": process_alive_before_stop,
@@ -1326,10 +1329,27 @@ uvicorn.run(main.app, host='127.0.0.1', port=int(os.environ['PHASE242_API_PORT']
             "phase242_sqlstate_53300_failures": sum(item.get("count", 0)
                 for item in diagnostics_before_stop.get("connection_failures", [])
                 if item.get("process_label") == "phase242_soak_api" and item.get("sqlstate") == "53300"),
-            "release_verified": release_verified}
+            "release_verified": release_verified,
+            "fixture_server_restore_attempted": bool(release_verified),
+            "fixture_server_restored": False,
+            "fixture_restore_failure_stage": None,
+            "fixture_restore_transport_exception_class": None}
+        ctx["phase242_lifecycle"] = lifecycle
+        restore_error = None
+        if release_verified:
+            try:
+                lifecycle["fixture_server_ready_status"] = start_fixture_server(ctx, timeout=15)
+                lifecycle["fixture_server_restored"] = True
+            except ApiFixtureLifecycleError as restore_exc:
+                restore_error = restore_exc
+                lifecycle["fixture_restore_failure_stage"] = restore_exc.stage
+                lifecycle["fixture_restore_transport_exception_class"] = restore_exc.transport_exception_class
         if not active_exception and not release_verified:
-            raise AssertionError("Phase 2.4.2 API subprocess or runtime DB sessions remained after test-local cleanup: "
-                f"{ctx['phase242_lifecycle']}")
+            raise AssertionError("Phase 2.4.2 subprocess or DB sessions remained; fixture API restore withheld: "
+                f"{lifecycle}")
+        if not active_exception and restore_error is not None:
+            raise AssertionError("Phase 2.4.2 cleanup released the subprocess, but HTTP fixture restore failed: "
+                f"stage={restore_error.stage}, transport_exception_class={restore_error.transport_exception_class}")
 
     class Recorder:
         def __init__(self):
@@ -2004,6 +2024,7 @@ def _http_comparator_diagnostic(*, ctx, sqlite_path: Path, manifest_path: Path,
             "unfinished_tasks": consumer._queue.unfinished_tasks, "metrics": dict(consumer.metrics),
             "live_workers": sum(worker.is_alive() for worker in consumer._workers)},
         "runtime_connection_ownership": pool_snapshot,
+        "http_api_readiness": ctx.get("http_api_readiness"),
         "gateway_log_summary": gateway_log_summary,
         "cleanup": {"gateway_terminated": False, "consumer_closed": False,
             "opcua_simulator_stopped": False}}
@@ -2639,6 +2660,45 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         assert pre_http_connections["pool_checked_out"] == 0
         assert pre_http_connections["role_sessions"]["session_count"] <= 3, pre_http_connections
         scenario_status["mqtt_consumer_settlement_before_http"] = "passed"
+        reset_fault_state(ctx["state"])
+        assert not control["pause_persist"] and not control["pause_ack"]
+        assert control["persist_release"].is_set() and control["ack_release"].is_set()
+        mqtt_final_state = _mqtt_queue_state(sqlite_path)
+        mqtt_gateway_summary = _gateway_log_summary(log_path)
+        sender_failure_events = [item for category in ("gateway_sender_failed",
+            "gateway_sender_recoverable_failure", "gateway_mqtt_failure")
+            for item in mqtt_gateway_summary["categories"].get(category, [])]
+        mqtt_summary = {"queue_metrics": mqtt_final_state["metrics"],
+            "audit_events": {key: value.get("events", 0) for key, value in mqtt_final_state["audit"].items()},
+            "sender_failure_event_count": len(sender_failure_events),
+            "sender_exception_classes": sorted({item.get(key) for item in sender_failure_events
+                for key in ("exception_class", "source_exception_class", "primary_exception_class",
+                    "recovery_exception_class") if isinstance(item.get(key), str)}),
+            "paho_return_codes": sorted({item["paho_return_code"] for item in sender_failure_events
+                if type(item.get("paho_return_code")) is int}),
+            "paho_return_symbols": sorted({item["paho_return_symbol"] for item in sender_failure_events
+                if isinstance(item.get("paho_return_symbol"), str)}),
+            "consumer": {"metrics": dict(consumer.metrics), "queue_size": consumer._queue.qsize(),
+                "unfinished_tasks": consumer._queue.unfinished_tasks}}
+        print("::notice title=Phase 2.5.1 MQTT summary before HTTP::" +
+            json.dumps(mqtt_summary, sort_keys=True, separators=(",", ":")))
+        try:
+            http_api_readiness = verify_fixture_readiness(ctx, timeout=1.0)
+        except ApiFixtureLifecycleError as readiness_exc:
+            scenario_status["http_api_readiness"] = "failed"
+            readiness_failure = {"schema_version": 1, "tested_commit": os.getenv("GITHUB_SHA"),
+                "scenario_reached": "http_api_readiness", "scenario_status": dict(scenario_status),
+                "primary_failure": "http_api_readiness_failed", "failure_stage": readiness_exc.stage,
+                "transport_exception_class": readiness_exc.transport_exception_class,
+                "http_response_status_counts": {}, "mqtt_summary": mqtt_summary,
+                "runtime_connection_ownership": pre_http_connections}
+            _try_write_phase251_diagnostics(readiness_failure)
+            raise AssertionError("HTTP API readiness failed before comparator startup; "
+                f"stage={readiness_exc.stage}, transport_exception_class="
+                f"{readiness_exc.transport_exception_class}") from None
+        scenario_status["http_api_readiness"] = "passed"
+        ctx["http_api_readiness"] = http_api_readiness
+        phase251_diagnostic = {"http_api_readiness": http_api_readiness, "mqtt_summary": mqtt_summary}
 
         # Equivalent 20-second backlog-free HTTP comparator: same simulator, machines, sample rate,
         # API/PostgreSQL role, Gateway binary, SQLite audit and stop/drain contract.

@@ -12,6 +12,8 @@ on:
       - 'mqtt_runtime.py'
       - 'simulator/**'
       - 'tests/integration/test_gateway_cloud_backlog.py'
+      - 'tests/integration/api_fixture_lifecycle.py'
+      - 'tests/integration/test_api_fixture_lifecycle.py'
       - 'tests/integration/mqtt_security_helpers.py'
       - 'tests/mqtt/**'
       - 'scripts/mqtt_acceptance.py'
@@ -72,6 +74,7 @@ jobs:
         shell: bash
         run: >-
           pytest -q tests/test_mqtt_sender_failures.py tests/test_phase251_diagnostics.py
+          tests/integration/test_api_fixture_lifecycle.py
           && pytest -q -s --tb=long
           tests/integration/test_gateway_cloud_backlog.py::test_phase242_short_real_gateway_soak_on_disposable_postgres
           tests/integration/test_gateway_cloud_backlog.py::test_phase251_real_mqtt_postgres_transport_contract
