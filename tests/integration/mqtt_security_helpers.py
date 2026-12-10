@@ -30,7 +30,7 @@ def _close(client):
         client.loop_stop()
 
 
-def _publish_denial(client, topic, payload, *, retain=False):
+def _publish_denial(client, topic, payload, disconnect_reason_codes, *, retain=False):
     published = {}
     done = threading.Event()
     def on_publish(_client, _userdata, mid, reason_code, _properties):
@@ -43,11 +43,11 @@ def _publish_denial(client, topic, payload, *, retain=False):
         done.wait(2)
         denied_by_puback = published.get(info.mid, 0) >= 0x80
     except RuntimeError:
-        # MQTT 5 brokers may reject the operation with PUBACK 0x87 or close this
-        # isolated probe connection. Only the explicit Not Authorized reason is
-        # accepted as evidence; unrelated disconnects remain a failed assertion.
         denied_by_puback = False
-    return denied_by_puback, list(published.values())
+    # Accept broker disconnection only when MQTT 5 explicitly supplies one of the
+    # negative reason codes relevant to these ACL/retained-message probes.
+    explicit_disconnect_denial = any(code in {0x87, 0x9A} for code in disconnect_reason_codes)
+    return denied_by_puback or explicit_disconnect_denial, list(published.values())
 
 
 def probe(host, port, ca_file, username, password, consumer_username, consumer_password, tmp_path: Path):
@@ -61,7 +61,8 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
     try:
         assert connection["connect_reason"] == 0
         denied, reason_codes = _publish_denial(client,
-            "v1/other-tenant/other-factory/other-gateway/telemetry", b"{}")
+            "v1/other-tenant/other-factory/other-gateway/telemetry", b"{}",
+            connection["disconnect_reason_codes"])
         result["cross_tenant_publish_denied"] = denied
         result["cross_tenant_publish_reason_codes"] = reason_codes
         result["cross_tenant_publish_disconnect_reason_codes"] = list(connection["disconnect_reason_codes"])
@@ -81,7 +82,8 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
         _rc, sub_mid = client.subscribe("v1/other-tenant/+/+/telemetry", qos=1)
         subscribe_done.wait(4)
         codes = subscribed.get(sub_mid, [])
-        result["cross_tenant_subscribe_denied"] = bool(codes) and all(code >= 0x80 for code in codes)
+        result["cross_tenant_subscribe_denied"] = ((bool(codes) and all(code >= 0x80 for code in codes))
+            or any(code == 0x87 for code in connection["disconnect_reason_codes"]))
         result["cross_tenant_subscribe_reason_codes"] = codes
         result["cross_tenant_subscribe_disconnect_reason_codes"] = list(connection["disconnect_reason_codes"])
     finally:
@@ -91,7 +93,8 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
                                   client_id="phase251-security-retained-publish")
     try:
         assert connection["connect_reason"] == 0
-        denied, reason_codes = _publish_denial(client, identity_topic + "/telemetry", b"{}", retain=True)
+        denied, reason_codes = _publish_denial(client, identity_topic + "/telemetry", b"{}",
+            connection["disconnect_reason_codes"], retain=True)
         result["retained_publish_denied"] = denied
         result["retained_publish_reason_codes"] = reason_codes
         result["retained_publish_disconnect_reason_codes"] = list(connection["disconnect_reason_codes"])
@@ -102,7 +105,8 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
                                   client_id="phase251-security-gateway-ack-publish")
     try:
         assert connection["connect_reason"] == 0
-        denied, reason_codes = _publish_denial(client, identity_topic + "/ingestion-ack", b"{}")
+        denied, reason_codes = _publish_denial(client, identity_topic + "/ingestion-ack", b"{}",
+            connection["disconnect_reason_codes"])
         result["gateway_ack_publish_denied"] = denied
         result["gateway_ack_publish_reason_codes"] = reason_codes
         result["gateway_ack_publish_disconnect_reason_codes"] = list(connection["disconnect_reason_codes"])
@@ -113,7 +117,8 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
                                   client_id="phase251-security-retained-ack")
     try:
         assert connection["connect_reason"] == 0
-        denied, reason_codes = _publish_denial(client, identity_topic + "/ingestion-ack", b"{}", retain=True)
+        denied, reason_codes = _publish_denial(client, identity_topic + "/ingestion-ack", b"{}",
+            connection["disconnect_reason_codes"], retain=True)
         result["retained_ack_publish_denied"] = denied
         result["retained_ack_publish_reason_codes"] = reason_codes
         result["retained_ack_publish_disconnect_reason_codes"] = list(connection["disconnect_reason_codes"])
