@@ -198,6 +198,33 @@ class StoreAndForward:
             except Exception:
                 self.db.rollback(); raise
 
+    def acknowledged_batch(self, acknowledgements: list[tuple[str, dict[str, Any]]],
+                           worker_id: str) -> set[str]:
+        """Durably delete individually validated ACKs with two commits per batch, not per ID."""
+        deleted: set[str] = set()
+        with self.lock:
+            for message_id, evidence in acknowledgements:
+                cursor = self.db.execute(
+                    "DELETE FROM outbound WHERE message_id=? AND lease_owner=?",
+                    (message_id, worker_id))
+                if cursor.rowcount != 1:
+                    continue
+                if self.audit_enabled:
+                    self._audit_locked("mqtt_database_commit_confirmed", message_id,
+                        remote_utc=evidence.get("committed_at"))
+                    self._audit_locked("mqtt_application_ack_received", message_id,
+                        monotonic_ns=evidence.get("application_ack_received_monotonic_ns"),
+                        duration_ms=evidence.get("application_ack_latency_ms"))
+                    self._audit_locked("valid_ack_received", message_id)
+                    self._audit_locked("duplicate_ack" if evidence.get("duplicate") else "acknowledged", message_id)
+                deleted.add(message_id)
+            self.db.commit()
+            if deleted and self.audit_enabled:
+                for message_id in deleted:
+                    self._audit_locked("sqlite_ack_commit_complete", message_id)
+                self.db.commit()
+        return deleted
+
     def acknowledged(self, message_id: str, worker_id: str | None = None, duplicate: bool = False) -> bool:
         with self.lock:
             if worker_id:
@@ -402,14 +429,6 @@ class MqttDelivery:
                 active["ack"] = verified
                 ack_received_at = time.monotonic()
                 active["application_ack_received_monotonic"] = ack_received_at
-                app_ack_elapsed_ms = max(0.0, (ack_received_at-active.get("published_at", ack_received_at))*1000)
-                if getattr(self.store, "audit_enabled", False):
-                    with self.store.lock:
-                        self.store._audit_locked("mqtt_database_commit_confirmed", message_id,
-                            remote_utc=verified["committed_at"])
-                        self.store._audit_locked("mqtt_application_ack_received", message_id,
-                            duration_ms=app_ack_elapsed_ms)
-                        self.store.db.commit()
                 self._condition.notify_all()
         except (ValueError, TypeError, KeyError, json.JSONDecodeError):
             return
@@ -477,6 +496,7 @@ class MqttDelivery:
                 self.metrics["published"] += 1
             # PUBACK is tracked as transport evidence only. It never authorizes SQLite deletion.
             puback_deadline = time.monotonic() + self.puback_timeout
+            puback_audit_events = []
             for message_id, info, started in published:
                 remaining = max(0.0, puback_deadline - time.monotonic())
                 try:
@@ -492,32 +512,49 @@ class MqttDelivery:
                     self.metrics["broker_puback"] += 1
                     self._record_sample("transport_latency_ms", latency_ms)
                     if self.store.audit_enabled:
-                        with self.store.lock:
-                            self.store._audit_locked("mqtt_broker_puback", message_id, duration_ms=latency_ms)
-                            self.store.db.commit()
+                        puback_audit_events.append((message_id, latency_ms))
+            if puback_audit_events:
+                with self.store.lock:
+                    for message_id, latency_ms in puback_audit_events:
+                        self.store._audit_locked("mqtt_broker_puback", message_id, duration_ms=latency_ms)
+                    self.store.db.commit()
             ack_deadline = time.monotonic() + self.app_ack_timeout
             with self._condition:
                 while time.monotonic() < ack_deadline and any(
                         self._active.get(mid, {}).get("ack") is None for mid, _ in batch):
                     self._condition.wait(timeout=min(.1, max(0.0, ack_deadline-time.monotonic())))
-            acknowledged = 0
+            accepted_acks = []
+            timed_out_ids = []
             for message_id, _payload in batch:
                 with self._condition:
                     active = self._active.get(message_id)
                     ack = active.get("ack") if active and active.get("batch_id") == batch_id else None
-                if ack and self.store.acknowledged(message_id, worker_id=owner, duplicate=ack["duplicate"]):
-                    acknowledged += 1
-                    self.metrics["application_ack"] += 1
-                    if ack["duplicate"]: self.metrics["application_ack_duplicate"] += 1
-                    active_snapshot = self._active.get(message_id, {})
-                    ack_received = active_snapshot.get("application_ack_received_monotonic")
-                    published_at = active_snapshot.get("published_at", now)
+                    ack_received = active.get("application_ack_received_monotonic") if active else None
+                    published_at = active.get("published_at", now) if active else now
+                if ack:
+                    evidence = dict(ack)
                     if isinstance(ack_received, (int, float)):
-                        self._record_sample("application_ack_latency_ms",
-                            max(0.0, (ack_received-published_at)*1000))
+                        evidence["application_ack_received_monotonic_ns"] = int(ack_received * 1_000_000_000)
+                        evidence["application_ack_latency_ms"] = max(0.0, (ack_received-published_at)*1000)
+                    accepted_acks.append((message_id, evidence))
                 else:
+                    timed_out_ids.append(message_id)
+            deleted_ids = self.store.acknowledged_batch(accepted_acks, worker_id=owner)
+            acknowledged = len(deleted_ids)
+            for message_id, evidence in accepted_acks:
+                if message_id not in deleted_ids:
                     self.store.failed(message_id, "application_ack_timeout", worker_id=owner)
                     self.metrics["application_ack_timeout"] += 1
+                    continue
+                self.metrics["application_ack"] += 1
+                if evidence.get("duplicate"):
+                    self.metrics["application_ack_duplicate"] += 1
+                latency_ms = evidence.get("application_ack_latency_ms")
+                if isinstance(latency_ms, (int, float)):
+                    self._record_sample("application_ack_latency_ms", latency_ms)
+            for message_id in timed_out_ids:
+                self.store.failed(message_id, "application_ack_timeout", worker_id=owner)
+                self.metrics["application_ack_timeout"] += 1
         except Exception as exc:
             self.metrics["publish_error"] += 1
             category = type(exc).__name__ if type(exc).__name__ in {"RuntimeError", "ValueError", "OSError"} else "mqtt_publish_error"

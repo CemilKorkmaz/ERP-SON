@@ -42,6 +42,66 @@ def _message(delivery, body, **changes):
     return SimpleNamespace(**values)
 
 
+def test_gateway_persists_batch_of_valid_application_acks_before_counting_them():
+    import threading
+    class BatchStore:
+        audit_enabled = False
+        def __init__(self):
+            self.rows = [(str(uuid4()), {"message_id": str(uuid4()), "tenant_id": "tenant-a",
+                "factory_id": "factory-a", "gateway_id": "gateway-a", "machine_id": "machine-a",
+                "timestamp": "2026-12-05T00:00:00Z", "source": "opcua", "quality": "GOOD",
+                "values": {"temperature_actual": 700.0}}) for _ in range(2)]
+            for mid, payload in self.rows:
+                payload["message_id"] = mid
+            self.deleted = set()
+            self.claimed = set()
+        def claim(self, lane, limit, worker_id, lease_seconds):
+            selected = [row for row in self.rows
+                if row[0] not in self.deleted and row[0] not in self.claimed][:limit]
+            self.claimed.update(mid for mid, _payload in selected)
+            return selected
+        def acknowledged_batch(self, acknowledgements, worker_id):
+            self.deleted.update(mid for mid, _evidence in acknowledgements)
+            return set(mid for mid, _evidence in acknowledgements)
+        def failed(self, *args, **kwargs): raise AssertionError("valid ACK was retried")
+
+    class Info:
+        rc = 0
+        def wait_for_publish(self, timeout=None): pass
+        def is_published(self): return True
+
+    delivery = MqttDelivery.__new__(MqttDelivery)
+    delivery.store = BatchStore()
+    delivery.identity = ("tenant-a", "factory-a", "gateway-a")
+    delivery.telemetry_topic = topic_for(*delivery.identity, "telemetry")
+    delivery.ack_topic = topic_for(*delivery.identity, "ingestion-ack")
+    delivery.ack_secret = "unit-test-ack-secret-at-least-32-characters"
+    delivery.max_inflight = 2
+    delivery.lease_seconds = 8
+    delivery.puback_timeout = 1
+    delivery.app_ack_timeout = 1
+    delivery._condition = threading.Condition()
+    delivery._send_lock = threading.Lock()
+    delivery._active = {}
+    delivery._connected = threading.Event(); delivery._connected.set()
+    delivery.metrics = {"published": 0, "broker_puback": 0, "application_ack": 0,
+        "application_ack_duplicate": 0, "application_ack_timeout": 0, "publish_error": 0,
+        "inflight_max_observed": 0, "transport_latency_ms": [], "application_ack_latency_ms": []}
+
+    class Publisher:
+        def publish(self, topic, payload, qos, retain):
+            envelope = json.loads(payload)
+            ack = make_application_ack(secret=delivery.ack_secret, identity=delivery.identity,
+                message_id=envelope["message_id"], batch_id=envelope["batch_id"], duplicate=False)
+            delivery._on_message(None, None, _message(delivery, ack))
+            return Info()
+    delivery.client = Publisher()
+    assert delivery._send_batch_once(worker_id="batch-owner") == 2
+    assert delivery.store.deleted == {mid for mid, _payload in delivery.store.rows}
+    assert delivery.metrics["application_ack"] == 2
+    assert delivery.metrics["application_ack_timeout"] == 0
+
+
 def test_gateway_accepts_only_valid_commit_ack_correlated_to_pending_inflight_message():
     delivery, message_id, batch_id = make_delivery()
     ack = make_application_ack(secret=delivery.ack_secret, identity=delivery.identity,
