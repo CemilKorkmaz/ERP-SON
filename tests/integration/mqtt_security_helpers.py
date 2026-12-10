@@ -42,8 +42,10 @@ def _publish_denial(client, topic, payload, disconnect_reason_codes, *, retain=F
         published[mid] = int(getattr(reason_code, "value", reason_code))
         done.set()
     client.on_publish = on_publish
+    publish_accepted_by_client = False
     try:
         info = client.publish(topic, payload, qos=1, retain=retain)
+        publish_accepted_by_client = info.rc == mqtt.MQTT_ERR_SUCCESS
         info.wait_for_publish(timeout=4)
         done.wait(2)
         denied_by_puback = published.get(info.mid, 0) >= 0x80
@@ -52,7 +54,58 @@ def _publish_denial(client, topic, payload, disconnect_reason_codes, *, retain=F
     # Accept broker disconnection only when MQTT 5 explicitly supplies one of the
     # negative reason codes relevant to these ACL/retained-message probes.
     explicit_disconnect_denial = any(code in {0x87, 0x9A} for code in disconnect_reason_codes)
-    return denied_by_puback or explicit_disconnect_denial, list(published.values())
+    return (denied_by_puback or explicit_disconnect_denial,
+        list(published.values()), publish_accepted_by_client)
+
+
+def _cross_tenant_subscription_denied(host, port, ca_file, subscriber_username,
+                                     subscriber_password, publisher_username,
+                                     publisher_password, topic):
+    """Verify a forbidden subscription cannot receive a known-authorized live publication."""
+    subscriber, connection = _connect(host, port, ca_file, subscriber_username,
+        subscriber_password, client_id="phase251-security-cross-tenant-subscribe")
+    if connection["connect_reason"] != 0:
+        _close(subscriber)
+        return False, [], False
+    messages = []
+    subscribed = {}
+    subscribe_done = threading.Event()
+    def on_message(_client, _userdata, message):
+        messages.append(message.payload)
+    def on_subscribe(_client, _userdata, mid, reason_codes, _properties):
+        subscribed[mid] = [int(getattr(code, "value", code)) for code in reason_codes]
+        subscribe_done.set()
+    subscriber.on_message = on_message
+    subscriber.on_subscribe = on_subscribe
+    try:
+        _rc, sub_mid = subscriber.subscribe(topic, qos=1)
+        if not subscribe_done.wait(4):
+            return False, [], False
+        suback = subscribed.get(sub_mid, [])
+        publisher, pub_connection = _connect(host, port, ca_file, publisher_username,
+            publisher_password, client_id="phase251-security-cross-tenant-live-publish")
+        if pub_connection["connect_reason"] != 0:
+            _close(publisher)
+            return False, suback, False
+        try:
+            puback_codes = {}
+            published = threading.Event()
+            def on_publish(_client, _userdata, mid, reason_code, _properties):
+                puback_codes[mid] = int(getattr(reason_code, "value", reason_code))
+                published.set()
+            publisher.on_publish = on_publish
+            payload = b"phase251-acl-live-subscription-probe"
+            info = publisher.publish(topic, payload, qos=1, retain=False)
+            published.wait(4)
+            puback_ok = (info.rc == mqtt.MQTT_ERR_SUCCESS and
+                         puback_codes.get(info.mid, 0x80) < 0x80)
+            time.sleep(.25)
+            blocked = bool(suback) and all(code >= 0x80 for code in suback)
+            return blocked or (puback_ok and not messages), suback, puback_ok
+        finally:
+            _close(publisher)
+    finally:
+        _close(subscriber)
 
 
 def _no_retained_delivery(host, port, ca_file, username, password, topic, *, client_id):
@@ -93,7 +146,7 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
                                   client_id="phase251-security-cross-tenant-publish")
     try:
         assert connection["connect_reason"] == 0
-        denied, reason_codes = _publish_denial(client,
+        denied, reason_codes, _accepted = _publish_denial(client,
             "v1/other-tenant/other-factory/other-gateway/telemetry", b"{}",
             connection["disconnect_reason_codes"])
         result["cross_tenant_publish_denied"] = denied
@@ -102,36 +155,25 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
     finally:
         _close(client)
 
-    client, connection = _connect(host, port, ca_file, consumer_username, consumer_password,
-                                  client_id="phase251-security-cross-tenant-subscribe")
-    try:
-        assert connection["connect_reason"] == 0
-        subscribed = {}
-        subscribe_done = threading.Event()
-        def on_subscribe(_client, _userdata, mid, reason_codes, _properties):
-            subscribed[mid] = [int(getattr(code, "value", code)) for code in reason_codes]
-            subscribe_done.set()
-        client.on_subscribe = on_subscribe
-        _rc, sub_mid = client.subscribe("v1/other-tenant/+/+/telemetry", qos=1)
-        subscribe_done.wait(4)
-        codes = subscribed.get(sub_mid, [])
-        result["cross_tenant_subscribe_denied"] = ((bool(codes) and all(code >= 0x80 for code in codes))
-            or any(code == 0x87 for code in connection["disconnect_reason_codes"]))
-        result["cross_tenant_subscribe_reason_codes"] = codes
-        result["cross_tenant_subscribe_disconnect_reason_codes"] = list(connection["disconnect_reason_codes"])
-    finally:
-        _close(client)
+    subscribe_denied, subscribe_codes, authorized_publish_acked = _cross_tenant_subscription_denied(
+        host, port, ca_file, consumer_username, consumer_password, "gw-other",
+        "gw-other-ci-password", "v1/other-tenant/other-factory/other-gateway/telemetry")
+    result["cross_tenant_subscribe_denied"] = subscribe_denied
+    result["cross_tenant_subscribe_reason_codes"] = subscribe_codes
+    result["cross_tenant_authorized_publish_acked"] = authorized_publish_acked
 
     client, connection = _connect(host, port, ca_file, username, password,
-        client_id="phase251-security-retained-publish", protocol=mqtt.MQTTv311)
+        client_id="phase251-security-retained-publish")
     try:
         assert connection["connect_reason"] == 0
-        denied, reason_codes = _publish_denial(client, identity_topic + "/telemetry", b"{}",
+        denied, reason_codes, publish_accepted = _publish_denial(client, identity_topic + "/telemetry", b"{}",
             connection["disconnect_reason_codes"], retain=True)
         no_retained_copy, subscribe_codes, retained_messages = _no_retained_delivery(host, port,
             ca_file, consumer_username, consumer_password, identity_topic + "/telemetry",
             client_id="phase251-security-retained-telemetry-check")
-        result["retained_publish_denied"] = denied or (bool(reason_codes) and no_retained_copy)
+        accepted_puback = bool(reason_codes) and all(code < 0x80 for code in reason_codes)
+        result["retained_publish_denied"] = denied or (accepted_puback and no_retained_copy)
+        result["retained_publish_client_accepted"] = publish_accepted
         result["retained_publish_reason_codes"] = reason_codes
         result["retained_publish_disconnect_reason_codes"] = list(connection["disconnect_reason_codes"])
         result["retained_publish_verification_suback_codes"] = subscribe_codes
@@ -143,7 +185,7 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
                                   client_id="phase251-security-gateway-ack-publish")
     try:
         assert connection["connect_reason"] == 0
-        denied, reason_codes = _publish_denial(client, identity_topic + "/ingestion-ack", b"{}",
+        denied, reason_codes, _accepted = _publish_denial(client, identity_topic + "/ingestion-ack", b"{}",
             connection["disconnect_reason_codes"])
         result["gateway_ack_publish_denied"] = denied
         result["gateway_ack_publish_reason_codes"] = reason_codes
@@ -152,15 +194,17 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
         _close(client)
 
     client, connection = _connect(host, port, ca_file, consumer_username, consumer_password,
-        client_id="phase251-security-retained-ack", protocol=mqtt.MQTTv311)
+        client_id="phase251-security-retained-ack")
     try:
         assert connection["connect_reason"] == 0
-        denied, reason_codes = _publish_denial(client, identity_topic + "/ingestion-ack", b"{}",
+        denied, reason_codes, publish_accepted = _publish_denial(client, identity_topic + "/ingestion-ack", b"{}",
             connection["disconnect_reason_codes"], retain=True)
         no_retained_copy, subscribe_codes, retained_messages = _no_retained_delivery(host, port,
             ca_file, username, password, identity_topic + "/ingestion-ack",
             client_id="phase251-security-retained-ack-check")
-        result["retained_ack_publish_denied"] = denied or (bool(reason_codes) and no_retained_copy)
+        accepted_puback = bool(reason_codes) and all(code < 0x80 for code in reason_codes)
+        result["retained_ack_publish_denied"] = denied or (accepted_puback and no_retained_copy)
+        result["retained_ack_client_accepted"] = publish_accepted
         result["retained_ack_publish_reason_codes"] = reason_codes
         result["retained_ack_publish_disconnect_reason_codes"] = list(connection["disconnect_reason_codes"])
         result["retained_ack_verification_suback_codes"] = subscribe_codes
