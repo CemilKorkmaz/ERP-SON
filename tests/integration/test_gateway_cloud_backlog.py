@@ -2864,8 +2864,20 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
             "retained_publish_denied", "retained_ack_publish_denied", "invalid_credentials_rejected",
             "invalid_tls_ca_rejected", "gateway_ack_publish_denied")
         security_acl_passed = all(acl_results.get(key) is True for key in acl_acceptance_keys)
-        assert security_acl_passed, {"failed_acl_checks": [key for key in acl_acceptance_keys
-            if acl_results.get(key) is not True], "acl_evidence": acl_results}
+        acl_reason_keys = (
+            "cross_tenant_subscribe_reason_codes", "cross_tenant_authorized_publish_acked",
+            "retained_publish_client_accepted", "retained_publish_reason_codes",
+            "retained_publish_disconnect_reason_codes",
+            "retained_publish_verification_suback_codes", "retained_publish_retained_deliveries",
+            "retained_ack_client_accepted", "retained_ack_publish_reason_codes",
+            "retained_ack_publish_disconnect_reason_codes",
+            "retained_ack_verification_suback_codes", "retained_ack_retained_deliveries",
+        )
+        assert security_acl_passed, {
+            "failed_acl_checks": [key for key in acl_acceptance_keys
+                if acl_results.get(key) is not True],
+            "acl_reason_evidence": {key: acl_results.get(key) for key in acl_reason_keys},
+        }
         assert acl_results["cross_tenant_publish_denied"] is True
         assert acl_results["cross_tenant_subscribe_denied"] is True
         assert acl_results["retained_publish_denied"] is True
