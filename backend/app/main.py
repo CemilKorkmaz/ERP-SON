@@ -601,36 +601,17 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
                 Machine.gateway_id == first.gateway_id, Machine.is_active.is_(True))).all() if scope_ok else []
             machines = {row.id: row for row in machine_rows}
             message_ids = {str(payloads[i].message_id) for i in candidate_indexes}
-            stage = "receipt_lookup"
-            receipt_rows = db.scalars(select(TelemetryIngestionReceipt).where(
-                TelemetryIngestionReceipt.message_id.in_(message_ids))).all()
-            receipts = {row.message_id: row for row in receipt_rows}
-
-            new_indexes: list[int] = []
-            for i in candidate_indexes:
-                p = payloads[i]; mid = str(p.message_id)
-                if not scope_ok or p.machine_id not in machines:
-                    results[i] = {"message_id": mid, "accepted": False, "duplicate": False, "status": "rejected",
-                                  "error": "Gateway, tenant, factory and assigned machine are not active or do not match"}
-                    continue
-                if APP_ENV == "production" and p.source == "simulation":
-                    results[i] = {"message_id": mid, "accepted": False, "duplicate": False, "status": "rejected",
-                                  "error": "Simulation telemetry is disabled in production"}
-                    continue
-                receipt = receipts.get(mid)
-                if receipt:
-                    same = (receipt.tenant_id, receipt.factory_id, receipt.gateway_id, receipt.payload_hash) == (
-                        p.tenant_id, p.factory_id, p.gateway_id, hashes[i])
-                    results[i] = {"message_id": mid, "accepted": same, "duplicate": same,
-                                  "status": "duplicate" if same else "rejected",
-                                  **({} if same else {"error": "Message ID was previously accepted with a different identity or payload"})}
-                    continue
-                new_indexes.append(i)
-
-            if new_indexes:
-                machine_keys = sorted({(payloads[i].tenant_id, payloads[i].machine_id) for i in new_indexes})
-                if db.bind.dialect.name == "postgresql":
-                    lock_keys = [f"{tenant_id}:{machine_id}" for tenant_id, machine_id in machine_keys]
+            if db.bind.dialect.name == "postgresql" and scope_ok:
+                # Serialize retries before reading receipts. Taking the previous machine lock
+                # after this SELECT allowed concurrent redeliveries to both observe no receipt;
+                # the loser then hit telemetry's unique constraint instead of being an ACKable duplicate.
+                valid_indexes = [i for i in candidate_indexes if payloads[i].machine_id in machines]
+                advisory_machine_keys = sorted({(payloads[i].tenant_id, payloads[i].machine_id)
+                    for i in valid_indexes})
+                lock_keys = sorted({f"{tenant_id}:{machine_id}"
+                    for tenant_id, machine_id in advisory_machine_keys} |
+                    {f"message-id:{payloads[i].message_id}" for i in valid_indexes})
+                if lock_keys:
                     stage = "advisory_lock"
                     lock_started = time.perf_counter()
                     lock_metrics = db.execute(text("""
@@ -659,6 +640,34 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
                         sql_stats["advisory_lock_wait_ms"] = db_lock_elapsed_ms
                         sql_stats["advisory_lock_query_ms"] = lock_query_ms
                         sql_stats["advisory_lock_round_trip_ms"] = max(0.0, lock_query_ms-db_lock_elapsed_ms)
+            stage = "receipt_lookup"
+            receipt_rows = db.scalars(select(TelemetryIngestionReceipt).where(
+                TelemetryIngestionReceipt.message_id.in_(message_ids))).all()
+            receipts = {row.message_id: row for row in receipt_rows}
+
+            new_indexes: list[int] = []
+            for i in candidate_indexes:
+                p = payloads[i]; mid = str(p.message_id)
+                if not scope_ok or p.machine_id not in machines:
+                    results[i] = {"message_id": mid, "accepted": False, "duplicate": False, "status": "rejected",
+                                  "error": "Gateway, tenant, factory and assigned machine are not active or do not match"}
+                    continue
+                if APP_ENV == "production" and p.source == "simulation":
+                    results[i] = {"message_id": mid, "accepted": False, "duplicate": False, "status": "rejected",
+                                  "error": "Simulation telemetry is disabled in production"}
+                    continue
+                receipt = receipts.get(mid)
+                if receipt:
+                    same = (receipt.tenant_id, receipt.factory_id, receipt.gateway_id, receipt.payload_hash) == (
+                        p.tenant_id, p.factory_id, p.gateway_id, hashes[i])
+                    results[i] = {"message_id": mid, "accepted": same, "duplicate": same,
+                                  "status": "duplicate" if same else "rejected",
+                                  **({} if same else {"error": "Message ID was previously accepted with a different identity or payload"})}
+                    continue
+                new_indexes.append(i)
+
+            if new_indexes:
+                machine_keys = sorted({(payloads[i].tenant_id, payloads[i].machine_id) for i in new_indexes})
                 stage = "snapshot_lock"
                 snapshot_lock_started = time.perf_counter()
                 snapshots = db.scalars(select(MachineLatestValue).where(

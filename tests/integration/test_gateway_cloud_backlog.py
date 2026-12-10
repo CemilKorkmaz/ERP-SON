@@ -1096,6 +1096,90 @@ def _control_fault_snapshot(control, lock):
             for stage in ("persist", "ack")}
 
 
+def _assert_concurrent_duplicate_ingestion_is_idempotent(ctx):
+    """Force two retries to wait before receipt lookup, then require one insert + one duplicate ACK."""
+    from concurrent.futures import ThreadPoolExecutor
+    from sqlalchemy import func, text
+    from backend.app.main import TelemetryIn, persist_batch_sync
+    from backend.app.models import MachineLatestValue, Telemetry, TelemetryIngestionReceipt
+
+    message_id = str(uuid4())
+    machine_id = ctx["machine_ids"][0]
+    payload_data = _payload(message_id, machine_id, ctx,
+        stamp=datetime(2000, 1, 1, tzinfo=timezone.utc))
+    payloads = [TelemetryIn.model_validate(dict(payload_data)) for _ in range(2)]
+    machine_key = f"{ctx['tenant_id']}:{machine_id}"
+    message_key = f"message-id:{message_id}"
+    admin_connection = ctx["admin"].connect()
+    lock_transaction = None
+    previous_snapshot = None
+    barrier = threading.Barrier(3)
+    executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="duplicate-idempotency")
+    futures = []
+    results = []
+    try:
+        lock_transaction = admin_connection.begin()
+        for key in sorted((machine_key, message_key)):
+            admin_connection.execute(text(
+                "SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key})
+        with ctx["AdminSession"]() as db:
+            previous = db.get(MachineLatestValue, (ctx["tenant_id"], machine_id))
+            previous_snapshot = None if previous is None else {name: getattr(previous, name) for name in (
+                "factory_id", "gateway_id", "timestamp", "message_id", "quality", "source", "values_json")}
+        def persist_retry(payload):
+            barrier.wait(timeout=5)
+            return persist_batch_sync([payload])[0]
+        futures = [executor.submit(persist_retry, payload) for payload in payloads]
+        barrier.wait(timeout=5)
+        def both_waiting_on_advisory_lock():
+            with ctx["admin"].connect() as connection:
+                return int(connection.execute(text("""
+                    SELECT count(*) FROM pg_stat_activity
+                    WHERE usename=:role AND application_name=:app_name
+                      AND state='active' AND wait_event_type='Lock'
+                """), {"role": ctx["role"], "app_name": ctx["app_name"]}).scalar_one()) >= 2
+        assert _wait_until(both_waiting_on_advisory_lock, 10), \
+            "concurrent duplicate requests did not both reach the held PostgreSQL advisory lock"
+        lock_transaction.commit()
+        results = [future.result(timeout=15) for future in futures]
+        assert all(result.get("accepted") is True for result in results), results
+        assert sorted(bool(result.get("duplicate")) for result in results) == [False, True], results
+        with ctx["AdminSession"]() as db:
+            telemetry_count = db.scalar(select(func.count()).select_from(Telemetry).where(
+                Telemetry.message_id == message_id))
+            receipt_count = db.scalar(select(func.count()).select_from(TelemetryIngestionReceipt).where(
+                TelemetryIngestionReceipt.message_id == message_id))
+        assert (int(telemetry_count or 0), int(receipt_count or 0)) == (1, 1)
+        return {"confirmed": True, "concurrent_attempts": 2, "accepted": 2,
+            "inserted": 1, "duplicate": 1, "telemetry_rows": int(telemetry_count or 0),
+            "receipt_rows": int(receipt_count or 0), "role_pool_size": 3,
+            "max_overflow": 0, "role_limit": 4, "reserved_connections": 1}
+    finally:
+        if lock_transaction is not None and lock_transaction.is_active:
+            lock_transaction.commit()
+        admin_connection.close()
+        try:
+            barrier.abort()
+        except threading.BrokenBarrierError:
+            pass
+        executor.shutdown(wait=True, cancel_futures=True)
+        from sqlalchemy import delete
+        with ctx["AdminSession"].begin() as db:
+            db.execute(delete(TelemetryIngestionReceipt).where(
+                TelemetryIngestionReceipt.message_id == message_id))
+            db.execute(delete(Telemetry).where(Telemetry.message_id == message_id))
+            current = db.get(MachineLatestValue, (ctx["tenant_id"], machine_id))
+            if current is not None and current.message_id == message_id:
+                if previous_snapshot is None:
+                    db.delete(current)
+                else:
+                    for name, value in previous_snapshot.items():
+                        setattr(current, name, value)
+            elif current is None and previous_snapshot is not None:
+                db.add(MachineLatestValue(tenant_id=ctx["tenant_id"], machine_id=machine_id,
+                    **previous_snapshot))
+
+
 def _phase242_role_sessions(ctx, app_name):
     try:
         with ctx["admin"].connect() as connection:
@@ -1974,6 +2058,7 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
     phase251_diagnostic = None
     phase251_report = None
     mqtt_steady_state_progress = []
+    duplicate_idempotency_report = None
     def connection_checkpoint(label):
         snapshot = _runtime_pool_snapshot(ctx)
         snapshot["checkpoint"] = label
@@ -2183,6 +2268,9 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
                    if row[0] == event and (message_id is None or row[1] == message_id))
 
     try:
+        current_stage = "mqtt_duplicate_idempotency_regression"
+        duplicate_idempotency_report = _assert_concurrent_duplicate_ingestion_is_idempotent(ctx)
+        scenario_status["mqtt_duplicate_idempotency_regression"] = "passed"
         current_stage = "mqtt_consumer_subscribe"
         assert consumer.connected.wait(10), (
             "MQTT ingestion consumer failed to subscribe over verified TLS: "
@@ -2690,6 +2778,7 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
             "payload_identity_mismatch_rejected":payload_identity_mismatch_rejected,
             "invalid_credentials_rejected":acl_results["invalid_credentials_rejected"],
             "invalid_tls_ca_rejected":acl_results["invalid_tls_ca_rejected"],
+            "concurrent_duplicate_ingestion_idempotency":duplicate_idempotency_report,
             "forged_ack_rejected":d_forged_ack_left_pending,"graceful_shutdown":graceful_status.get("drain_timed_out") is False,
             "connection_budget":{"role_limit":4,"api_pool_size":3,"max_overflow":0,
                 "reserved_connections":1,"planned_total_with_reserve":4,
