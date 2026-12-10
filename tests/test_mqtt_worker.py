@@ -134,28 +134,44 @@ def test_commit_can_succeed_while_application_ack_is_withheld():
 
 def test_consumer_uses_bounded_parallel_db_workers_for_backlog_recovery():
     from backend.app.main import TelemetryIn
-    rendezvous = threading.Barrier(3)
+    rendezvous = threading.Barrier(2)
     processed = []
     consumer, client = make_consumer(
         lambda payload: (rendezvous.wait(timeout=3), processed.append(str(payload.message_id)), True)[-1],
-        telemetry_model=TelemetryIn, worker_count=3)
-    bodies = [make_payload() for _ in range(3)]
+        telemetry_model=TelemetryIn, worker_count=2)
+    bodies = [make_payload() for _ in range(2)]
     for body in bodies:
         send(consumer, body)
     consumer._queue.join()
     assert {mid for mid in processed} == {body["message_id"] for body in bodies}
-    assert consumer.metrics["worker_count"] == 3
-    assert consumer.metrics["accepted"] == consumer.metrics["ack_published"] == 3
-    assert len(client.published) == 3
+    assert consumer.metrics["worker_count"] == 2
+    assert consumer.metrics["accepted"] == consumer.metrics["ack_published"] == 2
+    assert len(client.published) == 2
     consumer.close()
+
+
+def test_api_worker_count_reserves_pool_capacity_for_request_path(monkeypatch):
+    from backend.app import main
+    monkeypatch.setattr(main, "POOL_SIZE", 3)
+    monkeypatch.delenv("MQTT_INGESTION_WORKERS", raising=False)
+    assert main._mqtt_ingestion_worker_count() == 2
+    monkeypatch.setattr(main, "POOL_SIZE", 1)
+    assert main._mqtt_ingestion_worker_count() == 1
+    monkeypatch.setenv("MQTT_INGESTION_WORKERS", "2")
+    try:
+        main._mqtt_ingestion_worker_count()
+    except RuntimeError as exc:
+        assert "reserved API database pool budget" in str(exc)
+    else:
+        raise AssertionError("worker configuration exceeded the available API pool budget")
 
 
 def test_consumer_rejects_worker_count_above_shared_api_pool_budget():
     from backend.app.main import TelemetryIn
     try:
-        make_consumer(lambda _payload: True, telemetry_model=TelemetryIn, worker_count=4)
+        make_consumer(lambda _payload: True, telemetry_model=TelemetryIn, worker_count=3)
     except ValueError as exc:
-        assert "existing API pool budget" in str(exc)
+        assert "reserved API pool budget" in str(exc)
     else:
         raise AssertionError("unbounded MQTT worker count unexpectedly accepted")
 

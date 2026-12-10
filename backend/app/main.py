@@ -244,13 +244,14 @@ def _mqtt_gateway_config() -> tuple[dict[str, Any], dict[str, str]]:
 mqtt_ingestion_consumer = None
 
 def _mqtt_ingestion_worker_count() -> int:
-    raw = os.getenv("MQTT_INGESTION_WORKERS", "3")
+    max_workers = min(2, max(1, POOL_SIZE - 1))
+    raw = os.getenv("MQTT_INGESTION_WORKERS", str(max_workers))
     try:
         count = int(raw)
     except (TypeError, ValueError) as exc:
-        raise RuntimeError("MQTT_INGESTION_WORKERS must be an integer from 1 to 3") from exc
-    if not 1 <= count <= 3:
-        raise RuntimeError("MQTT_INGESTION_WORKERS must be an integer from 1 to 3")
+        raise RuntimeError("MQTT_INGESTION_WORKERS must fit the reserved API database pool budget") from exc
+    if not 1 <= count <= max_workers:
+        raise RuntimeError("MQTT_INGESTION_WORKERS must fit the reserved API database pool budget")
     return count
 
 def ensure_local_demo_seed() -> None:

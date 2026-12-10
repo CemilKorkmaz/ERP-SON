@@ -30,7 +30,7 @@ class MqttIngestionConsumer:
                  host: str, port: int, username: str | None, password: str | None,
                  tls_ca_file: str | None, app_env: str, tls_cert_file: str | None = None,
                  tls_key_file: str | None = None, queue_size: int = 32,
-                 max_inflight: int = 16, worker_count: int = 3,
+                 max_inflight: int = 16, worker_count: int = 2,
                  session_expiry_seconds: int = 3600,
                  on_committed: Callable[[Any, bool], None] | None = None,
                  before_persist: Callable[[str], None] | None = None,
@@ -39,8 +39,8 @@ class MqttIngestionConsumer:
         if not 1 <= queue_size <= 128:
             raise ValueError("MQTT ingestion queue must be bounded to 1..128 messages")
         if (isinstance(worker_count, bool) or not isinstance(worker_count, int)
-                or not 1 <= worker_count <= 3):
-            raise ValueError("MQTT ingestion worker count must fit the existing API pool budget (1..3)")
+                or not 1 <= worker_count <= 2):
+            raise ValueError("MQTT ingestion worker count must fit the reserved API pool budget (1..2)")
         if not isinstance(allowed_gateways, dict) or not allowed_gateways:
             raise RuntimeError("MQTT ingestion requires an explicit Gateway allowlist")
         if not isinstance(ack_secrets, dict) or set(allowed_gateways) - set(ack_secrets):
