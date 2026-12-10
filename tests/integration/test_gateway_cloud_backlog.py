@@ -1480,7 +1480,8 @@ def _mqtt_queue_state(path: Path):
 
 
 def _mqtt_summary_before_http(queue_state: dict, gateway_log_summary: dict, *,
-        consumer_metrics: dict, consumer_queue_size: int, consumer_unfinished_tasks: int) -> dict:
+        consumer_metrics: dict, consumer_queue_size: int, consumer_unfinished_tasks: int,
+        consumer_connected: bool) -> dict:
     """Separate, bounded MQTT evidence using StoreAndForward.audit_summary's set/count schema."""
     audit = queue_state["audit"]
     categories = gateway_log_summary.get("categories", {})
@@ -1501,8 +1502,8 @@ def _mqtt_summary_before_http(queue_state: dict, gateway_log_summary: dict, *,
             if type(item.get("paho_return_code")) is int}),
         "paho_return_symbols": sorted({item["paho_return_symbol"] for item in failure_events
             if isinstance(item.get("paho_return_symbol"), str)}),
-        "consumer": {"metrics": dict(consumer_metrics), "queue_size": int(consumer_queue_size),
-            "unfinished_tasks": int(consumer_unfinished_tasks)}}
+        "consumer": {"connected": bool(consumer_connected), "metrics": dict(consumer_metrics),
+            "queue_size": int(consumer_queue_size), "unfinished_tasks": int(consumer_unfinished_tasks)}}
 
 
 def _mqtt_readonly_diagnostic_snapshot(path: Path):
@@ -2679,6 +2680,7 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
             "consumer_metrics": consumer.metrics}
         assert not control["pause_persist"] and not control["pause_ack"]
         assert control["persist_release"].is_set() and control["ack_release"].is_set()
+        assert consumer.connected.is_set(), "MQTT ingestion consumer is disconnected before HTTP switch"
         assert _wait_until(lambda: _mqtt_outgoing_qos1_count(consumer.client) == 0, 10), {
             "consumer_outgoing_qos1_pending": _mqtt_outgoing_qos1_count(consumer.client),
             "consumer_metrics": consumer.metrics}
@@ -2693,7 +2695,8 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         mqtt_gateway_summary = _gateway_log_summary(log_path)
         mqtt_summary = _mqtt_summary_before_http(mqtt_final_state, mqtt_gateway_summary,
             consumer_metrics=dict(consumer.metrics), consumer_queue_size=consumer._queue.qsize(),
-            consumer_unfinished_tasks=consumer._queue.unfinished_tasks)
+            consumer_unfinished_tasks=consumer._queue.unfinished_tasks,
+            consumer_connected=consumer.connected.is_set())
         print("::notice title=Phase 2.5.1 MQTT summary before HTTP::" +
             json.dumps(mqtt_summary, sort_keys=True, separators=(",", ":")))
         try:
@@ -2792,11 +2795,14 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         assert http_latency["count"] > 0 and http_requests > 0
 
         # F: replay the same ID twice, then publish newer and older timestamps for one machine.
+        current_stage = "mqtt_duplicate_latest_snapshot"
         publisher = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="phase251-test-publisher", protocol=mqtt.MQTTv5)
         publisher.username_pw_set(user, password)
         publisher.tls_set(ca_certs=ca_file); publisher.tls_insecure_set(False)
-        connected = threading.Event(); connect_result = []
+        connected = threading.Event(); connect_result = []; disconnect_result = []
         publisher.on_connect = lambda _c, _u, _f, reason, _p: (connect_result.append(int(getattr(reason, "value", reason))), connected.set())
+        publisher.on_disconnect = lambda _c, _u, _flags, reason, _p: disconnect_result.append(
+            int(getattr(reason, "value", reason)))
         publisher.connect(host, port, keepalive=10, clean_start=True)
         publisher.loop_start()
         assert connected.wait(5) and connect_result[-1] == 0
@@ -2808,9 +2814,25 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
                 "source":"simulation","quality":"GOOD","values":{"temperature_actual":value}}
             return {"schema_version":1,"batch_id":batch_id,"message_id":mid,"telemetry":payload}
         def publish_envelope(body):
-            info=publisher.publish(topic_for(*identity,"telemetry"),json.dumps(body),qos=1,retain=False)
-            info.wait_for_publish(timeout=5)
-            assert info.is_published()
+            for attempt in range(2):
+                if not _wait_until(publisher.is_connected, 5):
+                    raise AssertionError("MQTT acceptance publisher disconnected; "
+                        f"connect_reason={connect_result[-1] if connect_result else None}, "
+                        f"disconnect_reason_codes={disconnect_result[-5:]}")
+                try:
+                    info=publisher.publish(topic_for(*identity,"telemetry"),json.dumps(body),qos=1,retain=False)
+                    info.wait_for_publish(timeout=5)
+                    if info.is_published():
+                        return
+                except RuntimeError:
+                    # Retry only the same stable message identity after the client reconnects;
+                    # final DB and ACK reconciliation remains mandatory and unchanged.
+                    if attempt == 0 and _wait_until(publisher.is_connected, 5):
+                        continue
+                    raise AssertionError("MQTT acceptance publisher lost connection during publish; "
+                        f"connect_reason={connect_result[-1] if connect_result else None}, "
+                        f"disconnect_reason_codes={disconnect_result[-5:]}") from None
+            raise AssertionError("MQTT acceptance publisher did not complete QoS-1 delivery")
         rejects_before=consumer.metrics["rejected"]
         wrong_identity=envelope(str(uuid4()),str(uuid4()),now_utc,702.0)
         wrong_identity["telemetry"]["tenant_id"]="other-tenant"
@@ -2835,8 +2857,13 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
 
         # H: real Mosquitto ACLs reject cross-scope writes and retained telemetry; certificate and
         # password failures are tested against this same broker, not an in-memory fake.
+        current_stage = "mqtt_security_acl_probes"
         acl_results = _mqtt_acl_security_probe(host, port, ca_file, user, password,
         consumer_user, consumer_password, tmp_path)
+        acl_acceptance_keys = ("cross_tenant_publish_denied", "cross_tenant_subscribe_denied",
+            "retained_publish_denied", "retained_ack_publish_denied", "invalid_credentials_rejected",
+            "invalid_tls_ca_rejected", "gateway_ack_publish_denied")
+        security_acl_passed = all(acl_results.get(key) is True for key in acl_acceptance_keys)
         assert acl_results["cross_tenant_publish_denied"] is True
         assert acl_results["cross_tenant_subscribe_denied"] is True
         assert acl_results["retained_publish_denied"] is True
@@ -2847,6 +2874,7 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         assert consumer.metrics["rejected"] >= 1
 
         # Final reconciliation uses the actual OPC UA manifest, SQLite audit/outbox, app ACKs and PG rows.
+        current_stage = "mqtt_final_reconciliation"
         gateway_ids=set(final_gateway_queue["audit"]["generated_ids"])
         source_ids=read_source_ids()
         acked_ids=set(final_gateway_queue["audit"]["acknowledged_ids"])
@@ -2960,7 +2988,7 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
                 and valid_ack_preceded_deletion(e_id)),
             "duplicate_delivery_idempotent":dup_counts.get(duplicate_id)==1,
             "out_of_order_kept_latest_snapshot":str(snapshot.message_id)==newer_id,
-            "security_acl_passed":all(acl_results.values()),
+            "security_acl_passed":security_acl_passed,
             "payload_identity_mismatch_rejected":payload_identity_mismatch_rejected,
             "invalid_credentials_rejected":acl_results["invalid_credentials_rejected"],
             "invalid_tls_ca_rejected":acl_results["invalid_tls_ca_rejected"],

@@ -71,7 +71,8 @@ def test_mqtt_summary_preserves_set_based_audit_and_sender_codes_before_http():
         {"categories": {"gateway_mqtt_failure": [{"exception_class": "MqttPublishFailure",
             "source_exception_class": "OSError", "paho_return_code": 4,
             "paho_return_symbol": "CONN_REFUSED"}]}},
-        consumer_metrics={"persisted": 2}, consumer_queue_size=0, consumer_unfinished_tasks=0)
+        consumer_metrics={"persisted": 2}, consumer_queue_size=0, consumer_unfinished_tasks=0,
+        consumer_connected=True)
     assert summary["durable_generated_ids"] == summary["acknowledged_ids"] == 2
     assert summary["retry_events"] == 3
     assert summary["sender_exception_classes"] == ["MqttPublishFailure", "OSError"]
