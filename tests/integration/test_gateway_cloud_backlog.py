@@ -1276,7 +1276,7 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
     from backend.app.mqtt_ingestion import MqttIngestionConsumer
     from backend.scripts.cloud_ci_roles import MACHINES
     from mqtt_protocol import topic_for
-    from scripts.mqtt_acceptance import evaluate_mqtt_acceptance
+    from mqtt_acceptance import evaluate_mqtt_acceptance
     sys.path.insert(0, str(ROOT / "tests" / "integration"))
     from mqtt_security_helpers import probe as _mqtt_acl_security_probe
     import paho.mqtt.client as mqtt

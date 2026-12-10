@@ -55,6 +55,7 @@ class ShutdownProgress:
             "sender_acknowledged": 0,
             "sender_inserted": 0,
             "sender_idempotent_duplicates": 0,
+            "mqtt_transport_metrics": None,
         }
         self._write()
 
