@@ -23,7 +23,7 @@ from uuid import UUID
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import select, text, tuple_, event
+from sqlalchemy import select, text, tuple_, event, func
 from sqlalchemy.exc import IntegrityError, TimeoutError as SQLAlchemyTimeoutError
 
 from .database import (Base, SessionLocal, engine, POOL_SIZE, MAX_OVERFLOW,
@@ -309,6 +309,8 @@ async def lifespan(_app):
     consumer_enabled = os.getenv("MQTT_INGESTION_ENABLED", "false").lower() == "true"
     if consumer_enabled:
         from .mqtt_ingestion import MqttIngestionConsumer
+        from .mqtt_test_faults import MqttTestFaults
+        mqtt_test_faults = MqttTestFaults.from_environment()
         allowed, ack_secrets = _mqtt_gateway_config()
         loop = asyncio.get_running_loop()
         def committed_to_ui(payload, created):
@@ -322,7 +324,26 @@ async def lifespan(_app):
             tls_ca_file=os.getenv("MQTT_TLS_CA"), tls_cert_file=os.getenv("MQTT_TLS_CERT"),
             tls_key_file=os.getenv("MQTT_TLS_KEY"), app_env=os.getenv("APP_ENV", "local"),
             worker_count=_mqtt_ingestion_worker_count(),
-            on_committed=committed_to_ui)
+            on_committed=committed_to_ui,
+            before_persist=(mqtt_test_faults.before_persist if mqtt_test_faults else None),
+            before_ack_publish=(mqtt_test_faults.before_ack_publish if mqtt_test_faults else None))
+        if mqtt_test_faults:
+            def publish_forged_ack(message_id: str, batch_id: str) -> bool:
+                from mqtt_protocol import make_application_ack, topic_for
+                identity_key = next(iter(allowed), "")
+                identity = tuple(identity_key.split("/"))
+                if len(identity) != 3:
+                    return False
+                ack = make_application_ack(secret="phase252-intentionally-invalid-forged-ack-key",
+                    identity=identity, message_id=message_id, batch_id=batch_id, duplicate=False)
+                info = mqtt_ingestion_consumer.client.publish(
+                    topic_for(*identity, "ingestion-ack"),
+                    json.dumps(ack, separators=(",", ":"), allow_nan=False), qos=1, retain=False)
+                if info.rc != 0:
+                    return False
+                info.wait_for_publish(timeout=5)
+                return bool(info.is_published())
+            mqtt_test_faults.set_forged_ack_publisher(publish_forged_ack)
         mqtt_ingestion_consumer.start()
     try: yield
     finally:
@@ -840,6 +861,176 @@ def health() -> dict[str, str]:
         with engine.connect() as conn: conn.execute(text("SELECT 1"))
     except Exception as exc: raise HTTPException(503, "Database unavailable") from exc
     return {"status": "ok", "database": "connected"}
+
+def _current_runtime_role_session_count(connection=None) -> int | None:
+    """Count actual PostgreSQL sessions for the API's current restricted role.
+
+    The value is deliberately unavailable on non-PostgreSQL development databases. The
+    Phase 2.5.2 runner treats an unavailable count as missing evidence, not as zero.
+    """
+    if getattr(engine.dialect, "name", None) != "postgresql":
+        return None
+    try:
+        if connection is not None:
+            value = connection.execute(text(
+                "SELECT count(*) FROM pg_stat_activity WHERE usename = current_user"
+            )).scalar_one()
+        else:
+            with engine.connect() as db:
+                value = db.execute(text(
+                    "SELECT count(*) FROM pg_stat_activity WHERE usename = current_user"
+                )).scalar_one()
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            return None
+        return value
+    except Exception:
+        return None
+
+
+def _authorize_mqtt_test_evidence(token: str | None) -> bool:
+    expected_token = os.getenv("ERPSON_MQTT_TEST_EVIDENCE_TOKEN", "")
+    return bool(expected_token and token and hmac.compare_digest(expected_token, token))
+
+
+@app.get("/health/mqtt-ingestion")
+def mqtt_ingestion_health(
+        x_erpson_mqtt_test_token: str | None = Header(default=None)) -> dict[str, Any]:
+    """Return bounded consumer lifecycle and pool evidence only to the cloud-test runner."""
+    if APP_ENV != "cloud_test" or not _authorize_mqtt_test_evidence(x_erpson_mqtt_test_token):
+        raise HTTPException(404, "Not found")
+    consumer = mqtt_ingestion_consumer
+    pool = db_diagnostics.pool_snapshot(engine.pool, POOL_SIZE, MAX_OVERFLOW,
+        POOL_TIMEOUT_SECONDS, CONNECT_TIMEOUT_SECONDS)
+    pool_evidence = {"api_process_id": os.getpid(), "pool_size": pool["configured_pool_size"],
+        "max_overflow": pool["configured_max_overflow"],
+        "pool_checked_out": pool["active_checked_out_connections"],
+        "peak_checked_out_connections": pool["peak_checked_out_connections"],
+        "peak_overflow": pool["peak_overflow"],
+        "current_runtime_role_sessions": _current_runtime_role_session_count()}
+    if consumer is None:
+        return {**pool_evidence, "enabled": False, "connected": False, "queue_size": 0,
+                "unfinished_tasks": 0, "worker_count": 0, "workers_alive": 0,
+                "network_loop_alive": False, "shared_api_mqtt_engine": False, "metrics": {}}
+    with consumer._metrics_lock:
+        metrics = {key: int(value) for key, value in consumer.metrics.items()
+                   if isinstance(value, int) and not isinstance(value, bool)}
+    shared_engine = (SessionLocal.kw.get("bind") is engine
+        and consumer.persist_batch is persist_batch_sync)
+    return {**pool_evidence, "enabled": True, "connected": consumer.connected.is_set(),
+            "queue_size": consumer._queue.qsize(),
+            "unfinished_tasks": consumer._queue.unfinished_tasks,
+            "worker_count": len(consumer._workers),
+            "workers_alive": sum(worker.is_alive() for worker in consumer._workers),
+            "network_loop_alive": bool(consumer.network.thread and consumer.network.thread.is_alive()),
+            "shared_api_mqtt_engine": shared_engine,
+            "connect_reason_code": consumer._connect_reason_code,
+            "subscribe_reason_codes": list(consumer._subscribe_reason_codes),
+            "metrics": metrics}
+
+
+class MqttEvidenceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tenant_id: str = Field(min_length=1, max_length=100)
+    factory_id: str = Field(min_length=1, max_length=100)
+    gateway_id: str = Field(min_length=1, max_length=100)
+    message_ids: list[UUID] = Field(min_length=1, max_length=250)
+    include_snapshots: bool = False
+    since_utc: datetime | None = None
+    include_recent_identity_rows: bool = False
+
+
+@app.post("/health/mqtt-ingestion/evidence")
+def mqtt_ingestion_evidence(body: MqttEvidenceRequest,
+        x_erpson_mqtt_test_token: str | None = Header(default=None)) -> dict[str, Any]:
+    """Return hash-keyed, bounded reconciliation from the actual API process/pool.
+
+    This endpoint is deliberately unavailable outside cloud_test and requires a fresh
+    runner-local bearer-equivalent header. Raw message IDs never leave this process.
+    """
+    if APP_ENV != "cloud_test":
+        raise HTTPException(404, "Not found")
+    if not _authorize_mqtt_test_evidence(x_erpson_mqtt_test_token):
+        raise HTTPException(404, "Not found")
+    identity_key = f"{body.tenant_id}/{body.factory_id}/{body.gateway_id}"
+    allowed, _ = _mqtt_gateway_config()
+    if identity_key not in allowed:
+        raise HTTPException(404, "Not found")
+    if (body.include_recent_identity_rows
+            and (body.since_utc is None or body.since_utc.utcoffset() is None)):
+        raise HTTPException(422, "A timezone-aware test start is required for recent-row evidence")
+    raw_ids = [str(value) for value in body.message_ids]
+    if len(raw_ids) != len(set(raw_ids)):
+        raise HTTPException(422, "Duplicate evidence identifiers are not accepted")
+    fingerprints = {value: hashlib.sha256(value.encode("utf-8")).hexdigest() for value in raw_ids}
+    with SessionLocal() as db:
+        telemetry_counts = db.execute(select(Telemetry.message_id, func.count(Telemetry.id))
+            .where(Telemetry.message_id.in_(raw_ids), Telemetry.tenant_id == body.tenant_id,
+                Telemetry.factory_id == body.factory_id, Telemetry.gateway_id == body.gateway_id)
+            .group_by(Telemetry.message_id)).all()
+        receipt_counts = db.execute(select(TelemetryIngestionReceipt.message_id,
+                func.count(TelemetryIngestionReceipt.message_id))
+            .where(TelemetryIngestionReceipt.message_id.in_(raw_ids),
+                TelemetryIngestionReceipt.tenant_id == body.tenant_id,
+                TelemetryIngestionReceipt.factory_id == body.factory_id,
+                TelemetryIngestionReceipt.gateway_id == body.gateway_id)
+            .group_by(TelemetryIngestionReceipt.message_id)).all()
+        telemetry_by_id = {str(message_id): int(count) for message_id, count in telemetry_counts}
+        receipt_by_id = {str(message_id): int(count) for message_id, count in receipt_counts}
+        snapshot_evidence = {}
+        if body.include_snapshots:
+            snapshots = db.scalars(select(MachineLatestValue).where(
+                MachineLatestValue.tenant_id == body.tenant_id,
+                MachineLatestValue.factory_id == body.factory_id,
+                MachineLatestValue.gateway_id == body.gateway_id)
+                .order_by(MachineLatestValue.machine_id).limit(1001)).all()
+            if len(snapshots) > 1000:
+                raise HTTPException(413, "Snapshot evidence exceeded its fixed row limit")
+            for row in snapshots:
+                encoded = json.dumps(row.values_json, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                snapshot_evidence[row.machine_id] = {
+                    "message_id_sha256": hashlib.sha256(str(row.message_id).encode("utf-8")).hexdigest(),
+                    "timestamp": _utc_iso(row.timestamp),
+                    "values_sha256": hashlib.sha256(encoded.encode("utf-8")).hexdigest(),
+                }
+        runtime_role_sessions = _current_runtime_role_session_count(db)
+        recent_telemetry_hashes: list[str] = []
+        recent_receipt_hashes: list[str] = []
+        if body.include_recent_identity_rows:
+            recent_telemetry = db.scalars(select(Telemetry.message_id).where(
+                Telemetry.tenant_id == body.tenant_id, Telemetry.factory_id == body.factory_id,
+                Telemetry.gateway_id == body.gateway_id, Telemetry.received_at >= body.since_utc)
+                .limit(10001)).all()
+            recent_receipts = db.scalars(select(TelemetryIngestionReceipt.message_id).where(
+                TelemetryIngestionReceipt.tenant_id == body.tenant_id,
+                TelemetryIngestionReceipt.factory_id == body.factory_id,
+                TelemetryIngestionReceipt.gateway_id == body.gateway_id,
+                TelemetryIngestionReceipt.accepted_at >= body.since_utc).limit(10001)).all()
+            if len(recent_telemetry) > 10000 or len(recent_receipts) > 10000:
+                raise HTTPException(413, "Recent runner identity evidence exceeded its fixed row limit")
+            recent_telemetry_hashes = sorted(hashlib.sha256(str(value).encode("utf-8")).hexdigest()
+                for value in recent_telemetry)
+            recent_receipt_hashes = sorted(hashlib.sha256(str(value).encode("utf-8")).hexdigest()
+                for value in recent_receipts)
+    consumer = mqtt_ingestion_consumer
+    shared_engine = bool(consumer is not None and SessionLocal.kw.get("bind") is engine
+        and consumer.persist_batch is persist_batch_sync)
+    pool = db_diagnostics.pool_snapshot(engine.pool, POOL_SIZE, MAX_OVERFLOW,
+        POOL_TIMEOUT_SECONDS, CONNECT_TIMEOUT_SECONDS)
+    return {
+        "api_process_id": os.getpid(),
+        "shared_api_mqtt_engine": shared_engine,
+        "peak_checked_out_connections": pool["peak_checked_out_connections"],
+        "api_pool_size": pool["configured_pool_size"],
+        "max_overflow": pool["configured_max_overflow"],
+        "current_runtime_role_sessions": runtime_role_sessions,
+        "records": {fingerprints[message_id]: {
+            "telemetry_rows": telemetry_by_id.get(message_id, 0),
+            "receipt_rows": receipt_by_id.get(message_id, 0),
+        } for message_id in raw_ids},
+        "snapshots": snapshot_evidence,
+        "recent_telemetry_ids_sha256": recent_telemetry_hashes,
+        "recent_receipt_ids_sha256": recent_receipt_hashes,
+    }
 
 @app.post("/api/telemetry/ingest")
 async def ingest_rest(payload: TelemetryIn, x_gateway_token: str | None = Header(default=None)) -> dict[str, Any]:

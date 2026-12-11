@@ -308,3 +308,67 @@ def test_gateway_backlog_report_is_in_general_report_and_duration_is_selected(tm
     assert report["gateway_backlog_e2e"]["timing_coverage_notes"] is not None
     assert "Gateway historical backlog and live telemetry" in markdown
     assert "158257.513" in markdown
+
+
+def test_phase252_mqtt_cloud_report_sanitizes_runtime_pool_evidence_and_raw_ids(tmp_path):
+    mqtt = tmp_path / "gateway-mqtt.json"
+    mqtt.write_text(json.dumps({
+        "schema_version": 2, "test": "phase252_gateway_mqtt",
+        "profile": "phase252_gateway_mqtt", "status": "blocked", "passed": False,
+        "workload_started": False, "secret_free": True,
+        "tested_commit": "a" * 40, "run_id": "a1b2c3d4e5f67890",
+        "github_run_id": "123456789", "github_run_attempt": "2",
+        "real_supabase_validation_status": "unverified_pending_owner_run",
+        "failure_category": "preflight_blocked", "failed_conditions": ["preflight_blocked"],
+        "database_sqlstate_summary": {"failure_event_count": 1,
+            "sqlstate_counts": {"53300": 1, "NOT_A_CODE": 5},
+            "error_category_counts": {"postgres_connection_limit": 1, "private": 3}},
+        "sender_health_evidence": {"metric_sample_count": 19, "healthy": True,
+            "send_calls": 12, "successful_send_calls": 11, "acknowledged_messages": 30,
+            "network_loop_alive": True, "sender_task_alive": True,
+            "last_exception_class": "MqttPublishFailure", "url": "mqtts://private"},
+        "paho_failure_summary": {"failure_event_count": 2, "recoverable_event_count": 2,
+            "paho_return_codes": [{"code": 4, "symbol": "CONN_REFUSED", "count": 2},
+                {"code": 5, "symbol": "PRIVATE_SECRET", "count": 9},
+                {"code": 6, "symbol": ["PRIVATE_SECRET"], "count": 1}],
+            "exception_classes": ["MqttPublishFailure", "mqtts://private"]},
+        "connection_budget": {
+            "role_limit": 4, "api_pool_size": 3, "max_overflow": 0,
+            "reserved_connections": 1, "planned_total_with_reserve": 4,
+            "peak_runtime_sessions": 3, "runtime_session_sample_count": 22,
+            "runtime_session_monitor_error_count": 0,
+            "peak_checked_out_connections": 3, "api_process_count": 1,
+            "gateway_direct_database_clients": 0, "shared_api_mqtt_engine": True,
+        },
+        "database_url": "postgresql://user:REPORT_SECRET@host/private",
+        "access_token": "JWT_REPORT_SECRET", "message_ids": ["RAW_PHASE252_ID"],
+    }))
+    output = tmp_path / "mqtt-general-report"
+    result = subprocess.run([
+        sys.executable, str(ROOT / "scripts/cloud_integration_report.py"),
+        "--gateway-mqtt", str(mqtt), "--gateway-mqtt-requested",
+        "--workflow-status", "success", "--output-dir", str(output),
+    ], capture_output=True, text=True, check=False)
+    assert result.returncode != 0
+    rendered = (output / "cloud-integration-report.json").read_text()
+    markdown = (output / "cloud-integration-report.md").read_text()
+    for forbidden in ("REPORT_SECRET", "JWT", "RAW_PHASE252_ID", "postgresql://"):
+        assert forbidden not in rendered + markdown
+    report = json.loads(rendered)
+    budget = report["gateway_mqtt_phase252"]["connection_budget"]
+    assert budget["peak_runtime_sessions"] == 3
+    assert budget["runtime_session_sample_count"] == 22
+    assert budget["runtime_session_monitor_error_count"] == 0
+    assert budget["peak_checked_out_connections"] == 3
+    clean_mqtt = report["gateway_mqtt_phase252"]
+    assert clean_mqtt["tested_commit"] == "a" * 40
+    assert clean_mqtt["github_run_id"] == "123456789"
+    assert clean_mqtt["github_run_attempt"] == 2
+    assert clean_mqtt["database_sqlstate_summary"]["sqlstate_counts"] == {"53300": 1}
+    assert clean_mqtt["database_sqlstate_summary"]["error_category_counts"] == {"postgres_connection_limit": 1}
+    assert clean_mqtt["sender_health_evidence"]["healthy"] is True
+    assert clean_mqtt["paho_failure_summary"]["paho_return_codes"] == [
+        {"code": 4, "symbol": "CONN_REFUSED", "count": 2}]
+    assert "mqtts://private" not in rendered + markdown
+    assert "private" not in clean_mqtt["database_sqlstate_summary"]["error_category_counts"]
+    assert "Phase 2.5.2 protected Gateway MQTT transport" in markdown

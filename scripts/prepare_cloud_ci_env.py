@@ -75,6 +75,42 @@ def _write_blocked_recovery_report() -> None:
     markdown.chmod(0o600)
 
 
+def _write_blocked_gateway_mqtt_report() -> None:
+    if "--require-gateway-mqtt" not in sys.argv:
+        return
+    path_value = os.getenv("ERPSON_CLOUD_GATEWAY_MQTT_REPORT", "")
+    if not path_value:
+        return
+    report = {
+        "schema_version": 2, "test": "phase252_gateway_mqtt",
+        "profile": "phase252_gateway_mqtt", "status": "blocked", "passed": False,
+        "failure_category": "cloud_preparation_blocked",
+        "failed_conditions": ["cloud_preparation_blocked"], "workload_started": False,
+        "scenario_results": {name: {"status": "blocked", "duration_seconds": None} for name in (
+            "normal_120s", "historical_3500_live", "broker_120s_recovery",
+            "same_sqlite_gateway_restart", "commit_lost_ack_retry",
+            "puback_before_persistence", "duplicate_out_of_order_latest",
+            "tenant_and_transport_security")},
+        "final_queue_measurements": {name: None for name in (
+            "pending", "live_pending", "history_pending", "in_flight",
+            "blocked_pending", "failed", "error_queue", "retry_deferred")},
+        "cleanup_attempted": False, "cleanup_succeeded": None,
+        "secret_free": True, "real_supabase_validation_status": "unverified_pending_owner_run",
+    }
+    path = Path(path_value)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temporary.chmod(0o600)
+    temporary.replace(path)
+    path.chmod(0o600)
+    path.with_suffix(".md").write_text(
+        "# Phase 2.5.2 MQTT acceptance\n\n- Status: **BLOCKED**\n"
+        "- The protected runner did not start; no workload evidence was accepted.\n",
+        encoding="utf-8")
+    path.with_suffix(".md").chmod(0o600)
+
+
 def _write_blocked_soak_report() -> None:
     if "--require-gateway-soak" not in sys.argv:
         return
@@ -96,6 +132,7 @@ def _write_blocked_soak_report() -> None:
 def stop(message: str) -> None:
     _write_blocked_recovery_report()
     _write_blocked_soak_report()
+    _write_blocked_gateway_mqtt_report()
     print(f"Configuration blocked: {message}", file=sys.stderr)
     raise SystemExit(2)
 
@@ -108,6 +145,7 @@ def main() -> int:
     parser.add_argument("--require-gateway-backlog", action="store_true")
     parser.add_argument("--require-gateway-offline-recovery", action="store_true")
     parser.add_argument("--require-gateway-soak", action="store_true")
+    parser.add_argument("--require-gateway-mqtt", action="store_true")
     required_args = parser.parse_args()
     root = Path(os.environ.get("RUNNER_TEMP", "/tmp")).resolve()
     expected_host = os.environ.get("ERPSON_EXPECTED_DB_HOST", "").strip()
@@ -119,11 +157,14 @@ def main() -> int:
     run_gateway_backlog = os.environ.get("RUN_GATEWAY_BACKLOG", "false").lower() == "true"
     run_gateway_offline_recovery = os.environ.get("RUN_GATEWAY_OFFLINE_RECOVERY", "false").lower() == "true"
     run_gateway_soak = os.environ.get("RUN_GATEWAY_SOAK", "false").lower() == "true"
+    run_gateway_mqtt = os.environ.get("RUN_GATEWAY_MQTT", "false").lower() == "true"
     run_burst_diagnostic = os.environ.get("RUN_BURST_DIAGNOSTIC", "false").lower() == "true"
     if required_args.require_gateway_offline_recovery and not run_gateway_offline_recovery:
         stop("offline recovery authorization input must be enabled for the selected protected profile")
     if required_args.require_gateway_soak and not run_gateway_soak:
         stop("Gateway soak authorization input must be enabled for the selected protected profile")
+    if required_args.require_gateway_mqtt and not run_gateway_mqtt:
+        stop("Gateway MQTT authorization input must be enabled for the selected protected profile")
     connection_budget_report = os.environ.get("ERPSON_CLOUD_CONNECTION_BUDGET_REPORT", "").strip()
     runtime_connections_file = os.environ.get("ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE", "").strip()
     if os.environ.get("ERPSON_CLOUD_TEST_ENABLED") != "true":
@@ -132,9 +173,9 @@ def main() -> int:
         stop("configured Supabase project ref does not match the authorized project")
     if not expected_host or not ca_b64 or not runtime_raw:
         stop("runtime DSN, expected host, or CA bundle is missing")
-    if (required_args.require_benchmark or required_args.require_burst_diagnostic or required_args.require_opcua_e2e or required_args.require_gateway_backlog or required_args.require_gateway_offline_recovery or required_args.require_gateway_soak) and (not cleanup_raw or not gateway_token):
+    if (required_args.require_benchmark or required_args.require_burst_diagnostic or required_args.require_opcua_e2e or required_args.require_gateway_backlog or required_args.require_gateway_offline_recovery or required_args.require_gateway_soak or required_args.require_gateway_mqtt) and (not cleanup_raw or not gateway_token):
         stop("cloud write test requires the dedicated scoped cleanup DSN and CI Gateway token")
-    if (required_args.require_opcua_e2e or required_args.require_gateway_backlog or required_args.require_gateway_offline_recovery or required_args.require_gateway_soak) and os.environ.get("ERPSON_CLOUD_OPCUA_E2E_ENABLED") != "true":
+    if (required_args.require_opcua_e2e or required_args.require_gateway_backlog or required_args.require_gateway_offline_recovery or required_args.require_gateway_soak or required_args.require_gateway_mqtt) and os.environ.get("ERPSON_CLOUD_OPCUA_E2E_ENABLED") != "true":
         stop("Gateway/OPC UA cloud E2E additionally requires ERPSON_CLOUD_OPCUA_E2E_ENABLED=true")
     if gateway_token and (len(gateway_token) < 32 or "\n" in gateway_token or "\r" in gateway_token):
         stop("test gateway token must be a single-line random value of at least 32 characters")
@@ -190,6 +231,7 @@ def main() -> int:
         "ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_E2E_ENABLED": "1" if run_gateway_offline_recovery else "0",
         "ERPSON_CLOUD_GATEWAY_SOAK_E2E_ENABLED": "1" if run_gateway_soak else "0",
         "ERPSON_GATEWAY_SOAK_PROFILE": "long" if run_gateway_soak else "",
+        "ERPSON_CLOUD_GATEWAY_MQTT_E2E_ENABLED": "1" if run_gateway_mqtt else "0",
         # Preserve the validated owner authorization exactly; protected Gateway profiles above
         # require the value to be literal "true" before an env file can be materialized.
         "ERPSON_CLOUD_OPCUA_E2E_ENABLED": os.environ.get("ERPSON_CLOUD_OPCUA_E2E_ENABLED", ""),

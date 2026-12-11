@@ -34,7 +34,7 @@ class MqttIngestionConsumer:
                  max_inflight: int = 16, worker_count: int = 2,
                  session_expiry_seconds: int = 3600,
                  on_committed: Callable[[Any, bool], None] | None = None,
-                 before_persist: Callable[[str], None] | None = None,
+                 before_persist: Callable[[str, str], None] | None = None,
                  before_ack_publish: Callable[[str], None] | None = None,
                  persist_batch: Callable[[list[Any]], list[dict[str, Any]]] | None = None,
                  batch_size: int = 32):

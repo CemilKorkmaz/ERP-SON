@@ -911,6 +911,426 @@ def burst_diagnostic_passed(data):
         and data.get("burst_workers") == 6)
 
 
+
+PHASE252_MQTT_SCENARIOS = (
+    "normal_120s", "historical_3500_live", "broker_120s_recovery",
+    "same_sqlite_gateway_restart", "commit_lost_ack_retry",
+    "puback_before_persistence", "duplicate_out_of_order_latest",
+    "tenant_and_transport_security",
+)
+PHASE252_MQTT_QUEUE_KEYS = (
+    "pending", "live_pending", "history_pending", "in_flight",
+    "blocked_pending", "failed", "error_queue", "retry_deferred",
+)
+PHASE252_MQTT_MEASUREMENTS = (
+    "source_to_application_ack_ms", "mqtt_transport_latency_ms", "gateway_cpu_percent",
+    "gateway_rss_bytes", "publish_frequency_per_second", "retry_count", "max_inflight",
+    "source_cadence_seconds", "throughput_messages_per_second",
+)
+PHASE252_MQTT_FAILURE_CODES = frozenset({
+    "api_mqtt_readiness_timeout",
+    "api_server_exited_before_readiness",
+    "mqtt_initial_source_read_timeout",
+    "mqtt_backlog_free_initial_ack_timeout",
+    "mqtt_initial_queue_not_empty_before_history",
+    "mqtt_precommit_hold_not_observed",
+    "mqtt_precommit_release_ack_timeout",
+    "mqtt_postcommit_ack_drop_not_observed",
+    "mqtt_lost_ack_same_id_retry_timeout",
+    "mqtt_history_backlog_drain_timeout",
+    "mqtt_broker_restart_reconnect_timeout",
+    "mqtt_outage_backlog_drain_timeout",
+    "mqtt_gateway_exited_during_steady_window",
+    "mqtt_live_sampling_did_not_overlap_history",
+    "mqtt_gateway_exited_during_comparison_window",
+    "mqtt_equivalent_steady_window_unreconciled",
+    "mqtt_gateway_process_missing_before_restart",
+    "http_control_queue_drain_timeout",
+    "gateway_already_running", "gateway_config_unavailable", "gateway_transport_invalid",
+    "gateway_exited_during_startup", "gateway_startup_timeout",
+})
+PHASE252_MQTT_CLEANUP_FAILURE_CODES = frozenset({
+    "disposable_cleanup_profile_invalid",
+    "disposable_cleanup_database_invalid",
+    "disposable_cleanup_database_scope_invalid",
+    "disposable_cleanup_fixture_invalid",
+    "disposable_cleanup_runtime_role_invalid",
+    "disposable_cleanup_fixture_identity_invalid",
+    "disposable_cleanup_machine_scope_invalid",
+    "disposable_cleanup_recent_heartbeat",
+    "disposable_cleanup_message_id_invalid",
+    "disposable_cleanup_health_id_invalid",
+    "disposable_cleanup_verification_failed",
+} | {f"disposable_cleanup_failed_{name}" for name in (
+    "AssertionError", "ConnectionError", "DatabaseError", "DBAPIError", "IntegrityError",
+    "InterfaceError", "InvalidRequestError", "OperationalError", "ProgrammingError",
+    "PendingRollbackError", "RuntimeError", "SQLAlchemyError", "StatementError",
+    "TimeoutError", "OSError", "ValueError")})
+PHASE252_MQTT_FAILURE_STAGES = frozenset({
+    "environment_validation", "opcua_simulator_startup", "api_startup",
+    "mqtt_gateway_startup", "initial_source_read", "initial_application_ack",
+    "initial_queue_drain", "historical_seed", "precommit_probe",
+    "precommit_ack_release", "lost_ack_retry", "steady_workload_window",
+    "historical_backlog_drain", "mqtt_comparison_window", "broker_interruption",
+    "broker_restart_recovery", "gateway_shutdown", "security_probes",
+    "http_control_workload", "final_evidence_collection",
+})
+PHASE252_MQTT_API_STARTUP_CATEGORIES = frozenset({
+    "disposable_profile_invalid", "connection_budget_invalid",
+    "disposable_database_runtime_scope_invalid", "disposable_database_preflight_failed",
+    "connection_budget_exceeded", "budget_report_write_failed",
+})
+PHASE252_MQTT_API_STARTUP_STAGES = frozenset({
+    "configuration", "connection_budget_preflight", "postgresql_connection",
+})
+
+
+def _sanitize_mqtt_metric(value):
+    if not isinstance(value, dict):
+        return None
+    clean = {"count": value.get("count") if type(value.get("count")) is int and value["count"] >= 0 else None}
+    for key in ("p50", "p95", "max"):
+        clean[key] = _safe_number(value.get(key))
+    return clean
+
+
+def _sanitize_mqtt_startup_diagnostic(startup, *, include_preflight_codes=False):
+    if not isinstance(startup, dict):
+        return None
+    category, stage = startup.get("category"), startup.get("stage")
+    exception_class = startup.get("exception_class")
+    line_count = startup.get("line_count")
+    frames = startup.get("traceback_frames")
+    safe_frames = [{"function": frame.get("function"), "line": frame.get("line")}
+        for frame in (frames[:8] if isinstance(frames, list) else [])
+        if isinstance(frame, dict)
+        and isinstance(frame.get("function"), str)
+        and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", frame["function"])
+        and type(frame.get("line")) is int and 0 <= frame["line"] <= 100000]
+    return {
+        "category": category if include_preflight_codes and isinstance(category, str)
+            and category in PHASE252_MQTT_API_STARTUP_CATEGORIES else None,
+        "stage": stage if include_preflight_codes and isinstance(stage, str)
+            and stage in PHASE252_MQTT_API_STARTUP_STAGES else None,
+        "exception_class": exception_class if isinstance(exception_class, str)
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", exception_class) else None,
+        "traceback_seen": startup.get("traceback_seen")
+            if isinstance(startup.get("traceback_seen"), bool) else None,
+        "error_line_seen": startup.get("error_line_seen")
+            if isinstance(startup.get("error_line_seen"), bool) else None,
+        "line_count": line_count if type(line_count) is int and 0 <= line_count <= 100000 else None,
+        "traceback_frames": safe_frames,
+    }
+
+
+def sanitize_gateway_mqtt(raw, requested=False):
+    """Strict field allowlist for Phase 2.5.2 MQTT reports from isolated or protected runs."""
+    if not isinstance(raw, dict):
+        return {"status": "report missing" if requested else "not selected",
+                "profile_selected": bool(requested), "passed": False if requested else None,
+                "failure_category": "report_missing" if requested else None,
+                "failed_conditions": ["mqtt_report_missing"] if requested else [],
+                "cleanup_attempted": None, "cleanup_succeeded": None}
+    clean = {"profile_selected": bool(requested)}
+    for key in ("schema_version", "independent_source_count", "durable_enqueue_count", "attempted_count",
+                "application_ack_count", "telemetry_count", "receipt_count", "sampled_source_count",
+                "seeded_historical_count", "historical_seed_count", "machine_count",
+                "configured_sample_interval_seconds", "steady_workload_duration_seconds",
+                "live_source_ids_during_history", "historical_acks_during_live_window", "broker_outage_seconds",
+                "missing_ids", "unknown_ids", "unexpected_ids", "unexpected_receipt_ids",
+                "duplicate_telemetry_rows", "duplicate_receipt_rows", "unresolved_ids",
+                "unexplained_sqlstate_error_count", "duration_seconds", "historical_ack_throughput_per_second",
+                "backlog_recovery_seconds", "retries", "attempt_events", "transport_error_count",
+                "rejected_message_count", "sqlite_bytes", "sqlite_wal_bytes"):
+        value = raw.get(key)
+        if type(value) is int and value >= 0:
+            clean[key] = value
+        elif (key in {"steady_workload_duration_seconds", "broker_outage_seconds", "duration_seconds",
+                      "historical_ack_throughput_per_second", "backlog_recovery_seconds"}
+              and _safe_number(value) is not None and _safe_number(value) >= 0):
+            clean[key] = _safe_number(value)
+        else:
+            clean[key] = None
+    for key in ("test", "profile", "status", "failure_category", "tested_commit", "run_id",
+                "github_run_id", "github_run_attempt", "sqlite_integrity", "real_supabase_validation_status"):
+        value = raw.get(key)
+        if key == "test":
+            clean[key] = "phase252_gateway_mqtt"
+        elif key == "profile":
+            clean[key] = value if value == "phase252_gateway_mqtt" else "other"
+        elif key == "status":
+            clean[key] = value if value in {"passed", "failed", "blocked", "running"} else "other"
+        elif key == "failure_category":
+            clean[key] = value if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_:-]{1,100}", value) else None
+        elif key == "tested_commit":
+            clean[key] = value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) else None
+        elif key == "run_id":
+            clean[key] = value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{12,32}", value) else None
+        elif key == "github_run_id":
+            clean[key] = value if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value) else None
+        elif key == "github_run_attempt":
+            try:
+                attempt = int(value)
+            except (TypeError, ValueError):
+                attempt = 0
+            clean[key] = attempt if 1 <= attempt <= 100 else None
+        elif key == "sqlite_integrity":
+            clean[key] = value if value in {"ok", "failed"} else None
+        elif key == "real_supabase_validation_status":
+            clean[key] = value if value in {"unverified_pending_owner_run", "owner_run_passed_reviewed"} else "unverified_pending_owner_run"
+    for key in ("passed", "workload_started", "historical_manifest_unique", "sampled_and_historical_disjoint",
+                "outage_sampling_continued", "broker_restart_reconnected", "sender_operational_after_recoverable_failure",
+                "broker_session_loss_recovered", "same_file_gateway_restart_recovered",
+                "puback_without_commit_kept_sqlite_pending", "commit_without_application_ack_kept_sqlite_pending",
+                "same_id_retry_after_withheld_ack", "delete_only_after_valid_application_ack",
+                "duplicate_delivery_idempotent", "out_of_order_kept_latest_snapshot",
+                "tenant_isolation_proven", "unauthorized_publication_rejected", "forged_ack_rejected",
+                "retained_message_rejected", "invalid_credentials_rejected", "untrusted_tls_rejected",
+                "payload_identity_mismatch_rejected", "security_acl_passed", "retained_ack_publish_denied",
+                "sender_lifecycle_healthy", "snapshots_match_latest_source",
+                "graceful_shutdown", "scoped_cleanup_succeeded", "secret_free"):
+        clean[key] = raw.get(key) if isinstance(raw.get(key), bool) else None
+    for key in ("cleanup_attempted", "cleanup_succeeded"):
+        clean[key] = raw.get(key) if isinstance(raw.get(key), bool) else None
+    failures = raw.get("failed_conditions")
+    clean["failed_conditions"] = [item if isinstance(item, str) and re.fullmatch(r"[a-zA-Z0-9_:-]{1,100}", item)
+                                   else "other" for item in failures[:60]] if isinstance(failures, list) else []
+    queue = raw.get("final_queue_measurements")
+    clean["final_queue_measurements"] = {key: (queue.get(key) if type(queue.get(key)) is int and queue[key] >= 0 else None)
+        for key in PHASE252_MQTT_QUEUE_KEYS} if isinstance(queue, dict) else {key: None for key in PHASE252_MQTT_QUEUE_KEYS}
+    checks = raw.get("id_set_reconciliation")
+    allowed_checks = ("source_equals_durable_enqueue", "durable_enqueue_equals_attempted",
+        "attempted_equals_application_ack", "application_ack_equals_persisted_telemetry",
+        "persisted_telemetry_equals_receipts", "no_missing_ids", "no_unexpected_ids",
+        "no_unexpected_receipt_ids", "no_duplicate_telemetry_ids", "no_duplicate_receipt_ids",
+        "no_unresolved_ids")
+    clean["id_set_reconciliation"] = {key: checks.get(key) if isinstance(checks, dict) and isinstance(checks.get(key), bool) else None
+        for key in allowed_checks}
+    fingerprints = raw.get("id_set_fingerprints")
+    clean["id_set_fingerprints"] = {key: value for key, value in (fingerprints.items() if isinstance(fingerprints, dict) else [])
+        if key in {"source", "durable_enqueue", "attempted", "application_ack", "telemetry", "receipts"}
+        and isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)}
+    scenarios = raw.get("scenario_results")
+    clean["scenario_results"] = {}
+    for key in PHASE252_MQTT_SCENARIOS:
+        item = scenarios.get(key) if isinstance(scenarios, dict) else None
+        clean["scenario_results"][key] = {"status": item.get("status") if isinstance(item, dict)
+            and item.get("status") in {"passed", "failed", "blocked", "running"} else "missing",
+            "duration_seconds": _safe_number(item.get("duration_seconds")) if isinstance(item, dict) else None}
+    clean["measurements"] = {key: _sanitize_mqtt_metric((raw.get("measurements") or {}).get(key))
+        for key in PHASE252_MQTT_MEASUREMENTS}
+    populations = raw.get("latency_populations_ms")
+    clean["latency_populations_ms"] = {key: _sanitize_mqtt_metric(populations.get(key) if isinstance(populations, dict) else None)
+        for key in ("backlog_free_source_to_application_ack_ms", "recovery_period_new_source_to_application_ack_ms",
+                    "offline_origin_recovery_to_application_ack_ms")}
+    comparison = raw.get("equivalent_steady_state_comparison")
+    if isinstance(comparison, dict):
+        workload = comparison.get("equivalent_workload")
+        clean["equivalent_steady_state_comparison"] = {
+            "performed": comparison.get("performed") is True,
+            "comparable_conditions_verified": comparison.get("comparable_conditions_verified") is True,
+            "winner_claimed": comparison.get("winner_claimed") is True,
+            "equivalent_workload": {key: workload.get(key) is True for key in (
+                "same_opcua_simulator", "same_machine_set", "same_poll_interval",
+                "same_api_postgresql_pool", "same_gateway_build_and_sqlite_audit", "same_steady_window_duration")}
+                if isinstance(workload, dict) else {},
+            "mqtt": {key: (_sanitize_mqtt_metric(value) if key in {"source_to_application_ack_ms", "cpu_percent", "rss_bytes"}
+                else value if type(value) is int and value >= 0 else None)
+                for key, value in (comparison.get("mqtt") or {}).items()
+                if key in {"source_to_application_ack_ms", "cpu_percent", "rss_bytes", "publish_message_count"}},
+            "http": {key: (_sanitize_mqtt_metric(value) if key in {"source_to_http_ack_ms", "cpu_percent", "rss_bytes"}
+                else value if type(value) is int and value >= 0 else None)
+                for key, value in (comparison.get("http") or {}).items()
+                if key in {"source_to_http_ack_ms", "cpu_percent", "rss_bytes", "http_request_count"}},
+        }
+    else:
+        clean["equivalent_steady_state_comparison"] = None
+    pool = raw.get("connection_budget")
+    pool_keys = ("role_limit", "api_pool_size", "max_overflow", "reserved_connections",
+        "planned_total_with_reserve", "peak_runtime_sessions", "runtime_session_sample_count",
+        "runtime_session_monitor_error_count", "peak_checked_out_connections",
+        "api_process_count", "gateway_direct_database_clients")
+    clean["connection_budget"] = ({key: pool.get(key) if type(pool.get(key)) is int and pool[key] >= 0 else None
+        for key in pool_keys} if isinstance(pool, dict) else None)
+    if isinstance(clean["connection_budget"], dict):
+        clean["connection_budget"]["shared_api_mqtt_engine"] = pool.get("shared_api_mqtt_engine") is True
+    clean["runtime_connection_ownership"] = _sanitize_numeric_tree(raw.get("runtime_connection_ownership"))
+    sqlstates = raw.get("database_sqlstate_summary")
+    safe_categories = {"connection_failure", "pool_timeout", "database_authentication_failure",
+        "database_operational_error", "unexpected_application_error", "postgres_connection_limit",
+        "deadlock", "serialization_failure", "lock_timeout", "integrity_violation", "statement_timeout"}
+    clean["database_sqlstate_summary"] = {
+        "failure_event_count": sqlstates.get("failure_event_count")
+            if isinstance(sqlstates, dict) and type(sqlstates.get("failure_event_count")) is int
+            and sqlstates["failure_event_count"] >= 0 else None,
+        "sqlstate_counts": {key: value for key, value in
+            (sqlstates.get("sqlstate_counts", {}).items() if isinstance(sqlstates, dict)
+                and isinstance(sqlstates.get("sqlstate_counts"), dict) else [])
+            if isinstance(key, str) and re.fullmatch(r"[0-9A-Z]{5}", key)
+                and type(value) is int and value >= 0},
+        "error_category_counts": {key: value for key, value in
+            (sqlstates.get("error_category_counts", {}).items() if isinstance(sqlstates, dict)
+                and isinstance(sqlstates.get("error_category_counts"), dict) else [])
+            if key in safe_categories and type(value) is int and value >= 0},
+    }
+    sender = raw.get("sender_health_evidence")
+    sender = sender if isinstance(sender, dict) else {}
+    clean["sender_health_evidence"] = {
+        "metric_sample_count": sender.get("metric_sample_count")
+            if type(sender.get("metric_sample_count")) is int and sender["metric_sample_count"] >= 0 else None,
+        "healthy": sender.get("healthy") if isinstance(sender.get("healthy"), bool) else None,
+        "send_calls": sender.get("send_calls") if type(sender.get("send_calls")) is int and sender["send_calls"] >= 0 else None,
+        "successful_send_calls": sender.get("successful_send_calls")
+            if type(sender.get("successful_send_calls")) is int and sender["successful_send_calls"] >= 0 else None,
+        "acknowledged_messages": sender.get("acknowledged_messages")
+            if type(sender.get("acknowledged_messages")) is int and sender["acknowledged_messages"] >= 0 else None,
+        "network_loop_alive": sender.get("network_loop_alive") if isinstance(sender.get("network_loop_alive"), bool) else None,
+        "sender_task_alive": sender.get("sender_task_alive") if isinstance(sender.get("sender_task_alive"), bool) else None,
+        "last_exception_class": sender.get("last_exception_class")
+            if isinstance(sender.get("last_exception_class"), str)
+                and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", sender["last_exception_class"]) else None,
+    }
+    paho = raw.get("paho_failure_summary")
+    paho = paho if isinstance(paho, dict) else {}
+    code_rows = paho.get("paho_return_codes")
+    exception_rows = paho.get("exception_classes")
+    safe_paho_symbols = {"ACL_DENIED", "AGAIN", "AUTH", "CONN_LOST", "CONN_REFUSED",
+        "ERRNO", "INVAL", "KEEPALIVE", "NOMEM", "NOT_FOUND", "NOT_SUPPORTED",
+        "NO_CONN", "PAYLOAD_SIZE", "PROTOCOL", "QUEUE_SIZE", "SUCCESS", "TLS", "UNKNOWN"}
+    clean["paho_failure_summary"] = {
+        "failure_event_count": paho.get("failure_event_count")
+            if type(paho.get("failure_event_count")) is int and paho["failure_event_count"] >= 0 else None,
+        "recoverable_event_count": paho.get("recoverable_event_count")
+            if type(paho.get("recoverable_event_count")) is int and paho["recoverable_event_count"] >= 0 else None,
+        "paho_return_codes": [{"code": item.get("code"),
+            "symbol": item.get("symbol"), "count": item.get("count")}
+            for item in (code_rows[:32] if isinstance(code_rows, list) else [])
+            if isinstance(item, dict) and type(item.get("code")) is int and 0 <= item["code"] <= 255
+                and type(item.get("count")) is int and item["count"] >= 0
+                and (item.get("symbol") is None or isinstance(item.get("symbol"), str)
+                    and item["symbol"] in safe_paho_symbols)],
+        "exception_classes": [item for item in (exception_rows[:32] if isinstance(exception_rows, list) else [])
+            if isinstance(item, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", item)],
+    }
+    clean["transport_errors"] = _sanitize_numeric_tree(raw.get("transport_errors"))
+    clean["resource_measurements"] = _sanitize_numeric_tree(raw.get("resource_measurements"))
+    clean["broker_recovery"] = _sanitize_numeric_tree(raw.get("broker_recovery"))
+    clean["protocol_probe_reconciliation"] = _sanitize_numeric_tree(raw.get("protocol_probe_reconciliation"))
+    failure_code = raw.get("failure_code")
+    clean["failure_code"] = (failure_code if isinstance(failure_code, str)
+        and failure_code in PHASE252_MQTT_FAILURE_CODES else None)
+    failure_stage = raw.get("failure_stage")
+    clean["failure_stage"] = (failure_stage if isinstance(failure_stage, str)
+        and failure_stage in PHASE252_MQTT_FAILURE_STAGES else None)
+    clean["api_process_alive_at_failure"] = (
+        raw.get("api_process_alive_at_failure")
+        if isinstance(raw.get("api_process_alive_at_failure"), bool) else None)
+    clean["gateway_process_present_at_failure"] = (
+        raw.get("gateway_process_present_at_failure")
+        if isinstance(raw.get("gateway_process_present_at_failure"), bool) else None)
+    clean["gateway_process_alive_at_failure"] = (
+        raw.get("gateway_process_alive_at_failure")
+        if isinstance(raw.get("gateway_process_alive_at_failure"), bool) else None)
+    process_returncode = raw.get("api_process_returncode_at_failure")
+    clean["api_process_returncode_at_failure"] = (
+        process_returncode if type(process_returncode) is int and -255 <= process_returncode <= 255 else None)
+    clean["api_startup_diagnostic"] = _sanitize_mqtt_startup_diagnostic(
+        raw.get("api_startup_diagnostic"), include_preflight_codes=True)
+    clean["gateway_startup_diagnostic"] = _sanitize_mqtt_startup_diagnostic(
+        raw.get("gateway_startup_diagnostic"))
+    clean["gateway_failure_diagnostic"] = _sanitize_mqtt_startup_diagnostic(
+        raw.get("gateway_failure_diagnostic"))
+    clean["gateway_process_returncode_at_failure"] = (
+        raw.get("gateway_process_returncode_at_failure")
+        if type(raw.get("gateway_process_returncode_at_failure")) is int
+        and -255 <= raw["gateway_process_returncode_at_failure"] <= 255 else None)
+    steady = raw.get("steady_window_diagnostic")
+    steady = steady if isinstance(steady, dict) else {}
+    clean["steady_window_diagnostic"] = {
+        "manifest_read_succeeded": steady.get("manifest_read_succeeded")
+            if isinstance(steady.get("manifest_read_succeeded"), bool) else None,
+        **{key: steady.get(key) if type(steady.get(key)) is int and 0 <= steady[key] <= 1000000 else None
+            for key in ("manifest_row_count", "timestamped_source_read_count",
+                        "source_reads_since_history_enqueue", "source_reads_during_steady_window")},
+        "latest_source_read_age_seconds": (
+            _safe_number(steady.get("latest_source_read_age_seconds"))
+            if _safe_number(steady.get("latest_source_read_age_seconds")) is not None
+            and _safe_number(steady.get("latest_source_read_age_seconds")) >= 0 else None),
+    }
+    cleanup_category = raw.get("cleanup_failure_category")
+    safe_cleanup_classes = {
+        "AssertionError", "ConnectionError", "IntegrityError", "InterfaceError",
+        "OperationalError", "ProgrammingError", "RuntimeError", "TimeoutError",
+        "OSError", "ValueError"}
+    clean["cleanup_failure_category"] = (cleanup_category
+        if isinstance(cleanup_category, str) and cleanup_category in safe_cleanup_classes else None)
+    cleanup_stage = raw.get("cleanup_failure_stage")
+    clean["cleanup_failure_stage"] = (cleanup_stage if isinstance(cleanup_stage, str) and cleanup_stage in {
+        "record_history_ids", "read_mqtt_manifest", "record_mqtt_ids", "read_http_manifest",
+        "record_http_ids", "record_probe_ids", "database_cleanup", "dispose_cleanup_engine"} else None)
+    cleanup_code = raw.get("cleanup_failure_code")
+    cleanup_suffix_code = bool(isinstance(cleanup_code, str) and re.fullmatch(
+        r"disposable_cleanup_(?:failed|health_snapshot_failed)_[A-Za-z][A-Za-z0-9_]{0,63}", cleanup_code))
+    clean["cleanup_failure_code"] = (cleanup_code if isinstance(cleanup_code, str)
+        and (cleanup_code in PHASE252_MQTT_CLEANUP_FAILURE_CODES or cleanup_suffix_code) else None)
+    shutdown = raw.get("shutdown_components")
+    shutdown = shutdown if isinstance(shutdown, dict) else {}
+
+    def sanitize_stop_result(value):
+        if not isinstance(value, dict):
+            return None
+        code = value.get("exit_code")
+        return {
+            "exit_code": code if type(code) is int and -255 <= code <= 255 else None,
+            "graceful": value.get("graceful") if isinstance(value.get("graceful"), bool) else None,
+            "timed_out": value.get("timed_out") if isinstance(value.get("timed_out"), bool) else None,
+        }
+
+    clean["shutdown_components"] = {
+        "mqtt_gateways": [sanitize_stop_result(value) for value in
+            (shutdown.get("mqtt_gateways")[:4]
+                if isinstance(shutdown.get("mqtt_gateways"), list) else [])
+            if isinstance(value, dict)],
+        "http_gateway": sanitize_stop_result(shutdown.get("http_gateway")),
+        "api_exit_code": (shutdown.get("api_exit_code")
+            if type(shutdown.get("api_exit_code")) is int
+            and -255 <= shutdown["api_exit_code"] <= 255 else None),
+        "api_lifespan_shutdown_complete": (shutdown.get("api_lifespan_shutdown_complete")
+            if isinstance(shutdown.get("api_lifespan_shutdown_complete"), bool) else None),
+        "api_graceful": (shutdown.get("api_graceful")
+            if isinstance(shutdown.get("api_graceful"), bool) else None),
+        "simulator_stopped": (shutdown.get("simulator_stopped")
+            if isinstance(shutdown.get("simulator_stopped"), bool) else None),
+    }
+    readiness = raw.get("api_readiness")
+    readiness = readiness if isinstance(readiness, dict) else {}
+    status_keys = ("health_http_status", "mqtt_health_http_status")
+    bool_keys = ("mqtt_enabled", "mqtt_connected", "network_loop_alive",
+        "shared_api_mqtt_engine", "runtime_sessions_available")
+    count_keys = ("worker_count", "workers_alive", "runtime_role_session_count")
+    clean["api_readiness"] = {
+        **{key: readiness.get(key) if type(readiness.get(key)) is int
+            and 100 <= readiness[key] <= 599 else None for key in status_keys},
+        **{key: readiness.get(key) if isinstance(readiness.get(key), bool) else None
+            for key in bool_keys},
+        **{key: readiness.get(key) if type(readiness.get(key)) is int
+            and 0 <= readiness[key] <= 100000 else None for key in count_keys},
+        "connect_reason_code": readiness.get("connect_reason_code")
+            if type(readiness.get("connect_reason_code")) is int
+            and 0 <= readiness["connect_reason_code"] <= 255 else None,
+        "subscribe_reason_codes": [code for code in
+            (readiness.get("subscribe_reason_codes")[:8]
+                if isinstance(readiness.get("subscribe_reason_codes"), list) else [])
+            if type(code) is int and 0 <= code <= 255],
+        "last_exception_class": readiness.get("last_exception_class")
+            if isinstance(readiness.get("last_exception_class"), str)
+            and readiness.get("last_exception_class") in {
+                "ConnectError", "ConnectTimeout", "PoolTimeout", "ReadTimeout", "RemoteProtocolError",
+                "RuntimeError", "TimeoutError", "ValueError", "other"} else None,
+    }
+    return clean
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--benchmark")
@@ -924,6 +1344,8 @@ def main():
     parser.add_argument("--gateway-offline-recovery-requested", action="store_true")
     parser.add_argument("--gateway-soak")
     parser.add_argument("--gateway-soak-requested", action="store_true")
+    parser.add_argument("--gateway-mqtt")
+    parser.add_argument("--gateway-mqtt-requested", action="store_true")
     parser.add_argument("--benchmark-requested", action="store_true")
     parser.add_argument("--burst-diagnostic-requested", action="store_true")
     parser.add_argument("--auth-requested", action="store_true")
@@ -937,8 +1359,8 @@ def main():
     args = parser.parse_args()
     if args.burst_diagnostic_requested and (args.benchmark_requested or args.opcua_e2e_requested):
         parser.error("The burst-only diagnostic cannot share a run with full benchmark or OPC UA fixture writes.")
-    benchmark, auth, browser, opcua_e2e, gateway_backlog, gateway_offline_recovery, gateway_soak = (load(args.benchmark), load(args.auth),
-        load(args.browser), load(args.opcua_e2e), load(args.gateway_backlog), load(args.gateway_offline_recovery), load(args.gateway_soak))
+    benchmark, auth, browser, opcua_e2e, gateway_backlog, gateway_offline_recovery, gateway_soak, gateway_mqtt = (load(args.benchmark), load(args.auth),
+        load(args.browser), load(args.opcua_e2e), load(args.gateway_backlog), load(args.gateway_offline_recovery), load(args.gateway_soak), load(args.gateway_mqtt))
     sanitized_benchmark = sanitize_benchmark(benchmark)
     api_database_diagnostics = sanitize_api_database_diagnostics(args.api_diagnostics)
     connection_budget = sanitize_connection_budget(args.connection_budget)
@@ -950,6 +1372,8 @@ def main():
         gateway_offline_recovery, requested=args.gateway_offline_recovery_requested)
     sanitized_gateway_soak = sanitize_gateway_soak(gateway_soak,
         requested=args.gateway_soak_requested)
+    sanitized_gateway_mqtt = sanitize_gateway_mqtt(gateway_mqtt,
+        requested=args.gateway_mqtt_requested)
     if opcua_e2e is not None:
         sanitized_e2e["shutdown_stages"] = sanitize_shutdown_stages(opcua_e2e.get("shutdown_stages"))
         failure_stage = opcua_e2e.get("shutdown_failure_stage")
@@ -964,6 +1388,17 @@ def main():
     gateway_offline_recovery_tested = gateway_offline_recovery is not None
     recovery_reconciliation = sanitized_gateway_offline_recovery.get("durable_reconciliation") or {}
     gateway_soak_tested = gateway_soak is not None
+    gateway_mqtt_tested = gateway_mqtt is not None
+    gateway_mqtt_acceptance_passed = (gateway_mqtt_tested and sanitized_gateway_mqtt.get("status") == "passed"
+        and gateway_mqtt.get("passed") is True and gateway_mqtt.get("cleanup_succeeded") is True
+        and gateway_mqtt.get("secret_free") is True and gateway_mqtt.get("sqlite_integrity") == "ok"
+        and all(sanitized_gateway_mqtt.get("final_queue_measurements", {}).get(key) == 0
+                for key in PHASE252_MQTT_QUEUE_KEYS)
+        and all(sanitized_gateway_mqtt.get("scenario_results", {}).get(key, {}).get("status") == "passed"
+                for key in PHASE252_MQTT_SCENARIOS)
+        and sanitized_gateway_mqtt.get("real_supabase_validation_status") == "owner_run_passed_reviewed")
+    mqtt_duration_object = ({"duration_seconds": sanitized_gateway_mqtt.get("duration_seconds")}
+        if gateway_mqtt_tested and sanitized_gateway_mqtt.get("duration_seconds") is not None else None)
     soak_counts = ("source_read_ids_count", "independent_manifest_ids_count", "durably_queued_ids_count",
         "attempted_ids_count",
         "acknowledged_ids_count", "sqlite_deleted_ids_count", "persisted_telemetry_ids_count",
@@ -1101,7 +1536,8 @@ def main():
             and opcua_e2e.get("message_id_integrity") is True and opcua_e2e.get("cleanup_succeeded") is True)) and (
         not args.gateway_backlog_requested or (gateway_backlog_tested and gateway_backlog.get("passed") is True)) and (
         not args.gateway_offline_recovery_requested or recovery_acceptance_passed) and (
-        not args.gateway_soak_requested or soak_acceptance_passed)
+        not args.gateway_soak_requested or soak_acceptance_passed) and (
+        not args.gateway_mqtt_requested or gateway_mqtt_acceptance_passed)
     generated = (int(benchmark_report.get("total_generated_including_burst") or 0) if run_tested else
                  (int(sanitized_benchmark.get("total_generated_including_burst") or 0) if diagnostic_tested else
                   (int(opcua_e2e.get("total_generated_messages", 0)) if e2e_tested else
@@ -1134,6 +1570,10 @@ def main():
         failed_tests.append("gateway_soak_report_missing")
     if args.gateway_soak_requested and gateway_soak_tested and not soak_acceptance_passed:
         failed_tests.append("gateway_soak_acceptance")
+    if args.gateway_mqtt_requested and not gateway_mqtt_tested:
+        failed_tests.append("gateway_mqtt_report_missing")
+    if args.gateway_mqtt_requested and gateway_mqtt_tested and not gateway_mqtt_acceptance_passed:
+        failed_tests.append("gateway_mqtt_acceptance")
     if e2e_tested and not (opcua_e2e.get("e2e_passed", opcua_e2e.get("passed"))
                            and opcua_e2e.get("message_id_integrity")):
         failed_tests.append("opcua_gateway_e2e")
@@ -1163,7 +1603,7 @@ def main():
     durations = [float(item.get("duration_seconds", 0)) for item in
         (benchmark_report if run_tested else sanitized_benchmark if diagnostic_tested else None,
          auth, browser, opcua_e2e, gateway_backlog if gateway_backlog_tested else None,
-         recovery_duration_object, soak_duration_object) if isinstance(item, dict)]
+         recovery_duration_object, soak_duration_object, mqtt_duration_object) if isinstance(item, dict)]
     ack = benchmark_report.get("api_ack_ms", {}) if run_tested else {}
     e2e_ack = sanitized_e2e if e2e_tested else {}
     workflow_elapsed = None
@@ -1213,6 +1653,15 @@ def main():
         "gateway_soak_selected": args.gateway_soak_requested,
         "gateway_soak_status": sanitized_gateway_soak.get("status"),
         "gateway_soak_profile": sanitized_gateway_soak.get("profile"),
+        "gateway_mqtt_selected": args.gateway_mqtt_requested,
+        "gateway_mqtt_status": sanitized_gateway_mqtt.get("status"),
+        "gateway_mqtt_profile": sanitized_gateway_mqtt.get("profile"),
+        "gateway_mqtt_duration_seconds": sanitized_gateway_mqtt.get("duration_seconds"),
+        "gateway_mqtt_passed": gateway_mqtt_acceptance_passed,
+        "gateway_mqtt_scenarios": sanitized_gateway_mqtt.get("scenario_results"),
+        "gateway_mqtt_id_set_reconciliation": sanitized_gateway_mqtt.get("id_set_reconciliation"),
+        "gateway_mqtt_final_queue": sanitized_gateway_mqtt.get("final_queue_measurements"),
+        "gateway_mqtt_real_supabase_validation_status": sanitized_gateway_mqtt.get("real_supabase_validation_status"),
         "gateway_soak_generation_seconds": sanitized_gateway_soak.get("generation_measured_seconds"),
         "gateway_soak_fault_count": len(sanitized_gateway_soak.get("interruptions", [])),
         "gateway_soak_cleanup_succeeded": sanitized_gateway_soak.get("cleanup_succeeded"),
@@ -1365,6 +1814,7 @@ def main():
             {"status": "report missing" if args.gateway_backlog_requested else "not selected"},
         "gateway_offline_recovery": sanitized_gateway_offline_recovery,
         "gateway_long_running_soak": sanitized_gateway_soak,
+        "gateway_mqtt_phase252": sanitized_gateway_mqtt,
         "metrics": summary_metrics,
         "queue_counts": {"starting": e2e_ack.get("gateway_sqlite_queue_start") if e2e_tested else None,
                          "ending": e2e_ack.get("gateway_sqlite_queue_end") if e2e_tested else None,
@@ -1409,6 +1859,23 @@ def main():
             f"- Missing telemetry/receipt / unknown persisted / duplicate telemetry: {reconciliation.get('missing_telemetry_ids')} / {reconciliation.get('missing_receipt_ids')} / {reconciliation.get('unknown_persisted_ids')} / {reconciliation.get('duplicate_telemetry_rows')}",
             f"- Final queues empty / SQLite integrity: {r.get('queue_empty')} / {r.get('sqlite_integrity')}",
             f"- Scoped cleanup attempted / succeeded: {r.get('cleanup_attempted')} / {r.get('cleanup_succeeded')}"]
+    if args.gateway_mqtt_requested:
+        r = sanitized_gateway_mqtt
+        queue = r.get("final_queue_measurements") or {}
+        scenarios = r.get("scenario_results") or {}
+        rows += ["", "## Phase 2.5.2 protected Gateway MQTT transport",
+            f"- Selected / status / passed / duration: {r.get('profile_selected')} / **{r.get('status')}** / {r.get('passed')} / {r.get('duration_seconds')} s",
+            f"- Tested commit / report secret-free / final SQLite integrity: {r.get('tested_commit')} / {r.get('secret_free')} / {r.get('sqlite_integrity')}",
+            f"- Independent source / durable enqueue / publish attempted / application ACK / telemetry / receipts: {r.get('independent_source_count')} / {r.get('durable_enqueue_count')} / {r.get('attempted_count')} / {r.get('application_ack_count')} / {r.get('telemetry_count')} / {r.get('receipt_count')}",
+            f"- Sampled live / seeded historical / interval / three-machine workload seconds: {r.get('sampled_source_count')} / {r.get('seeded_historical_count')} / {r.get('configured_sample_interval_seconds')} / {r.get('steady_workload_duration_seconds')}",
+            f"- Missing / unknown / unexpected receipt / duplicate telemetry / duplicate receipt / unresolved IDs: {r.get('missing_ids')} / {r.get('unknown_ids')} / {r.get('unexpected_receipt_ids')} / {r.get('duplicate_telemetry_rows')} / {r.get('duplicate_receipt_rows')} / {r.get('unresolved_ids')}",
+            f"- ID-set reconciliation and SHA-256 set fingerprints: {json.dumps(r.get('id_set_reconciliation'), sort_keys=True)} / {json.dumps(r.get('id_set_fingerprints'), sort_keys=True)}",
+            f"- Final strict queue categories: {json.dumps(queue, sort_keys=True)}; SQLite integrity: {r.get('sqlite_integrity')}",
+            f"- Required scenario states: {json.dumps({key: value.get('status') for key, value in scenarios.items()}, sort_keys=True)}",
+            f"- Security: tenant isolation {r.get('tenant_isolation_proven')}; unauthorized publish {r.get('unauthorized_publication_rejected')}; forged ACK {r.get('forged_ack_rejected')}; retained {r.get('retained_message_rejected')}; bad credentials {r.get('invalid_credentials_rejected')}; untrusted TLS {r.get('untrusted_tls_rejected')}",
+            f"- Connection budget: {json.dumps(r.get('connection_budget'), sort_keys=True)}; runtime ownership: {json.dumps(r.get('runtime_connection_ownership'), sort_keys=True)}",
+            f"- Real Supabase status: {r.get('real_supabase_validation_status')} (external protected dispatch is owner-controlled)",
+            f"- Failure category / safe failed conditions: {r.get('failure_category')} / {', '.join(r.get('failed_conditions') or []) or 'none'}"]
     if args.gateway_soak_requested:
         r = sanitized_gateway_soak
         faults = r.get("interruptions", [])
