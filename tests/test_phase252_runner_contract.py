@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 import pytest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,12 +14,14 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from phase252_gateway_mqtt_acceptance import (  # noqa: E402
     PHASE252_BROKER_CONTAINER,
+    MACHINES,
     _GATEWAY_ENV_KEYS_TO_STRIP,
     _gateway_config,
     _gateway_database_isolation_proven,
     _gateway_paho_failure_summary,
     _gateway_sender_health_summary,
     _startup_log_diagnostic,
+    _steady_window_diagnostic,
     _mqtt_environment,
     _parse_time,
     _preflight_budget,
@@ -35,6 +37,36 @@ def test_gateway_script_entrypoint_can_import_repository_package():
     assert result.returncode == 0, result.stderr
     assert "--config" in result.stdout
     assert "ModuleNotFoundError" not in result.stderr
+
+
+def test_steady_window_diagnostic_reports_only_counted_source_overlap(tmp_path):
+    manifest = tmp_path / "manifest.jsonl"
+    history_start = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
+    window_start = history_start + timedelta(seconds=10)
+    observed = window_start + timedelta(seconds=5)
+    values_hash = "a" * 64
+    rows = [
+        {"message_id": "f9ca39f2-524e-42e8-93c3-f8c5a8e10a12", "machine_id": MACHINES[0],
+         "source_timestamp": history_start.isoformat(),
+         "source_read_at": (history_start + timedelta(seconds=1)).isoformat(),
+         "values_sha256": values_hash},
+        {"message_id": "8f671cd0-c262-4e1f-8bf9-1b1bd5ec1472", "machine_id": MACHINES[1],
+         "source_timestamp": observed.isoformat(),
+         "source_read_at": (observed - timedelta(seconds=2)).isoformat(),
+         "values_sha256": values_hash},
+    ]
+    manifest.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+    result = _steady_window_diagnostic(manifest, history_start, window_start, observed)
+
+    assert result == {
+        "manifest_read_succeeded": True,
+        "manifest_row_count": 2,
+        "timestamped_source_read_count": 2,
+        "source_reads_since_history_enqueue": 2,
+        "source_reads_during_steady_window": 1,
+        "latest_source_read_age_seconds": 2.0,
+    }
 
 
 def test_runner_accepts_flat_shared_preflight_budget_report(tmp_path, monkeypatch):
@@ -258,6 +290,8 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
         "failure_stage": "api_startup",
         "api_process_alive_at_failure": False,
         "api_process_returncode_at_failure": 2,
+        "gateway_process_present_at_failure": True,
+        "gateway_process_alive_at_failure": False,
         "gateway_process_returncode_at_failure": 1,
         "gateway_startup_diagnostic": {
             "exception_class": "FileNotFoundError",
@@ -267,6 +301,24 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
             "traceback_frames": [{"function": "configure_client", "line": 27}],
             "path": "SUPPRESSED_PRIVATE_GATEWAY_PATH",
         },
+        "gateway_failure_diagnostic": {
+            "exception_class": "PermissionError",
+            "traceback_seen": True,
+            "error_line_seen": True,
+            "line_count": 9,
+            "traceback_frames": [{"function": "poll_opcua", "line": 42}],
+            "private_message": "SUPPRESSED_PRIVATE_GATEWAY_DETAIL",
+        },
+        "steady_window_diagnostic": {
+            "manifest_read_succeeded": True,
+            "manifest_row_count": 12,
+            "timestamped_source_read_count": 12,
+            "source_reads_since_history_enqueue": 9,
+            "source_reads_during_steady_window": 6,
+            "latest_source_read_age_seconds": 2.5,
+            "private_message_id": "SUPPRESSED_PRIVATE_ID",
+        },
+        "cleanup_failure_category": "RuntimeError",
         "api_startup_diagnostic": {
             "category": "disposable_database_preflight_failed",
             "stage": "postgresql_connection",
@@ -300,7 +352,23 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
     assert clean["failure_code"] == "api_mqtt_readiness_timeout"
     assert clean["failure_stage"] == "api_startup"
     assert clean["api_process_returncode_at_failure"] == 2
+    assert clean["gateway_process_present_at_failure"] is True
+    assert clean["gateway_process_alive_at_failure"] is False
     assert clean["gateway_process_returncode_at_failure"] == 1
+    assert clean["gateway_failure_diagnostic"] == {
+        "category": None, "stage": None, "exception_class": "PermissionError",
+        "traceback_seen": True, "error_line_seen": True, "line_count": 9,
+        "traceback_frames": [{"function": "poll_opcua", "line": 42}],
+    }
+    assert clean["steady_window_diagnostic"] == {
+        "manifest_read_succeeded": True,
+        "manifest_row_count": 12,
+        "timestamped_source_read_count": 12,
+        "source_reads_since_history_enqueue": 9,
+        "source_reads_during_steady_window": 6,
+        "latest_source_read_age_seconds": 2.5,
+    }
+    assert clean["cleanup_failure_category"] == "RuntimeError"
     assert clean["gateway_startup_diagnostic"] == {
         "category": None, "stage": None, "exception_class": "FileNotFoundError",
         "traceback_seen": True, "error_line_seen": True, "line_count": 4,
@@ -318,6 +386,8 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
     assert clean["api_readiness"]["last_exception_class"] is None
     assert "SUPPRESSED_PRIVATE_DATABASE_DETAIL" not in rendered
     assert "SUPPRESSED_PRIVATE_GATEWAY_PATH" not in rendered
+    assert "SUPPRESSED_PRIVATE_GATEWAY_DETAIL" not in rendered
+    assert "SUPPRESSED_PRIVATE_ID" not in rendered
     assert "ProcessExitWithPrivateData" not in rendered
 
     blocked = write_report({
@@ -325,6 +395,10 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
         "failure_code": "postgresql://user:private-password@host/db",
         "failure_stage": "api_startup_private-value",
         "api_startup_diagnostic": {"category": "private-password", "stage": "private-path"},
+        "gateway_process_present_at_failure": {"private": "value"},
+        "gateway_process_alive_at_failure": "true",
+        "steady_window_diagnostic": {"manifest_row_count": "private-count"},
+        "cleanup_failure_category": ["private-class"],
         "api_readiness": {"health_http_status": 9001, "subscribe_reason_codes": [0, "private"]},
         "secret_free": True,
         "real_supabase_validation_status": "unverified_pending_owner_run",
@@ -337,7 +411,12 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
         "traceback_frames": [],
     }
     assert blocked["gateway_startup_diagnostic"] is None
+    assert blocked["gateway_failure_diagnostic"] is None
+    assert blocked["gateway_process_present_at_failure"] is None
+    assert blocked["gateway_process_alive_at_failure"] is None
     assert blocked["gateway_process_returncode_at_failure"] is None
+    assert blocked["steady_window_diagnostic"]["manifest_row_count"] is None
+    assert blocked["cleanup_failure_category"] is None
     assert blocked["api_readiness"]["health_http_status"] is None
     assert blocked["api_readiness"]["subscribe_reason_codes"] == [0]
 
@@ -350,3 +429,13 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
     }, tmp_path / "mqtt-gateway-startup-report.json")
     assert gateway["failure_code"] == "gateway_exited_during_startup"
     assert gateway["failure_stage"] == "mqtt_gateway_startup"
+
+    overlap = write_report({
+        "status": "failed", "passed": False,
+        "failure_code": "mqtt_live_sampling_did_not_overlap_history",
+        "failure_stage": "historical_backlog_drain",
+        "secret_free": True,
+        "real_supabase_validation_status": "unverified_pending_owner_run",
+    }, tmp_path / "mqtt-live-overlap-report.json")
+    assert overlap["failure_code"] == "mqtt_live_sampling_did_not_overlap_history"
+    assert overlap["failure_stage"] == "historical_backlog_drain"

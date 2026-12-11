@@ -154,6 +154,41 @@ def _read_manifest(path: Path) -> tuple[set[str], list[dict[str, Any]]]:
     return ids, rows
 
 
+def _steady_window_diagnostic(path: Path, history_started: datetime | None,
+                              steady_started: datetime | None,
+                              observed_until: datetime) -> dict[str, Any]:
+    """Return count-only source overlap evidence for a failed healthy workload window."""
+    result: dict[str, Any] = {
+        "manifest_read_succeeded": False,
+        "manifest_row_count": None,
+        "timestamped_source_read_count": None,
+        "source_reads_since_history_enqueue": None,
+        "source_reads_during_steady_window": None,
+        "latest_source_read_age_seconds": None,
+    }
+    try:
+        _ids, rows = _read_manifest(path)
+    except Exception:
+        return result
+    read_times = [stamp for row in rows
+        if (stamp := _parse_time(row.get("source_read_at"))) is not None]
+    result.update({
+        "manifest_read_succeeded": True,
+        "manifest_row_count": len(rows),
+        "timestamped_source_read_count": len(read_times),
+        "source_reads_since_history_enqueue": (
+            sum(history_started <= stamp <= observed_until for stamp in read_times)
+            if history_started is not None else None),
+        "source_reads_during_steady_window": (
+            sum(steady_started <= stamp <= observed_until for stamp in read_times)
+            if steady_started is not None else None),
+        "latest_source_read_age_seconds": (
+            round(max(0.0, (observed_until - max(read_times)).total_seconds()), 3)
+            if read_times else None),
+    })
+    return result
+
+
 def _write_history_manifest(path: Path, messages: list[dict[str, Any]]) -> None:
     write_private_json(path, {"profile": "phase252_offline_origin_history",
         "messages": [{"message_id": item["message_id"], "machine_id": item["machine_id"],
@@ -1792,6 +1827,7 @@ def run(args) -> dict[str, Any]:
     http_compare_start_utc = http_compare_end_utc = None
     healthy_started = healthy_finished = 0.0
     healthy_start_utc = healthy_end_utc = None
+    history_enqueue_started: datetime | None = None
     history_enqueue_started_mono = history_drain_finished_mono = 0.0
     outage_started_utc = outage_finished_utc = None
     outage_started_mono = outage_finished_mono = recovery_drain_finished_mono = 0.0
@@ -2044,6 +2080,7 @@ def run(args) -> dict[str, Any]:
             "status": "passed" if report["steady_workload_duration_seconds"] >= 120 else "failed",
             "duration_seconds": report["steady_workload_duration_seconds"],
         }
+        stage = "historical_backlog_drain"
         interim_ids, interim_rows = _read_manifest(mqtt_manifest)
         during_history = {row["message_id"] for row in interim_rows
             if (_parse_time(row.get("source_read_at")) is not None
@@ -2524,10 +2561,32 @@ def run(args) -> dict[str, Any]:
                     report["api_process_returncode_at_failure"] = int(api_returncode)
         if stage == "mqtt_gateway_startup":
             report["gateway_startup_diagnostic"] = _startup_log_diagnostic(mqtt_gateway_log)
-            if gateway is not None and gateway.process is not None:
-                gateway_returncode = gateway.process.poll()
+        if gateway is not None:
+            gateway_process = gateway.process
+            report["gateway_process_present_at_failure"] = gateway_process is not None
+            if gateway_process is not None:
+                gateway_returncode = gateway_process.poll()
+                report["gateway_process_alive_at_failure"] = gateway_returncode is None
                 if gateway_returncode is not None:
                     report["gateway_process_returncode_at_failure"] = int(gateway_returncode)
+            report["gateway_failure_diagnostic"] = _startup_log_diagnostic(mqtt_gateway_log)
+        if (stage in {"steady_workload_window", "historical_backlog_drain"}
+                and healthy_started > 0):
+            if report.get("steady_workload_duration_seconds") is None:
+                report["steady_workload_duration_seconds"] = round(time.monotonic() - healthy_started, 3)
+            observed_until = datetime.now(timezone.utc)
+            steady_diagnostic = _steady_window_diagnostic(
+                mqtt_manifest, history_enqueue_started, healthy_start_utc, observed_until)
+            report["steady_window_diagnostic"] = steady_diagnostic
+            overlap_count = steady_diagnostic.get("source_reads_since_history_enqueue")
+            if type(overlap_count) is int:
+                report["live_source_ids_during_history"] = overlap_count
+            try:
+                queue_at_failure = sqlite_mqtt_queue_state(mqtt_sqlite)
+            except Exception:
+                queue_at_failure = None
+            if queue_at_failure is not None:
+                report["final_queue_measurements"] = queue_at_failure
         report["failed_conditions"] = ["workload_or_evidence_incomplete"]
         for name, item in list(report.get("scenario_results", {}).items()):
             if isinstance(item, dict) and item.get("status") == "running":

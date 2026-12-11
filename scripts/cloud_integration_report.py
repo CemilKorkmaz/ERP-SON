@@ -940,6 +940,11 @@ PHASE252_MQTT_FAILURE_CODES = frozenset({
     "mqtt_history_backlog_drain_timeout",
     "mqtt_broker_restart_reconnect_timeout",
     "mqtt_outage_backlog_drain_timeout",
+    "mqtt_gateway_exited_during_steady_window",
+    "mqtt_live_sampling_did_not_overlap_history",
+    "mqtt_gateway_exited_during_comparison_window",
+    "mqtt_equivalent_steady_window_unreconciled",
+    "mqtt_gateway_process_missing_before_restart",
     "http_control_queue_drain_timeout",
     "gateway_already_running", "gateway_config_unavailable", "gateway_transport_invalid",
     "gateway_exited_during_startup", "gateway_startup_timeout",
@@ -1203,6 +1208,12 @@ def sanitize_gateway_mqtt(raw, requested=False):
     clean["api_process_alive_at_failure"] = (
         raw.get("api_process_alive_at_failure")
         if isinstance(raw.get("api_process_alive_at_failure"), bool) else None)
+    clean["gateway_process_present_at_failure"] = (
+        raw.get("gateway_process_present_at_failure")
+        if isinstance(raw.get("gateway_process_present_at_failure"), bool) else None)
+    clean["gateway_process_alive_at_failure"] = (
+        raw.get("gateway_process_alive_at_failure")
+        if isinstance(raw.get("gateway_process_alive_at_failure"), bool) else None)
     process_returncode = raw.get("api_process_returncode_at_failure")
     clean["api_process_returncode_at_failure"] = (
         process_returncode if type(process_returncode) is int and -255 <= process_returncode <= 255 else None)
@@ -1210,10 +1221,30 @@ def sanitize_gateway_mqtt(raw, requested=False):
         raw.get("api_startup_diagnostic"), include_preflight_codes=True)
     clean["gateway_startup_diagnostic"] = _sanitize_mqtt_startup_diagnostic(
         raw.get("gateway_startup_diagnostic"))
+    clean["gateway_failure_diagnostic"] = _sanitize_mqtt_startup_diagnostic(
+        raw.get("gateway_failure_diagnostic"))
     clean["gateway_process_returncode_at_failure"] = (
         raw.get("gateway_process_returncode_at_failure")
         if type(raw.get("gateway_process_returncode_at_failure")) is int
         and -255 <= raw["gateway_process_returncode_at_failure"] <= 255 else None)
+    steady = raw.get("steady_window_diagnostic")
+    steady = steady if isinstance(steady, dict) else {}
+    clean["steady_window_diagnostic"] = {
+        "manifest_read_succeeded": steady.get("manifest_read_succeeded")
+            if isinstance(steady.get("manifest_read_succeeded"), bool) else None,
+        **{key: steady.get(key) if type(steady.get(key)) is int and 0 <= steady[key] <= 1000000 else None
+            for key in ("manifest_row_count", "timestamped_source_read_count",
+                        "source_reads_since_history_enqueue", "source_reads_during_steady_window")},
+        "latest_source_read_age_seconds": (
+            _safe_number(steady.get("latest_source_read_age_seconds"))
+            if _safe_number(steady.get("latest_source_read_age_seconds")) is not None
+            and _safe_number(steady.get("latest_source_read_age_seconds")) >= 0 else None),
+    }
+    cleanup_category = raw.get("cleanup_failure_category")
+    clean["cleanup_failure_category"] = cleanup_category if isinstance(cleanup_category, str) and cleanup_category in {
+        "AssertionError", "ConnectionError", "IntegrityError", "InterfaceError",
+        "OperationalError", "ProgrammingError", "RuntimeError", "TimeoutError",
+        "OSError", "ValueError"} else None
     readiness = raw.get("api_readiness")
     readiness = readiness if isinstance(readiness, dict) else {}
     status_keys = ("health_http_status", "mqtt_health_http_status")
