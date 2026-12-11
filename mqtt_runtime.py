@@ -19,6 +19,10 @@ def configure_client(client: Any, *, app_env: str, username: str | None, passwor
     production = app_env.lower() not in {"local", "demo", "test"}
     if production and (not username or not password or not tls_ca_file):
         raise RuntimeError("Production MQTT requires broker credentials and a trusted TLS CA")
+    # Environment-backed callers commonly represent an absent optional client certificate
+    # as an empty string. Paho treats "" as a configured filename and attempts to load it.
+    tls_cert_file = tls_cert_file or None
+    tls_key_file = tls_key_file or None
     if bool(tls_cert_file) != bool(tls_key_file):
         raise ValueError("MQTT client certificate and private key must be configured together")
     if tls_ca_file:

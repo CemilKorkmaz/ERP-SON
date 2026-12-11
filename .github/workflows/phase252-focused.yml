@@ -24,6 +24,7 @@ on:
       - 'tests/integration/api_fixture_lifecycle.py'
       - 'tests/integration/mqtt_security_helpers.py'
       - 'tests/test_mqtt_acceptance.py'
+      - 'tests/test_mqtt_runtime.py'
       - 'tests/test_cloud_ci_setup.py'
       - 'tests/test_cloud_recovery_environment_contract.py'
       - 'tests/test_gateway_timing.py'
@@ -89,6 +90,7 @@ jobs:
         run: >-
           pytest -q --tb=short
           tests/test_mqtt_acceptance.py
+          tests/test_mqtt_runtime.py
           tests/test_disposable_pg_preflight.py
           tests/test_mqtt_test_faults.py
           tests/test_phase252_api_routes.py
