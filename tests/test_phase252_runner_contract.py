@@ -22,6 +22,9 @@ from phase252_gateway_mqtt_acceptance import (  # noqa: E402
     _gateway_sender_health_summary,
     _startup_log_diagnostic,
     _steady_window_diagnostic,
+    _safe_cleanup_failure_code,
+    _api_lifespan_shutdown_completed,
+    _api_shutdown_was_graceful,
     _mqtt_environment,
     _parse_time,
     _preflight_budget,
@@ -67,6 +70,29 @@ def test_steady_window_diagnostic_reports_only_counted_source_overlap(tmp_path):
         "source_reads_during_steady_window": 1,
         "latest_source_read_age_seconds": 2.0,
     }
+
+
+def test_api_sigterm_requires_completed_uvicorn_lifespan_for_graceful_acceptance(tmp_path):
+    diagnostics = tmp_path / "api-diagnostics.jsonl"
+    diagnostics.write_text("{malformed}\n", encoding="utf-8")
+    assert not _api_lifespan_shutdown_completed(diagnostics)
+    assert not _api_shutdown_was_graceful(-15, False)
+    assert _api_shutdown_was_graceful(0, False)
+
+    diagnostics.write_text(
+        json.dumps({"event": "database_pool_summary", "pool_size": 3}) + "\n",
+        encoding="utf-8")
+    assert _api_lifespan_shutdown_completed(diagnostics)
+    assert _api_shutdown_was_graceful(-15, True)
+    assert not _api_shutdown_was_graceful(-9, True)
+
+
+def test_cleanup_failure_code_only_preserves_safe_fixed_identifiers():
+    assert _safe_cleanup_failure_code("disposable_cleanup_verification_failed") == (
+        "disposable_cleanup_verification_failed")
+    assert _safe_cleanup_failure_code("disposable_cleanup_failed_IntegrityError") == (
+        "disposable_cleanup_failed_IntegrityError")
+    assert _safe_cleanup_failure_code("postgresql://private-password@host/db") is None
 
 
 def test_runner_accepts_flat_shared_preflight_budget_report(tmp_path, monkeypatch):
@@ -319,6 +345,7 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
             "private_message_id": "SUPPRESSED_PRIVATE_ID",
         },
         "cleanup_failure_category": "RuntimeError",
+        "cleanup_failure_stage": "database_cleanup",
         "cleanup_failure_code": "disposable_cleanup_verification_failed",
         "shutdown_components": {
             "mqtt_gateways": [
@@ -327,6 +354,8 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
             ],
             "http_gateway": {"exit_code": 0, "graceful": True, "timed_out": False},
             "api_exit_code": 0,
+            "api_lifespan_shutdown_complete": True,
+            "api_graceful": True,
             "simulator_stopped": False,
             "private_details": "SUPPRESSED_PRIVATE_SHUTDOWN_DETAIL",
         },
@@ -380,6 +409,7 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
         "latest_source_read_age_seconds": 2.5,
     }
     assert clean["cleanup_failure_category"] == "RuntimeError"
+    assert clean["cleanup_failure_stage"] == "database_cleanup"
     assert clean["cleanup_failure_code"] == "disposable_cleanup_verification_failed"
     assert clean["shutdown_components"] == {
         "mqtt_gateways": [
@@ -388,6 +418,8 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
         ],
         "http_gateway": {"exit_code": 0, "graceful": True, "timed_out": False},
         "api_exit_code": 0,
+        "api_lifespan_shutdown_complete": True,
+        "api_graceful": True,
         "simulator_stopped": False,
     }
     assert clean["gateway_startup_diagnostic"] == {
@@ -421,6 +453,7 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
         "gateway_process_alive_at_failure": "true",
         "steady_window_diagnostic": {"manifest_row_count": "private-count"},
         "cleanup_failure_category": ["private-class"],
+        "cleanup_failure_stage": "private-stage",
         "cleanup_failure_code": "postgresql://private-password@host/db",
         "shutdown_components": {
             "mqtt_gateways": [{"exit_code": "private", "graceful": "yes", "timed_out": []}],
@@ -444,12 +477,15 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
     assert blocked["gateway_process_returncode_at_failure"] is None
     assert blocked["steady_window_diagnostic"]["manifest_row_count"] is None
     assert blocked["cleanup_failure_category"] is None
+    assert blocked["cleanup_failure_stage"] is None
     assert blocked["cleanup_failure_code"] is None
     assert blocked["shutdown_components"] == {
         "mqtt_gateways": [
             {"exit_code": None, "graceful": None, "timed_out": None}],
         "http_gateway": None,
         "api_exit_code": None,
+        "api_lifespan_shutdown_complete": None,
+        "api_graceful": None,
         "simulator_stopped": None,
     }
     assert blocked["api_readiness"]["health_http_status"] is None

@@ -1264,9 +1264,13 @@ def sanitize_gateway_mqtt(raw, requested=False):
         "OSError", "ValueError"}
     clean["cleanup_failure_category"] = (cleanup_category
         if isinstance(cleanup_category, str) and cleanup_category in safe_cleanup_classes else None)
+    cleanup_stage = raw.get("cleanup_failure_stage")
+    clean["cleanup_failure_stage"] = (cleanup_stage if isinstance(cleanup_stage, str) and cleanup_stage in {
+        "record_history_ids", "read_mqtt_manifest", "record_mqtt_ids", "read_http_manifest",
+        "record_http_ids", "record_probe_ids", "database_cleanup", "dispose_cleanup_engine"} else None)
     cleanup_code = raw.get("cleanup_failure_code")
-    cleanup_suffix_code = (isinstance(cleanup_code, str)
-        and re.fullmatch(r"disposable_cleanup_failed_[A-Za-z][A-Za-z0-9_]{0,63}", cleanup_code))
+    cleanup_suffix_code = bool(isinstance(cleanup_code, str) and re.fullmatch(
+        r"disposable_cleanup_(?:failed|health_snapshot_failed)_[A-Za-z][A-Za-z0-9_]{0,63}", cleanup_code))
     clean["cleanup_failure_code"] = (cleanup_code if isinstance(cleanup_code, str)
         and (cleanup_code in PHASE252_MQTT_CLEANUP_FAILURE_CODES or cleanup_suffix_code) else None)
     shutdown = raw.get("shutdown_components")
@@ -1291,6 +1295,10 @@ def sanitize_gateway_mqtt(raw, requested=False):
         "api_exit_code": (shutdown.get("api_exit_code")
             if type(shutdown.get("api_exit_code")) is int
             and -255 <= shutdown["api_exit_code"] <= 255 else None),
+        "api_lifespan_shutdown_complete": (shutdown.get("api_lifespan_shutdown_complete")
+            if isinstance(shutdown.get("api_lifespan_shutdown_complete"), bool) else None),
+        "api_graceful": (shutdown.get("api_graceful")
+            if isinstance(shutdown.get("api_graceful"), bool) else None),
         "simulator_stopped": (shutdown.get("simulator_stopped")
             if isinstance(shutdown.get("simulator_stopped"), bool) else None),
     }

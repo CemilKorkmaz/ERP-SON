@@ -110,6 +110,16 @@ _GATEWAY_DATABASE_CONFIG_KEYS = {
 }
 
 
+def _safe_cleanup_failure_code(value: str) -> str | None:
+    if value in PHASE252_MQTT_CLEANUP_FAILURE_CODES:
+        return value
+    if re.fullmatch(
+            r"disposable_cleanup_(?:failed|health_snapshot_failed)_[A-Za-z][A-Za-z0-9_]{0,63}",
+            value):
+        return value
+    return None
+
+
 def _sha256(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -1414,6 +1424,30 @@ def _startup_log_diagnostic(log_path: Path) -> dict[str, Any] | None:
     return result
 
 
+def _api_lifespan_shutdown_completed(path: Path) -> bool:
+    """The API writes this final allowlisted event only after its lifespan teardown completes."""
+    try:
+        if not path.is_file() or path.stat().st_size > 16 * 1024 * 1024:
+            return False
+        with path.open("r", encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(row, dict) and row.get("event") == "database_pool_summary":
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _api_shutdown_was_graceful(exit_code: int | None, lifespan_completed: bool) -> bool:
+    # Uvicorn 0.34 gracefully tears down its lifespan, then re-raises a captured SIGTERM;
+    # subprocess consequently reports -SIGTERM even though the shutdown completed normally.
+    return exit_code == 0 or (exit_code == -int(signal.SIGTERM) and lifespan_completed is True)
+
+
 def _stop_api(process: subprocess.Popen | None, pid_file: Path) -> int | None:
     if process is None:
         return None
@@ -1647,10 +1681,20 @@ class _DisposablePostgresFixtureCleanup:
         # Heartbeat rows are append-only and do not carry a client-supplied test ID.
         # Snapshot their fixed-fixture ID set before workload and delete only the delta
         # after the API process has stopped; the disposable schema has one writer/run.
-        with self.Session() as db:
-            current_health_ids = {str(value) for value in db.scalars(
-                select(self.Health.id).where(self.Health.tenant_id == self.tenant_id,
-                    self.Health.gateway_id == self.gateway_id)).all()}
+        try:
+            with self.Session() as db:
+                current_health_ids = {str(value) for value in db.scalars(
+                    select(self.Health.id).where(self.Health.tenant_id == self.tenant_id,
+                        self.Health.gateway_id == self.gateway_id)).all()}
+        except Exception as exc:
+            try:
+                self.engine.dispose()
+            except Exception:
+                pass
+            if isinstance(exc, RuntimeError) and str(exc).startswith("disposable_cleanup_"):
+                raise
+            raise RuntimeError(
+                f"disposable_cleanup_health_snapshot_failed_{type(exc).__name__}") from None
         new_health_ids = current_health_ids - self.health_ids_before
         if any(not _is_canonical_uuid(value) for value in new_health_ids):
             raise RuntimeError("disposable_cleanup_health_id_invalid")
@@ -1787,6 +1831,7 @@ def run(args) -> dict[str, Any]:
     simulator_task: asyncio.Task | None = None
     store = None
     cleanup_guard = None
+    cleanup_stage = "not_started"
     probe = None
     broker_stopped = False
     mqtt_stop_results: list[dict[str, Any]] = []
@@ -2645,34 +2690,42 @@ def run(args) -> dict[str, Any]:
         if cleanup_guard is not None:
             try:
                 if history_messages:
+                    cleanup_stage = "record_history_ids"
                     cleanup_guard.record(history_messages)
                 if mqtt_manifest.is_file():
+                    cleanup_stage = "read_mqtt_manifest"
                     _mqtt_ids, _mqtt_rows = source_manifest_ids(mqtt_manifest)
+                    cleanup_stage = "record_mqtt_ids"
                     cleanup_guard.record([{"message_id": value} for value in _mqtt_ids])
                 if http_manifest.is_file():
+                    cleanup_stage = "read_http_manifest"
                     _http_ids, _http_rows = source_manifest_ids(http_manifest)
+                    cleanup_stage = "record_http_ids"
                     cleanup_guard.record([{"message_id": value} for value in _http_ids])
                 if known_probe_ids:
+                    cleanup_stage = "record_probe_ids"
                     cleanup_guard.record([{"message_id": value} for value in known_probe_ids])
                 cleanup_attempted = True
+                cleanup_stage = "database_cleanup"
                 cleanup_guard.cleanup()
                 cleanup_succeeded = True
             except Exception as exc:
                 cleanup_attempted = True
                 cleanup_succeeded = False
+                report["cleanup_failure_stage"] = cleanup_stage
                 report["cleanup_failure_category"] = type(exc).__name__
                 cleanup_error = str(exc)
-                report["cleanup_failure_code"] = (
-                    cleanup_error if cleanup_error in PHASE252_MQTT_CLEANUP_FAILURE_CODES else None)
+                report["cleanup_failure_code"] = _safe_cleanup_failure_code(cleanup_error)
             finally:
                 try:
+                    cleanup_stage = "dispose_cleanup_engine"
                     cleanup_guard.close()
                 except Exception as exc:
                     cleanup_succeeded = False
+                    report.setdefault("cleanup_failure_stage", cleanup_stage)
                     report.setdefault("cleanup_failure_category", type(exc).__name__)
                     cleanup_error = str(exc)
-                    report.setdefault("cleanup_failure_code", (
-                        cleanup_error if cleanup_error in PHASE252_MQTT_CLEANUP_FAILURE_CODES else None))
+                    report.setdefault("cleanup_failure_code", _safe_cleanup_failure_code(cleanup_error))
         else:
             cleanup_attempted = False
         report["cleanup_attempted"] = cleanup_attempted if cleanup_guard is not None else False
@@ -2688,12 +2741,17 @@ def run(args) -> dict[str, Any]:
                 for key in ("exit_code", "graceful", "timed_out")}
                 if isinstance(http_stop_result, dict) else None),
             "api_exit_code": api_exit_code,
+            "api_lifespan_shutdown_complete": _api_lifespan_shutdown_completed(diagnostics_path),
+            "api_graceful": None,
             "simulator_stopped": simulator_stopped,
         }
+        api_graceful = _api_shutdown_was_graceful(
+            api_exit_code, report["shutdown_components"]["api_lifespan_shutdown_complete"])
+        report["shutdown_components"]["api_graceful"] = api_graceful
         report["graceful_shutdown"] = bool(
             mqtt_stop_results and all(item.get("graceful") is True for item in mqtt_stop_results)
             and http_stop_result is not None and http_stop_result.get("graceful") is True
-            and api_exit_code == 0 and simulator_stopped)
+            and api_graceful and simulator_stopped)
         if report.get("final_queue_measurements") is None or any(
                 value is None for value in report["final_queue_measurements"].values()):
             state = sqlite_mqtt_queue_state(mqtt_sqlite)
