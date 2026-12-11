@@ -2878,6 +2878,23 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
                 "retained_delivery_count": len(deliveries),
                 "no_retained_copy": acl_results.get(f"{prefix}_no_retained_copy"),
             }
+        if not security_acl_passed:
+            print("::notice title=Phase 2.5.1 retained telemetry ACL evidence::" + json.dumps(
+                {"accepted": acl_results.get("retained_publish_client_accepted"),
+                 "denied": acl_results.get("retained_publish_denied"),
+                 "puback": acl_results.get("retained_publish_reason_codes"),
+                 "disconnect": sorted(set(acl_results.get("retained_publish_disconnect_reason_codes", []))),
+                 "suback": acl_results.get("retained_publish_verification_suback_codes"),
+                 "retained_delivery_count": len(acl_results.get("retained_publish_retained_deliveries", [])),
+                 "no_retained_copy": acl_results.get("retained_publish_no_retained_copy")}, sort_keys=True))
+            print("::notice title=Phase 2.5.1 retained ACK ACL evidence::" + json.dumps(
+                {"accepted": acl_results.get("retained_ack_client_accepted"),
+                 "denied": acl_results.get("retained_ack_publish_denied"),
+                 "puback": acl_results.get("retained_ack_publish_reason_codes"),
+                 "disconnect": sorted(set(acl_results.get("retained_ack_publish_disconnect_reason_codes", []))),
+                 "suback": acl_results.get("retained_ack_verification_suback_codes"),
+                 "retained_delivery_count": len(acl_results.get("retained_ack_retained_deliveries", [])),
+                 "no_retained_copy": acl_results.get("retained_ack_no_retained_copy")}, sort_keys=True))
         assert security_acl_passed, {
             "failed_acl_checks": [key for key in acl_acceptance_keys
                 if acl_results.get(key) is not True],
