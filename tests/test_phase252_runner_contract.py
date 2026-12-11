@@ -319,6 +319,7 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
             "private_message_id": "SUPPRESSED_PRIVATE_ID",
         },
         "cleanup_failure_category": "RuntimeError",
+        "cleanup_failure_code": "disposable_cleanup_verification_failed",
         "api_startup_diagnostic": {
             "category": "disposable_database_preflight_failed",
             "stage": "postgresql_connection",
@@ -369,6 +370,7 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
         "latest_source_read_age_seconds": 2.5,
     }
     assert clean["cleanup_failure_category"] == "RuntimeError"
+    assert clean["cleanup_failure_code"] == "disposable_cleanup_verification_failed"
     assert clean["gateway_startup_diagnostic"] == {
         "category": None, "stage": None, "exception_class": "FileNotFoundError",
         "traceback_seen": True, "error_line_seen": True, "line_count": 4,
@@ -399,6 +401,7 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
         "gateway_process_alive_at_failure": "true",
         "steady_window_diagnostic": {"manifest_row_count": "private-count"},
         "cleanup_failure_category": ["private-class"],
+        "cleanup_failure_code": "postgresql://private-password@host/db",
         "api_readiness": {"health_http_status": 9001, "subscribe_reason_codes": [0, "private"]},
         "secret_free": True,
         "real_supabase_validation_status": "unverified_pending_owner_run",
@@ -417,6 +420,7 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
     assert blocked["gateway_process_returncode_at_failure"] is None
     assert blocked["steady_window_diagnostic"]["manifest_row_count"] is None
     assert blocked["cleanup_failure_category"] is None
+    assert blocked["cleanup_failure_code"] is None
     assert blocked["api_readiness"]["health_http_status"] is None
     assert blocked["api_readiness"]["subscribe_reason_codes"] == [0]
 

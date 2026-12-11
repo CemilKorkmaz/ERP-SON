@@ -3302,6 +3302,7 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
         "gateway_process_returncode_at_failure": clean.get("gateway_process_returncode_at_failure"),
         "steady_window_diagnostic": clean.get("steady_window_diagnostic"),
         "cleanup_failure_category": clean.get("cleanup_failure_category"),
+        "cleanup_failure_code": clean.get("cleanup_failure_code"),
         "scenario_results": clean.get("scenario_results"),
         "source_count": clean.get("independent_source_count"),
         "historical_count": clean.get("seeded_historical_count"),
@@ -3330,7 +3331,18 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
             "steady_workload_duration_seconds": clean.get("steady_workload_duration_seconds"),
             "steady_window_diagnostic": clean.get("steady_window_diagnostic"),
             "cleanup_failure_category": clean.get("cleanup_failure_category"),
+            "cleanup_failure_code": clean.get("cleanup_failure_code"),
             "cleanup_succeeded": clean.get("cleanup_succeeded"),
+            "failed_conditions": clean.get("failed_conditions"),
+            "scenario_results": clean.get("scenario_results"),
+            "steady_workload_duration_seconds": clean.get("steady_workload_duration_seconds"),
+            "live_source_ids_during_history": clean.get("live_source_ids_during_history"),
+            "historical_acks_during_live_window": clean.get("historical_acks_during_live_window"),
+            "independent_source_count": clean.get("independent_source_count"),
+            "application_ack_count": clean.get("application_ack_count"),
+            "telemetry_count": clean.get("telemetry_count"),
+            "receipt_count": clean.get("receipt_count"),
+            "final_queue_measurements": clean.get("final_queue_measurements"),
         }
         print("::error title=Phase 2.5.2 disposable acceptance::"
             + json.dumps(failure_evidence, sort_keys=True, separators=(",", ":")), flush=True)

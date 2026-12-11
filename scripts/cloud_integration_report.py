@@ -949,6 +949,23 @@ PHASE252_MQTT_FAILURE_CODES = frozenset({
     "gateway_already_running", "gateway_config_unavailable", "gateway_transport_invalid",
     "gateway_exited_during_startup", "gateway_startup_timeout",
 })
+PHASE252_MQTT_CLEANUP_FAILURE_CODES = frozenset({
+    "disposable_cleanup_profile_invalid",
+    "disposable_cleanup_database_invalid",
+    "disposable_cleanup_database_scope_invalid",
+    "disposable_cleanup_fixture_invalid",
+    "disposable_cleanup_runtime_role_invalid",
+    "disposable_cleanup_fixture_identity_invalid",
+    "disposable_cleanup_machine_scope_invalid",
+    "disposable_cleanup_recent_heartbeat",
+    "disposable_cleanup_message_id_invalid",
+    "disposable_cleanup_health_id_invalid",
+    "disposable_cleanup_verification_failed",
+} | {f"disposable_cleanup_failed_{name}" for name in (
+    "AssertionError", "ConnectionError", "DatabaseError", "DBAPIError", "IntegrityError",
+    "InterfaceError", "InvalidRequestError", "OperationalError", "ProgrammingError",
+    "PendingRollbackError", "RuntimeError", "SQLAlchemyError", "StatementError",
+    "TimeoutError", "OSError", "ValueError")})
 PHASE252_MQTT_FAILURE_STAGES = frozenset({
     "environment_validation", "opcua_simulator_startup", "api_startup",
     "mqtt_gateway_startup", "initial_source_read", "initial_application_ack",
@@ -1241,10 +1258,15 @@ def sanitize_gateway_mqtt(raw, requested=False):
             and _safe_number(steady.get("latest_source_read_age_seconds")) >= 0 else None),
     }
     cleanup_category = raw.get("cleanup_failure_category")
-    clean["cleanup_failure_category"] = cleanup_category if isinstance(cleanup_category, str) and cleanup_category in {
+    safe_cleanup_classes = {
         "AssertionError", "ConnectionError", "IntegrityError", "InterfaceError",
         "OperationalError", "ProgrammingError", "RuntimeError", "TimeoutError",
-        "OSError", "ValueError"} else None
+        "OSError", "ValueError"}
+    clean["cleanup_failure_category"] = (cleanup_category
+        if isinstance(cleanup_category, str) and cleanup_category in safe_cleanup_classes else None)
+    cleanup_code = raw.get("cleanup_failure_code")
+    clean["cleanup_failure_code"] = (cleanup_code if isinstance(cleanup_code, str)
+        and cleanup_code in PHASE252_MQTT_CLEANUP_FAILURE_CODES else None)
     readiness = raw.get("api_readiness")
     readiness = readiness if isinstance(readiness, dict) else {}
     status_keys = ("health_http_status", "mqtt_health_http_status")

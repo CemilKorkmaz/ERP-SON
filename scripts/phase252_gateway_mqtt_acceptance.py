@@ -51,6 +51,7 @@ from mqtt_acceptance import (  # noqa: E402
 from cloud_integration_report import (  # noqa: E402
     PHASE252_MQTT_API_STARTUP_CATEGORIES,
     PHASE252_MQTT_API_STARTUP_STAGES,
+    PHASE252_MQTT_CLEANUP_FAILURE_CODES,
     PHASE252_MQTT_FAILURE_CODES,
     sanitize_gateway_mqtt,
 )
@@ -2660,11 +2661,18 @@ def run(args) -> dict[str, Any]:
                 cleanup_attempted = True
                 cleanup_succeeded = False
                 report["cleanup_failure_category"] = type(exc).__name__
+                cleanup_error = str(exc)
+                report["cleanup_failure_code"] = (
+                    cleanup_error if cleanup_error in PHASE252_MQTT_CLEANUP_FAILURE_CODES else None)
             finally:
                 try:
                     cleanup_guard.close()
-                except Exception:
+                except Exception as exc:
                     cleanup_succeeded = False
+                    report.setdefault("cleanup_failure_category", type(exc).__name__)
+                    cleanup_error = str(exc)
+                    report.setdefault("cleanup_failure_code", (
+                        cleanup_error if cleanup_error in PHASE252_MQTT_CLEANUP_FAILURE_CODES else None))
         else:
             cleanup_attempted = False
         report["cleanup_attempted"] = cleanup_attempted if cleanup_guard is not None else False
