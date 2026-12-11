@@ -3189,8 +3189,9 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
     """Exercise the full 2-second/3,500-record MQTT acceptance on disposable PostgreSQL 17."""
     if (os.getenv("ERPSON_PG_TEST_ENABLE") != "1"
             or os.getenv("ERPSON_MQTT_TEST_ENABLE") != "1"
-            or os.getenv("ERPSON_CI_ROLE_SETUP_E2E") != "1"):
-        pytest.skip("requires disposable PostgreSQL 17, the TLS MQTT broker, and explicit E2E opt-in")
+            or os.getenv("ERPSON_CI_ROLE_SETUP_E2E") != "1"
+            or os.getenv("ERPSON_DISPOSABLE_PG_E2E") != "1"):
+        pytest.skip("requires the dedicated disposable PostgreSQL MQTT workflow opt-in")
     from argparse import Namespace
     from sqlalchemy.engine import make_url
     from api_fixture_lifecycle import stop_fixture_server
