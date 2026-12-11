@@ -1674,7 +1674,7 @@ class _DisposablePostgresFixtureCleanup:
         self.engine.dispose()
 
     def cleanup(self) -> bool:
-        from sqlalchemy import delete, select
+        from sqlalchemy import delete, select, text
         if self.cleaned:
             return True
         self.cleaned = True

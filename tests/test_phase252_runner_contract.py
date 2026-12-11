@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import json
 import subprocess
 import sys
+import textwrap
 
 import pytest
 from datetime import datetime, timedelta, timezone
@@ -15,6 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from phase252_gateway_mqtt_acceptance import (  # noqa: E402
     PHASE252_BROKER_CONTAINER,
     MACHINES,
+    _DisposablePostgresFixtureCleanup,
     _GATEWAY_ENV_KEYS_TO_STRIP,
     _gateway_config,
     _gateway_database_isolation_proven,
@@ -32,6 +35,19 @@ from phase252_gateway_mqtt_acceptance import (  # noqa: E402
     _read_diagnostic_sqlstates,
     write_report,
 )
+
+
+def test_disposable_postgres_cleanup_imports_text_for_count_verification():
+    method = ast.parse(textwrap.dedent(inspect.getsource(_DisposablePostgresFixtureCleanup.cleanup)))
+    imported_names = {
+        alias.name for node in ast.walk(method)
+        if isinstance(node, ast.ImportFrom) and node.module == "sqlalchemy"
+        for alias in node.names
+    }
+    text_calls = [node for node in ast.walk(method)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "text"]
+    assert "text" in imported_names
+    assert text_calls
 
 
 def test_gateway_script_entrypoint_can_import_repository_package():
