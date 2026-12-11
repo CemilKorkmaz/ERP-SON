@@ -102,6 +102,8 @@ def test_focused_workflow_keeps_cloud_mqtt_opt_in_and_adds_secret_free_disposabl
     workflow = focused.read_text(encoding="utf-8")
     assert "postgres:17-alpine" in workflow
     assert "scripts/start_phase252_tls_mosquitto.sh" in workflow
+    broker_setup = (ROOT / "scripts/start_phase252_tls_mosquitto.sh").read_text(encoding="utf-8")
+    assert 'chmod 711 "$WORK"' in broker_setup
     assert "test_phase252_disposable_postgres_mqtt_acceptance" in workflow
     assert "pytest -q -s --tb=short \\\n" in workflow
     assert "ERPSON_CI_ROLE_SETUP_E2E: '1'" in workflow

@@ -29,6 +29,9 @@ openssl x509 -req -in "$WORK/server.csr" -CA "$WORK/ca.crt" -CAkey "$WORK/ca.key
 chmod 600 "$WORK/ca.key" "$WORK/server.key"
 chmod 644 "$WORK/ca.crt" "$WORK/server.crt"
 chmod 777 "$WORK/data"
+# Mosquitto runs as UID 1883 in the container. Permit path traversal to the mounted
+# config files while keeping credential/key file modes private and non-listable.
+chmod 711 "$WORK"
 
 GW_USER="gw_$(openssl rand -hex 4)"
 GW_PASS="$(openssl rand -hex 24)"
@@ -136,5 +139,8 @@ for _ in $(seq 1 60); do
   fi
   sleep 1
 done
-docker logs "$CONTAINER" >&2 || true
+container_state="$(docker inspect --format '{{.State.Status}}' "$CONTAINER" 2>/dev/null || printf unknown)"
+container_exit="$(docker inspect --format '{{.State.ExitCode}}' "$CONTAINER" 2>/dev/null || printf unknown)"
+printf 'Runner-local MQTT broker failed TLS readiness (container_state=%s, exit_code=%s).\n' \
+  "$container_state" "$container_exit" >&2
 exit 1
