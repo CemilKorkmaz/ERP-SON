@@ -3261,19 +3261,31 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
     # starts its one production API process; otherwise the reserved slot would be misrepresented.
     stop_fixture_server(ctx, timeout=10)
     ctx["runtime_engine"].dispose()
+    setup_stage = "disposable_preflight"
     try:
         write_disposable_budget_from_admin(
             runtime_url=runtime_dsn,
             admin_url=os.environ["ERPSON_PG_TEST_URL"],
             role=ctx["role"], schema=ctx["schema"],
             report_path=str(budget_path), runner_temp=str(runner_temp))
+        setup_stage = "acceptance_runner"
         raw_report = run(args)
-    except BaseException:
+    except BaseException as exc:
+        safe_exception_classes = {"AssertionError", "ConnectionError", "ImportError",
+            "IntegrityError", "ModuleNotFoundError", "OperationalError", "OSError",
+            "ProgrammingError", "RuntimeError", "TimeoutError", "ValueError"}
+        safe_exception_class = type(exc).__name__ if type(exc).__name__ in safe_exception_classes else "other"
         failed = _new_report(args)
         failed.update({"status": "failed", "passed": False,
             "failure_category": "disposable_test_setup_failed",
             "failed_conditions": ["disposable_test_setup_failed"]})
-        write_report(failed, report_path)
+        clean_failed = write_report(failed, report_path)
+        print("::error title=Phase 2.5.2 disposable setup::" + json.dumps({
+            "stage": setup_stage,
+            "exception_class": safe_exception_class,
+            "failure_category": clean_failed.get("failure_category"),
+            "failed_conditions": clean_failed.get("failed_conditions"),
+        }, sort_keys=True, separators=(",", ":")), flush=True)
         raise AssertionError("Phase 2.5.2 disposable test setup failed; sanitized report was retained") from None
 
     clean = write_report(raw_report, report_path)
@@ -3288,8 +3300,13 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
         "final_queue": clean.get("final_queue_measurements"),
         "failed_conditions": clean.get("failed_conditions")}
     print("PHASE252_DISPOSABLE_ACCEPTANCE " + json.dumps(evidence, sort_keys=True, separators=(",", ":")))
-    assert clean.get("passed") is True, json.dumps({
-        "status": clean.get("status"), "failure_category": clean.get("failure_category"),
-        "failed_conditions": clean.get("failed_conditions"),
-        "scenario_results": clean.get("scenario_results"),
-        "cleanup_succeeded": clean.get("cleanup_succeeded")}, sort_keys=True)
+    if clean.get("passed") is not True:
+        failure_evidence = {
+            "status": clean.get("status"), "failure_category": clean.get("failure_category"),
+            "failed_conditions": clean.get("failed_conditions"),
+            "scenario_results": clean.get("scenario_results"),
+            "cleanup_succeeded": clean.get("cleanup_succeeded"),
+        }
+        print("::error title=Phase 2.5.2 disposable acceptance::"
+            + json.dumps(failure_evidence, sort_keys=True, separators=(",", ":")), flush=True)
+        raise AssertionError("Phase 2.5.2 acceptance failed; sanitized evidence is in the report")
