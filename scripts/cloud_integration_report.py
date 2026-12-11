@@ -929,6 +929,7 @@ PHASE252_MQTT_MEASUREMENTS = (
 )
 PHASE252_MQTT_FAILURE_CODES = frozenset({
     "api_mqtt_readiness_timeout",
+    "api_server_exited_before_readiness",
     "mqtt_initial_source_read_timeout",
     "mqtt_backlog_free_initial_ack_timeout",
     "mqtt_initial_queue_not_empty_before_history",
@@ -1178,11 +1179,20 @@ def sanitize_gateway_mqtt(raw, requested=False):
     if isinstance(startup, dict):
         category = startup.get("category")
         stage = startup.get("stage")
+        exception_class = startup.get("exception_class")
+        line_count = startup.get("line_count")
         clean["api_startup_diagnostic"] = {
             "category": category if isinstance(category, str)
                 and category in PHASE252_MQTT_API_STARTUP_CATEGORIES else None,
             "stage": stage if isinstance(stage, str)
                 and stage in PHASE252_MQTT_API_STARTUP_STAGES else None,
+            "exception_class": exception_class if isinstance(exception_class, str)
+                and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", exception_class) else None,
+            "traceback_seen": startup.get("traceback_seen")
+                if isinstance(startup.get("traceback_seen"), bool) else None,
+            "error_line_seen": startup.get("error_line_seen")
+                if isinstance(startup.get("error_line_seen"), bool) else None,
+            "line_count": line_count if type(line_count) is int and 0 <= line_count <= 100000 else None,
         }
     else:
         clean["api_startup_diagnostic"] = None

@@ -680,11 +680,14 @@ class _ApiClient:
         self._record_runtime_session_sample(sessions)
         return value
 
-    def wait_ready(self, timeout: float = 45.0) -> dict[str, Any]:
+    def wait_ready(self, timeout: float = 45.0,
+                   process: subprocess.Popen | None = None) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
         safe_exception_classes = {"ConnectError", "ConnectTimeout", "PoolTimeout", "ReadTimeout",
             "RemoteProtocolError", "RuntimeError", "TimeoutError", "ValueError"}
         while time.monotonic() < deadline:
+            if process is not None and process.poll() is not None:
+                raise RuntimeError("api_server_exited_before_readiness") from None
             try:
                 ready = self.client.get(self.base_url + "/health", timeout=2)
                 with self._session_lock:
@@ -1332,28 +1335,43 @@ def _start_api(api_env: dict[str, str], api_port: int, log_path: Path,
     return process
 
 
-def _api_startup_diagnostic(log_path: Path) -> dict[str, str] | None:
-    """Extract only fixed disposable-preflight stage/category codes from the private API log."""
+def _api_startup_diagnostic(log_path: Path) -> dict[str, Any] | None:
+    """Extract only bounded exception classes and fixed preflight codes from the private API log."""
     try:
         if not log_path.is_file() or log_path.stat().st_size > 1024 * 1024:
             return None
         lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-500:]
     except OSError:
         return None
-    for line in reversed(lines):
-        if len(line) > 8192:
-            continue
+    result: dict[str, Any] = {"category": None, "stage": None,
+        "exception_class": None, "traceback_seen": False,
+        "error_line_seen": False, "line_count": len(lines)}
+    for line in lines:
+        bounded_line = line[:8192]
+        stripped = bounded_line.strip()
+        if stripped.startswith("Traceback (most recent call last):"):
+            result["traceback_seen"] = True
+        if "ERROR" in stripped[:32].upper():
+            result["error_line_seen"] = True
         try:
-            value = json.loads(line)
+            value = json.loads(stripped)
         except (TypeError, ValueError):
+            value = None
+        if isinstance(value, dict):
+            category, stage = value.get("category"), value.get("stage")
+            if (isinstance(category, str) and category in PHASE252_MQTT_API_STARTUP_CATEGORIES
+                    and isinstance(stage, str) and stage in PHASE252_MQTT_API_STARTUP_STAGES):
+                result["category"], result["stage"] = category, stage
+        if (not stripped or stripped.startswith(("File ", "Traceback ", "During handling of",
+                "The above exception was the direct cause"))):
             continue
-        if not isinstance(value, dict):
-            continue
-        category, stage = value.get("category"), value.get("stage")
-        if (isinstance(category, str) and category in PHASE252_MQTT_API_STARTUP_CATEGORIES
-                and isinstance(stage, str) and stage in PHASE252_MQTT_API_STARTUP_STAGES):
-            return {"category": category, "stage": stage}
-    return None
+        candidate = stripped.split(":", 1)[0].rsplit(".", 1)[-1]
+        if (":" in stripped and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", candidate)
+                and candidate != "ERROR"
+                and (candidate.endswith(("Error", "Exception"))
+                    or candidate in {"SystemExit", "KeyboardInterrupt", "SystemError", "UndefinedTable", "UndefinedColumn"})):
+            result["exception_class"] = candidate
+    return result
 
 
 def _stop_api(process: subprocess.Popen | None, pid_file: Path) -> int | None:
@@ -1832,7 +1850,7 @@ def run(args) -> dict[str, Any]:
             api_port, api_evidence_token, app_identity_token)
         api_process = _start_api(api_env, api_port, api_log, runner_temp)
         api_client = _ApiClient(base_url, api_evidence_token)
-        initial_api_state = api_client.wait_ready()
+        initial_api_state = api_client.wait_ready(process=api_process)
         api_client.start_session_monitor(interval_seconds=0.5)
         preflight_passed = runner_temp / "cloud-preflight-passed"
         preflight_passed.touch(mode=0o600, exist_ok=True)

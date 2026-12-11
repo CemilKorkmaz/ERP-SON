@@ -17,6 +17,7 @@ from phase252_gateway_mqtt_acceptance import (  # noqa: E402
     _gateway_database_isolation_proven,
     _gateway_paho_failure_summary,
     _gateway_sender_health_summary,
+    _api_startup_diagnostic,
     _mqtt_environment,
     _parse_time,
     _preflight_budget,
@@ -90,6 +91,28 @@ def test_runner_extracts_safe_paho_and_sender_health_summaries(tmp_path):
     assert health["network_loop_alive"] is True
     assert health["sender_task_alive"] is True
     assert "DO_NOT_REPORT" not in json.dumps({"paho": paho, "health": health})
+
+
+def test_api_startup_log_summary_exports_only_safe_failure_classes(tmp_path):
+    log = tmp_path / "api.log"
+    log.write_text(
+        json.dumps({"ok": False, "stage": "postgresql_connection",
+            "category": "disposable_database_preflight_failed", "error": "PRIVATE_DSN_VALUE"})
+        + "\nTraceback (most recent call last):\n"
+        + "  File '/private/worktree/file.py', line 10, in startup\n"
+        + "    raise RuntimeError('PRIVATE_DATABASE_DETAIL')\n"
+        + "RuntimeError: PRIVATE_DATABASE_DETAIL\n",
+        encoding="utf-8")
+    result = _api_startup_diagnostic(log)
+    assert result == {
+        "category": "disposable_database_preflight_failed",
+        "stage": "postgresql_connection",
+        "exception_class": "RuntimeError",
+        "traceback_seen": True,
+        "error_line_seen": True,
+        "line_count": 5,
+    }
+    assert "PRIVATE" not in json.dumps(result)
 
 
 def test_runner_rejects_timezone_naive_timestamps():
@@ -226,6 +249,10 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
         "api_startup_diagnostic": {
             "category": "disposable_database_preflight_failed",
             "stage": "postgresql_connection",
+            "exception_class": "UndefinedTable",
+            "traceback_seen": True,
+            "error_line_seen": True,
+            "line_count": 7,
             "error": "SUPPRESSED_PRIVATE_DATABASE_DETAIL",
         },
         "api_readiness": {
@@ -253,6 +280,10 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
     assert clean["api_startup_diagnostic"] == {
         "category": "disposable_database_preflight_failed",
         "stage": "postgresql_connection",
+        "exception_class": "UndefinedTable",
+        "traceback_seen": True,
+        "error_line_seen": True,
+        "line_count": 7,
     }
     assert clean["api_readiness"]["last_exception_class"] is None
     assert "SUPPRESSED_PRIVATE_DATABASE_DETAIL" not in rendered
@@ -269,6 +300,9 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
     }, tmp_path / "mqtt-failure-report-untrusted.json")
     assert blocked["failure_code"] is None
     assert blocked["failure_stage"] is None
-    assert blocked["api_startup_diagnostic"] == {"category": None, "stage": None}
+    assert blocked["api_startup_diagnostic"] == {
+        "category": None, "stage": None, "exception_class": None,
+        "traceback_seen": None, "error_line_seen": None, "line_count": None,
+    }
     assert blocked["api_readiness"]["health_http_status"] is None
     assert blocked["api_readiness"]["subscribe_reason_codes"] == [0]
