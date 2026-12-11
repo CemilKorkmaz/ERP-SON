@@ -3179,8 +3179,9 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
 @pytest.mark.integration
 def test_phase252_mqtt_postgres_transport_contract(real_api_postgres, tmp_path):
     """Run the Phase 2.5.1 real MQTT transport contract under the Phase 2.5.2 TLS fixture."""
-    if os.getenv("ERPSON_MQTT_TEST_ENABLE") != "1":
-        pytest.skip("requires the disposable Phase 2.5.2 TLS Mosquitto fixture")
+    if (os.getenv("ERPSON_MQTT_TEST_ENABLE") != "1"
+            or os.getenv("ERPSON_DISPOSABLE_PG_E2E") != "1"):
+        pytest.skip("requires the dedicated Phase 2.5.2 disposable PostgreSQL MQTT workflow")
     return test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_path)
 
 

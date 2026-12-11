@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
@@ -92,6 +93,29 @@ def test_phase252_workflow_uses_ephemeral_tls_broker_and_uploads_failure_safe_re
     assert "--gateway-mqtt-requested" in cloud
     assert "--gateway-mqtt" in cloud
     assert "if: always()" in cloud
+
+
+def test_phase252_real_broker_tests_are_opted_in_only_by_the_disposable_workflow():
+    integration_path = ROOT / "tests/integration/test_gateway_cloud_backlog.py"
+    integration_source = integration_path.read_text(encoding="utf-8")
+    integration_tree = ast.parse(integration_source)
+    gated_tests = {
+        node.name: ast.get_source_segment(integration_source, node)
+        for node in ast.walk(integration_tree)
+        if isinstance(node, ast.FunctionDef)
+        and node.name in {
+            "test_phase252_mqtt_postgres_transport_contract",
+            "test_phase252_disposable_postgres_mqtt_acceptance",
+        }
+    }
+    assert set(gated_tests) == {
+        "test_phase252_mqtt_postgres_transport_contract",
+        "test_phase252_disposable_postgres_mqtt_acceptance",
+    }
+    assert all("ERPSON_DISPOSABLE_PG_E2E" in body for body in gated_tests.values())
+
+    broad_ci = (ROOT / ".github/workflows/blank.yml").read_text(encoding="utf-8")
+    assert "ERPSON_DISPOSABLE_PG_E2E" not in broad_ci
 
 
 def test_focused_workflow_keeps_cloud_mqtt_opt_in_and_adds_secret_free_disposable_profile():
