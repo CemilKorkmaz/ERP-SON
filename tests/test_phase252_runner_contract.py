@@ -1,0 +1,210 @@
+from __future__ import annotations
+
+import ast
+import json
+import sys
+
+import pytest
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from phase252_gateway_mqtt_acceptance import (  # noqa: E402
+    PHASE252_BROKER_CONTAINER,
+    _gateway_config,
+    _gateway_database_isolation_proven,
+    _gateway_paho_failure_summary,
+    _gateway_sender_health_summary,
+    _mqtt_environment,
+    _parse_time,
+    _preflight_budget,
+    _read_diagnostic_failures,
+    _read_diagnostic_sqlstates,
+    write_report,
+)
+
+
+def test_runner_accepts_flat_shared_preflight_budget_report(tmp_path, monkeypatch):
+    path = tmp_path / "budget.json"
+    budget = {
+        "runtime_role_connection_limit": 4,
+        "configured_pool_size": 3,
+        "configured_max_overflow": 0,
+        "api_process_count": 1,
+        "reserved_connection_budget": 1,
+        "other_runtime_pool_budget": 0,
+        "planned_connection_budget": 4,
+        "within_role_limit": True,
+    }
+    path.write_text(json.dumps(budget), encoding="utf-8")
+    monkeypatch.setenv("ERPSON_CLOUD_CONNECTION_BUDGET_REPORT", str(path))
+    assert _preflight_budget() == budget
+
+
+def test_runner_aggregates_only_bounded_allowlisted_database_failure_evidence(tmp_path):
+    path = tmp_path / "diagnostics.jsonl"
+    path.write_text(
+        json.dumps({"event": "database_connection_failure", "sqlstate": "53300",
+            "error_category": "postgres_connection_limit", "failure_count": 2,
+            "dsn": "postgresql://NEVER_REPORT"}) + "\n"
+        + json.dumps({"event": "database_connection_failure", "sqlstate": "secret",
+            "error_category": "private", "failure_count": 1}) + "\n"
+        + json.dumps({"event": "database_pool_summary", "failure_count": 99}) + "\n",
+        encoding="utf-8")
+    assert _read_diagnostic_failures(path) == 3
+    assert _read_diagnostic_sqlstates(path) == {
+        "failure_event_count": 3,
+        "sqlstate_counts": {"53300": 2},
+        "error_category_counts": {"postgres_connection_limit": 2},
+    }
+
+
+def test_runner_extracts_safe_paho_and_sender_health_summaries(tmp_path):
+    log = tmp_path / "gateway.log"
+    log.write_text(
+        'gateway_mqtt_failure {"exception_class":"MqttPublishFailure",'
+        '"paho_return_code":4,"paho_return_symbol":"CONN_REFUSED",'
+        '"recoverable":true,"password":"DO_NOT_REPORT"}\n'
+        'gateway_mqtt_failure {"exception_class":"MqttPublishFailure",'
+        '"paho_return_code":5,"paho_return_symbol":"DO_NOT_REPORT",'
+        '"recoverable":true}\n'
+        'gateway_metrics {"mqtt_delivery":{"network_loop_alive":true},'
+        '"mqtt_scheduler":{"send_calls":8,"acknowledged_messages":4,'
+        '"sender_lifecycle":{"healthy":true,"successful_send_calls":2,'
+        '"last_exception_class":"MqttPublishFailure"},'
+        '"sender_tasks":[{"name":"mqtt-sender","done":false,"cancelled":false}]}}\n',
+        encoding="utf-8")
+    paho = _gateway_paho_failure_summary(log)
+    health = _gateway_sender_health_summary(log)
+    assert paho["failure_event_count"] == 2
+    assert paho["paho_return_codes"] == [
+        {"code": 4, "symbol": "CONN_REFUSED", "count": 1},
+        {"code": 5, "symbol": None, "count": 1},
+    ]
+    assert paho["exception_classes"] == ["MqttPublishFailure"]
+    assert health["healthy"] is True
+    assert health["send_calls"] == 8
+    assert health["successful_send_calls"] == 2
+    assert health["network_loop_alive"] is True
+    assert health["sender_task_alive"] is True
+    assert "DO_NOT_REPORT" not in json.dumps({"paho": paho, "health": health})
+
+
+def test_runner_rejects_timezone_naive_timestamps():
+    assert _parse_time("2026-12-11T12:00:00") is None
+    parsed = _parse_time("2026-12-11T12:00:00+03:00")
+    assert parsed == datetime(2026, 12, 11, 9, 0, tzinfo=timezone.utc)
+
+
+def test_mqtt_runner_requires_its_local_tls_fixture_and_container(tmp_path, monkeypatch):
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    ca = runner_temp / "ca.crt"
+    ca.write_text("synthetic test CA", encoding="utf-8")
+    values = {
+        "MQTT_HOST": "localhost", "MQTT_PORT": "18884", "MQTT_TLS_CA": str(ca),
+        "MQTT_DATA_DIR": str(runner_temp / "broker-data"),
+        "MQTT_USERNAME": "gateway-user", "MQTT_PASSWORD": "gateway-password",
+        "ERPSON_MQTT_TEST_CONTAINER": PHASE252_BROKER_CONTAINER,
+        "ERPSON_MQTT_GATEWAY_USERNAME": "gateway-user",
+        "ERPSON_MQTT_GATEWAY_PASSWORD": "gateway-password",
+        "ERPSON_MQTT_CONSUMER_USERNAME": "consumer-user",
+        "ERPSON_MQTT_CONSUMER_PASSWORD": "consumer-password",
+        "ERPSON_MQTT_OTHER_USERNAME": "other-user",
+        "ERPSON_MQTT_OTHER_PASSWORD": "other-password",
+        "ERPSON_MQTT_ACK_SECRET": "a" * 40,
+        "ERPSON_MQTT_TEST_FAULT_INJECTION_ENABLED": "true",
+        "ERPSON_MQTT_TEST_FAULT_CONTROL_DIR": str(runner_temp / "fault-control"),
+    }
+    for key, value in values.items():
+        monkeypatch.setenv(key, value)
+    assert _mqtt_environment(runner_temp)["ERPSON_MQTT_TEST_CONTAINER"] == PHASE252_BROKER_CONTAINER
+
+    monkeypatch.setenv("ERPSON_MQTT_TEST_CONTAINER", "unrelated-container")
+    with pytest.raises(RuntimeError, match="mqtt_runner_container_name_invalid"):
+        _mqtt_environment(runner_temp)
+    monkeypatch.setenv("ERPSON_MQTT_TEST_CONTAINER", PHASE252_BROKER_CONTAINER)
+    monkeypatch.setenv("MQTT_HOST", "mqtt.example.invalid")
+    with pytest.raises(RuntimeError, match="mqtt_runner_requires_runner_local_broker"):
+        _mqtt_environment(runner_temp)
+    monkeypatch.setenv("MQTT_HOST", "localhost")
+    monkeypatch.setenv("MQTT_USERNAME", "other-user")
+    with pytest.raises(RuntimeError, match="mqtt_runner_gateway_identity_mismatch"):
+        _mqtt_environment(runner_temp)
+    monkeypatch.setenv("MQTT_USERNAME", "gateway-user")
+    outside_ca = tmp_path / "outside-ca.crt"
+    outside_ca.write_text("not runner-local", encoding="utf-8")
+    monkeypatch.setenv("MQTT_TLS_CA", str(outside_ca))
+    with pytest.raises(RuntimeError, match="mqtt_runner_tls_ca_missing_or_outside_runner_temp"):
+        _mqtt_environment(runner_temp)
+
+
+def test_gateway_database_isolation_requires_supported_transport_and_no_database_credentials(tmp_path):
+    config_path = tmp_path / "gateway.json"
+    config_path.write_text(json.dumps({"transport": "mqtt", "database": {"enabled": False}}), encoding="utf-8")
+    assert _gateway_database_isolation_proven(config_path, {"APP_ENV": "cloud_test"})
+    for key in ("DATABASE_URL", "ERPSON_CLOUD_RUNTIME_DATABASE_URL", "PGPASSWORD"):
+        assert not _gateway_database_isolation_proven(config_path, {key: "postgresql://secret"})
+    config_path.write_text(json.dumps({"transport": "mqtt", "database": {"enabled": True}}), encoding="utf-8")
+    assert not _gateway_database_isolation_proven(config_path, {})
+    config_path.write_text(json.dumps({"transport": "mqtt", "database": {"enabled": False},
+        "database_url": "postgresql://secret"}), encoding="utf-8")
+    assert not _gateway_database_isolation_proven(config_path, {})
+
+
+def test_actual_phase252_gateway_config_and_source_keep_database_access_local(tmp_path):
+    from phase252_gateway_mqtt_acceptance import _GATEWAY_DATABASE_ENV_KEYS, MACHINES, _gateway_database_isolation_proven
+
+    config_path = _gateway_config(
+        tmp_path, tmp_path / "gateway.sqlite3", tmp_path / "live-manifest.jsonl",
+        transport="mqtt", endpoint="opc.tcp://127.0.0.1:4840/freeopcua/server/",
+        base_url="http://127.0.0.1:8000", mqtt={
+            "MQTT_HOST": "127.0.0.1", "MQTT_PORT": "8883",
+            "ERPSON_MQTT_GATEWAY_USERNAME": "synthetic-gateway",
+            "ERPSON_MQTT_GATEWAY_PASSWORD": "runner-local-test-secret",
+            "MQTT_TLS_CA": str(tmp_path / "ca.pem"),
+            "ERPSON_MQTT_ACK_SECRET": "a" * 40,
+        }, gateway_token="not-used-for-mqtt")
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    assert config["transport"] == "mqtt"
+    assert config["database"] == {"enabled": False}
+    assert len(config["machines"]) == 3
+    assert {item["machine_id"] for item in config["machines"]} == set(MACHINES)
+    assert _gateway_database_isolation_proven(config_path, {"APP_ENV": "cloud_test"})
+    assert not _gateway_database_isolation_proven(config_path, {"PGPASSWORD": "inherited-secret"})
+    assert not any(key in config for key in _GATEWAY_DATABASE_ENV_KEYS)
+
+    forbidden_clients = {"sqlalchemy", "psycopg", "psycopg2", "asyncpg", "supabase"}
+    imported = set()
+    for source in (ROOT / "gateway").rglob("*.py"):
+        tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split(".", 1)[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module.split(".", 1)[0])
+    assert "sqlite3" in imported
+    assert imported.isdisjoint(forbidden_clients)
+
+
+def test_sanitized_report_writer_accepts_its_safe_secret_free_boolean(tmp_path):
+    path = tmp_path / "mqtt-report.json"
+    clean = write_report({
+        "schema_version": 2,
+        "test": "phase252_gateway_mqtt",
+        "profile": "phase252_gateway_mqtt",
+        "status": "blocked",
+        "passed": False,
+        "workload_started": False,
+        "secret_free": True,
+        "real_supabase_validation_status": "unverified_pending_owner_run",
+        "failed_conditions": ["preflight_blocked"],
+    }, path)
+    rendered = path.read_text(encoding="utf-8")
+    assert clean["secret_free"] is True
+    assert "secret_free" in rendered
+    assert "preflight_blocked" in rendered
+    assert "password" not in rendered.lower()
+    assert path.with_suffix(".md").is_file()

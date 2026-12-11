@@ -230,7 +230,8 @@ def _publish_retained_mqtt5(host, port, ca_file, username, password, topic, payl
     return outcome
 
 
-def probe(host, port, ca_file, username, password, consumer_username, consumer_password, tmp_path: Path):
+def probe(host, port, ca_file, username, password, consumer_username, consumer_password, tmp_path: Path,
+          *, other_username="gw-other", other_password="gw-other-ci-password"):
     result = {}
     identity_topic = "v1/phase22-int-tenant-a/phase231-ci-factory-a/phase231-ci-gateway-a"
 
@@ -250,8 +251,8 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
         _close(client)
 
     subscribe_denied, subscribe_codes, authorized_publish_acked = _cross_tenant_subscription_denied(
-        host, port, ca_file, consumer_username, consumer_password, "gw-other",
-        "gw-other-ci-password", "v1/other-tenant/other-factory/other-gateway/telemetry")
+        host, port, ca_file, consumer_username, consumer_password, other_username,
+        other_password, "v1/other-tenant/other-factory/other-gateway/telemetry")
     result["cross_tenant_subscribe_denied"] = subscribe_denied
     result["cross_tenant_subscribe_reason_codes"] = subscribe_codes
     result["cross_tenant_authorized_publish_acked"] = authorized_publish_acked

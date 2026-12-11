@@ -350,12 +350,13 @@ def test_cloud_workflow_regression_timeout_is_bounded_and_success_gates_cloud_jo
     assert "needs.local-regression.result == 'success'" in cloud["body"]
     assert "pytest -q --tb=short" in local["body"]
 
-    blocked_step = re.search(
-        r"(?ms)^      - name: Write sanitized blocked Phase 2.4.1 report\n.*?^        run: \|\n(?P<body>(?:          .*\n)*?          PY\n)",
-        workflow,
-    )
-    assert blocked_step
-    script_lines = blocked_step["body"].splitlines()[1:-1]
+    blocked_step_start = workflow.find("      - name: Write sanitized blocked Phase 2.4.1 report\n")
+    assert blocked_step_start >= 0
+    run_start = workflow.find("        run: |\n", blocked_step_start)
+    heredoc_start = workflow.find("          python - <<'PY'\n", run_start)
+    heredoc_end = workflow.find("\n          PY\n", heredoc_start)
+    assert run_start >= 0 and heredoc_start >= 0 and heredoc_end >= 0
+    script_lines = workflow[heredoc_start:heredoc_end].splitlines()[1:]
     script = textwrap.dedent("\n".join(line[10:] for line in script_lines))
     report_path = ROOT / ".pytest-tmp-blocked-report.json"
     env = {**os.environ,

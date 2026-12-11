@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sqlite3
 import sys
@@ -117,12 +118,15 @@ def test_source_read_manifest_is_independent_valid_jsonl_before_enqueue(tmp_path
     manifest = tmp_path / "live-source-manifest.jsonl"
     queue = StoreAndForward(str(tmp_path / "live-source.sqlite3"), audit_enabled=True)
     try:
+        values = {"temperature_actual": 735.4, "alarm_active": False}
         payload = {"message_id": "private-manifest-id", "machine_id": "private-machine",
-                   "timestamp": datetime.now(timezone.utc).isoformat()}
+                   "timestamp": datetime.now(timezone.utc).isoformat(), "values": values}
         queue.source_read(payload, str(manifest))
         records = [json.loads(line) for line in manifest.read_text().splitlines()]
         assert len(records) == 1
         assert records[0]["message_id"] == "private-manifest-id"
+        expected_values = json.dumps(values, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        assert records[0]["values_sha256"] == hashlib.sha256(expected_values.encode()).hexdigest()
         assert queue.count() == 0  # manifest witness precedes durable enqueue
         queue.enqueue(payload)
         assert queue.count() == 1

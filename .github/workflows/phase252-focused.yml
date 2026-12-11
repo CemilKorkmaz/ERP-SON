@@ -1,0 +1,158 @@
+name: Phase 2.5.2 Focused MQTT PostgreSQL Integration
+
+on:
+  push:
+    branches:
+      - 'arena/85998ca4-erp-son'
+    paths:
+      - '.github/workflows/phase252-focused.yml'
+      - '.github/workflows/cloud-integration.yml'
+      - 'backend/**'
+      - 'gateway/**'
+      - 'mqtt_protocol.py'
+      - 'mqtt_runtime.py'
+      - 'simulator/**'
+      - 'scripts/gateway_mqtt_harness.py'
+      - 'scripts/phase252_gateway_mqtt_acceptance.py'
+      - 'scripts/cloud_gateway_mqtt_e2e.py'
+      - 'scripts/cloud_integration_report.py'
+      - 'scripts/start_phase252_tls_mosquitto.sh'
+      - 'scripts/stop_phase252_tls_mosquitto.sh'
+      - 'scripts/mqtt_acceptance.py'
+      - 'scripts/prepare_cloud_ci_env.py'
+      - 'tests/integration/test_gateway_cloud_backlog.py'
+      - 'tests/integration/api_fixture_lifecycle.py'
+      - 'tests/integration/mqtt_security_helpers.py'
+      - 'tests/test_mqtt_acceptance.py'
+      - 'tests/test_cloud_ci_setup.py'
+      - 'tests/test_cloud_recovery_environment_contract.py'
+      - 'tests/test_gateway_timing.py'
+      - 'tests/test_disposable_pg_preflight.py'
+      - 'tests/test_mqtt_test_faults.py'
+      - 'tests/test_phase252_api_routes.py'
+      - 'tests/test_phase252_workflow_contract.py'
+      - 'tests/test_cloud_actions_report.py'
+      - 'backend/requirements.txt'
+  workflow_dispatch:
+
+concurrency:
+  group: phase252-focused-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  focused-mqtt-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      ERPSON_PG_TEST_ENABLE: '1'
+      ERPSON_PG_TEST_LOAD: '0'
+      ERPSON_PG_TEST_URL: postgresql+psycopg://postgres:postgres@localhost:5432/erp_phase252_focused
+      ERPSON_CI_ROLE_SETUP_E2E: '1'
+      ERPSON_DISPOSABLE_PG_E2E: '1'
+      ERPSON_CI_ROLE_TEST_URL: postgresql+psycopg://postgres:postgres@localhost:5432/erp_phase252_focused
+      ERPSON_MQTT_TEST_ENABLE: '1'
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: erp_phase252_focused
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d erp_phase252_focused"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install backend and integration dependencies
+        run: python -m pip install -r backend/requirements.txt
+      - name: Start disposable TLS Mosquitto with per-run synthetic credentials
+        shell: bash
+        run: scripts/start_phase252_tls_mosquitto.sh
+      - name: Smoke-test TLS, broker credentials, and the exact ingestion subscription
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/cloud-mqtt-env.sh"
+          python tests/mqtt/broker_smoke.py
+      - name: Run focused fail-closed MQTT acceptance, workflow, and fault tests
+        run: >-
+          pytest -q --tb=short
+          tests/test_mqtt_acceptance.py
+          tests/test_disposable_pg_preflight.py
+          tests/test_mqtt_test_faults.py
+          tests/test_phase252_api_routes.py
+          tests/test_phase252_runner_contract.py
+          tests/test_phase252_workflow_contract.py
+      - name: Run real Gateway, OPC UA, TLS MQTT, SQLite, FastAPI, and disposable PostgreSQL contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/cloud-mqtt-env.sh"
+          pytest -q -s --tb=short \
+            tests/integration/test_gateway_cloud_backlog.py::test_phase252_disposable_postgres_mqtt_acceptance
+      - name: Ensure a bounded sanitized Phase 2.5.2 report exists
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/phase252-gateway-mqtt/phase252-mqtt-postgres-report.json"
+          if [[ ! -f "$report" || ! -f "${report%.json}.md" ]]; then
+            mkdir -p "$(dirname "$report")"
+            chmod 700 "$(dirname "$report")"
+            python - "$report" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" <<'PY'
+          import json, re, sys
+          from pathlib import Path
+          path=Path(sys.argv[1])
+          sha=sys.argv[2] if re.fullmatch(r"[0-9a-f]{40}",sys.argv[2]) else None
+          run_id=sys.argv[3] if re.fullmatch(r"[0-9]{1,20}",sys.argv[3]) else None
+          attempt=int(sys.argv[4]) if sys.argv[4].isdigit() else None
+          scenarios=("normal_120s","historical_3500_live","broker_120s_recovery",
+                     "same_sqlite_gateway_restart","commit_lost_ack_retry",
+                     "puback_before_persistence","duplicate_out_of_order_latest",
+                     "tenant_and_transport_security")
+          queues=("pending","live_pending","history_pending","in_flight",
+                  "blocked_pending","failed","error_queue","retry_deferred")
+          report={"schema_version":2,"test":"phase252_gateway_mqtt","profile":"phase252_gateway_mqtt",
+                  "status":"blocked","passed":False,"workload_started":False,
+                  "failure_category":"focused_workflow_stopped_before_runner",
+                  "failed_conditions":["focused_workflow_stopped_before_runner"],
+                  "tested_commit":sha,"github_run_id":run_id,"github_run_attempt":attempt,
+                  "scenario_results":{name:{"status":"blocked","duration_seconds":None} for name in scenarios},
+                  "final_queue_measurements":{name:None for name in queues},
+                  "cleanup_attempted":False,"cleanup_succeeded":None,"scoped_cleanup_succeeded":False,
+                  "secret_free":True,"real_supabase_validation_status":"unverified_pending_owner_run"}
+          path.write_text(json.dumps(report,indent=2,sort_keys=True)+"\n",encoding="utf-8")
+          path.chmod(0o600)
+          path.with_suffix('.md').write_text(
+              "# Phase 2.5.2 disposable PostgreSQL MQTT acceptance\n\n"
+              "- Status: **BLOCKED**\n- The runner did not produce workload evidence.\n",
+              encoding="utf-8")
+          path.with_suffix('.md').chmod(0o600)
+          PY
+          fi
+      - name: Upload sanitized Phase 2.5.2 disposable PostgreSQL diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: phase252-mqtt-postgres-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/phase252-gateway-mqtt/phase252-mqtt-postgres-report.json
+            ${{ runner.temp }}/phase252-gateway-mqtt/phase252-mqtt-postgres-report.md
+            ${{ runner.temp }}/phase252-disposable-database-diagnostics.jsonl
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Remove ephemeral broker credentials, certificates, and data
+        if: always()
+        shell: bash
+        run: scripts/stop_phase252_tls_mosquitto.sh

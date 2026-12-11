@@ -43,6 +43,11 @@ on:
         required: false
         type: boolean
         default: false
+      run_gateway_cloud_mqtt_e2e:
+        description: Run protected Phase 2.5.2 real-MQTT Gateway acceptance against the authorized synthetic Supabase fixture; main-only and requires protected Environment approval
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -96,7 +101,8 @@ jobs:
     needs: local-regression
     outputs:
       gateway_soak_runner_started: ${{ steps.mark-gateway-soak-started.outputs.started }}
-    if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/arena/4f3d5417-erp-son' || github.ref == 'refs/heads/main') && (!inputs.run_gateway_cloud_backlog_e2e || github.ref == 'refs/heads/main') && (!inputs.run_gateway_cloud_offline_recovery_e2e || github.ref == 'refs/heads/main') && (!inputs.run_gateway_cloud_soak_e2e || github.ref == 'refs/heads/main') && vars.ERPSON_CLOUD_TEST_ENABLED == 'true' && needs.local-regression.result == 'success' }}
+      gateway_mqtt_runner_started: ${{ steps.mark-gateway-mqtt-started.outputs.started }}
+    if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/arena/4f3d5417-erp-son' || github.ref == 'refs/heads/main') && (!inputs.run_gateway_cloud_backlog_e2e || github.ref == 'refs/heads/main') && (!inputs.run_gateway_cloud_offline_recovery_e2e || github.ref == 'refs/heads/main') && (!inputs.run_gateway_cloud_soak_e2e || github.ref == 'refs/heads/main') && (!inputs.run_gateway_cloud_mqtt_e2e || github.ref == 'refs/heads/main') && vars.ERPSON_CLOUD_TEST_ENABLED == 'true' && needs.local-regression.result == 'success' }}
     runs-on: ubuntu-latest
     # Long-soak-only override: the 3,600s generation window includes all 450s of planned
     # interruptions and recovery windows; 90 min leaves 30 min for setup, bounded drain,
@@ -109,6 +115,10 @@ jobs:
         id: mark-gateway-soak-started
         if: ${{ inputs.run_gateway_cloud_soak_e2e }}
         run: echo "started=true" >> "$GITHUB_OUTPUT"
+      - name: Mark protected Phase 2.5.2 MQTT runner start
+        id: mark-gateway-mqtt-started
+        if: ${{ inputs.run_gateway_cloud_mqtt_e2e }}
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
       - name: Start workflow timer
         run: date +%s > "$RUNNER_TEMP/cloud-integration-start.epoch"
       - uses: actions/setup-python@v7
@@ -119,9 +129,9 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r backend/requirements.txt
       - name: Reject concurrent fixture-writing profiles
-        if: ${{ (inputs.run_gateway_cloud_backlog_e2e && (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_offline_recovery_e2e || inputs.run_gateway_cloud_soak_e2e)) || (inputs.run_gateway_cloud_offline_recovery_e2e && (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_soak_e2e)) || (inputs.run_gateway_cloud_soak_e2e && (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e)) || (inputs.run_http_burst_diagnostic && (inputs.run_600s_http_benchmark || inputs.run_opcua_gateway_supabase_e2e)) || (inputs.run_600s_http_benchmark && inputs.run_opcua_gateway_supabase_e2e) }}
+        if: ${{ (inputs.run_gateway_cloud_backlog_e2e && (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_offline_recovery_e2e || inputs.run_gateway_cloud_soak_e2e)) || (inputs.run_gateway_cloud_offline_recovery_e2e && (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_soak_e2e)) || (inputs.run_gateway_cloud_soak_e2e && (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e)) || (inputs.run_http_burst_diagnostic && (inputs.run_600s_http_benchmark || inputs.run_opcua_gateway_supabase_e2e)) || (inputs.run_600s_http_benchmark && inputs.run_opcua_gateway_supabase_e2e) || (inputs.run_gateway_cloud_mqtt_e2e && (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_backlog_e2e || inputs.run_gateway_cloud_offline_recovery_e2e || inputs.run_gateway_cloud_soak_e2e)) }}
         run: |
-          echo "Select exactly one fixture-writing profile per dispatch: full HTTP, HTTP burst, short OPC UA E2E, Gateway backlog, Gateway offline recovery, or Gateway long soak." >&2
+          echo "Select exactly one fixture-writing profile per dispatch: full HTTP, HTTP burst, short OPC UA E2E, Gateway backlog, Gateway offline recovery, Gateway long soak, or Phase 2.5.2 MQTT acceptance." >&2
           exit 2
       - uses: actions/setup-node@v7
         if: ${{ inputs.run_playwright_browser_smoke }}
@@ -142,19 +152,21 @@ jobs:
           ERPSON_EXPECTED_DB_HOST: ${{ vars.ERPSON_EXPECTED_DB_HOST }}
           ERPSON_SUPABASE_CA_B64: ${{ vars.ERPSON_SUPABASE_CA_B64 }}
           ERPSON_CLOUD_RUNTIME_DATABASE_URL: ${{ secrets.ERPSON_CLOUD_RUNTIME_DATABASE_URL }}
-          ERPSON_CLOUD_CLEANUP_DATABASE_URL: ${{ (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_backlog_e2e || inputs.run_gateway_cloud_offline_recovery_e2e || inputs.run_gateway_cloud_soak_e2e) && secrets.ERPSON_CLOUD_CLEANUP_DATABASE_URL || '' }}
-          ERPSON_CLOUD_TEST_GATEWAY_TOKEN: ${{ (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_backlog_e2e || inputs.run_gateway_cloud_offline_recovery_e2e || inputs.run_gateway_cloud_soak_e2e) && secrets.ERPSON_CLOUD_TEST_GATEWAY_TOKEN || '' }}
+          ERPSON_CLOUD_CLEANUP_DATABASE_URL: ${{ (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_backlog_e2e || inputs.run_gateway_cloud_offline_recovery_e2e || inputs.run_gateway_cloud_soak_e2e || inputs.run_gateway_cloud_mqtt_e2e) && secrets.ERPSON_CLOUD_CLEANUP_DATABASE_URL || '' }}
+          ERPSON_CLOUD_TEST_GATEWAY_TOKEN: ${{ (inputs.run_600s_http_benchmark || inputs.run_http_burst_diagnostic || inputs.run_opcua_gateway_supabase_e2e || inputs.run_gateway_cloud_backlog_e2e || inputs.run_gateway_cloud_offline_recovery_e2e || inputs.run_gateway_cloud_soak_e2e || inputs.run_gateway_cloud_mqtt_e2e) && secrets.ERPSON_CLOUD_TEST_GATEWAY_TOKEN || '' }}
           ERPSON_CLOUD_OPCUA_E2E_ENABLED: ${{ vars.ERPSON_CLOUD_OPCUA_E2E_ENABLED }}
           ERPSON_CLOUD_CONNECTION_BUDGET_REPORT: ${{ runner.temp }}/cloud-connection-budget.json
           ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE: ${{ runner.temp }}/cloud-runtime-connections.jsonl
           ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT: ${{ runner.temp }}/gateway-offline-recovery-report.json
           ERPSON_CLOUD_GATEWAY_SOAK_REPORT: ${{ runner.temp }}/gateway-soak-report.json
+          ERPSON_CLOUD_GATEWAY_MQTT_REPORT: ${{ runner.temp }}/cloud-gateway-mqtt-e2e-report.json
           RUN_BENCHMARK: ${{ inputs.run_600s_http_benchmark }}
           RUN_BURST_DIAGNOSTIC: ${{ inputs.run_http_burst_diagnostic }}
           RUN_OPCUA_E2E: ${{ inputs.run_opcua_gateway_supabase_e2e }}
           RUN_GATEWAY_BACKLOG: ${{ inputs.run_gateway_cloud_backlog_e2e }}
           RUN_GATEWAY_OFFLINE_RECOVERY: ${{ inputs.run_gateway_cloud_offline_recovery_e2e }}
           RUN_GATEWAY_SOAK: ${{ inputs.run_gateway_cloud_soak_e2e }}
+          RUN_GATEWAY_MQTT: ${{ inputs.run_gateway_cloud_mqtt_e2e }}
         run: |
           args=()
           if [[ "$RUN_BENCHMARK" == "true" ]]; then args+=(--require-benchmark); fi
@@ -163,9 +175,14 @@ jobs:
           if [[ "$RUN_GATEWAY_BACKLOG" == "true" ]]; then args+=(--require-gateway-backlog); fi
           if [[ "$RUN_GATEWAY_OFFLINE_RECOVERY" == "true" ]]; then args+=(--require-gateway-offline-recovery); fi
           if [[ "$RUN_GATEWAY_SOAK" == "true" ]]; then args+=(--require-gateway-soak); fi
+          if [[ "$RUN_GATEWAY_MQTT" == "true" ]]; then args+=(--require-gateway-mqtt); fi
           python scripts/prepare_cloud_ci_env.py "${args[@]}"
+      - name: Start isolated Phase 2.5.2 TLS MQTT broker
+        if: ${{ inputs.run_gateway_cloud_mqtt_e2e }}
+        shell: bash
+        run: scripts/start_phase252_tls_mosquitto.sh
       - name: Verify project, TLS, runtime role and application schema (read-only)
-        if: ${{ !inputs.run_auth_tenant_smoke && !inputs.run_600s_http_benchmark && !inputs.run_http_burst_diagnostic && !inputs.run_playwright_browser_smoke && !inputs.run_opcua_gateway_supabase_e2e && !inputs.run_gateway_cloud_backlog_e2e && !inputs.run_gateway_cloud_offline_recovery_e2e && !inputs.run_gateway_cloud_soak_e2e }}
+        if: ${{ !inputs.run_auth_tenant_smoke && !inputs.run_600s_http_benchmark && !inputs.run_http_burst_diagnostic && !inputs.run_playwright_browser_smoke && !inputs.run_opcua_gateway_supabase_e2e && !inputs.run_gateway_cloud_backlog_e2e && !inputs.run_gateway_cloud_offline_recovery_e2e && !inputs.run_gateway_cloud_soak_e2e && !inputs.run_gateway_cloud_mqtt_e2e }}
         shell: bash
         run: |
           source "$RUNNER_TEMP/phase231-cloud-env.sh"
@@ -221,6 +238,38 @@ jobs:
               except Exception: time.sleep(.5)
           else: raise SystemExit('Local API readiness failed; service logs are intentionally suppressed.')
           PY
+      - name: Verify protected runtime and schema for Phase 2.5.2 runner without an extra API pool
+        if: ${{ inputs.run_gateway_cloud_mqtt_e2e }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/phase231-cloud-env.sh"
+          python backend/scripts/cloud_preflight.py >/dev/null
+          touch "$RUNNER_TEMP/cloud-preflight-passed"
+      - name: Run protected Phase 2.5.2 Gateway MQTT acceptance against the fixed synthetic fixture
+        if: ${{ inputs.run_gateway_cloud_mqtt_e2e }}
+        shell: bash
+        env:
+          ERPSON_CLOUD_GATEWAY_MQTT_REPORT: ${{ runner.temp }}/cloud-gateway-mqtt-e2e-report.json
+          ERPSON_CLOUD_DIAGNOSTICS_FILE: ${{ runner.temp }}/api-database-diagnostics.jsonl
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/phase231-cloud-env.sh"
+          source "$RUNNER_TEMP/cloud-mqtt-env.sh"
+          # Required profile: ERPSON_DB_POOL_SIZE=3, ERPSON_DB_MAX_OVERFLOW=0,
+          # ERPSON_DB_RESERVED_CONNECTIONS=1, ERPSON_DB_ADDITIONAL_RUNTIME_POOL_BUDGET=0,
+          # ERPSON_DB_PROCESS_LABEL=cloud_api, MQTT_INGESTION_ENABLED=true, and
+          # ERPSON_MQTT_TEST_FAULT_INJECTION_ENABLED=true (runner-local fault control only).
+          [[ "${ERPSON_DB_POOL_SIZE:-}" == "3" && "${ERPSON_DB_MAX_OVERFLOW:-}" == "0" ]]
+          [[ "${ERPSON_DB_RESERVED_CONNECTIONS:-}" == "1" && "${ERPSON_DB_ADDITIONAL_RUNTIME_POOL_BUDGET:-}" == "0" ]]
+          [[ "${MQTT_ACK_SECRET:-}" == "${ERPSON_MQTT_ACK_SECRET:-}" && -n "$MQTT_ACK_SECRET" ]]
+          [[ -n "${AUTHORIZED_GATEWAYS:-}" && -n "${MQTT_ACK_SECRETS:-}" ]]
+          [[ "${ERPSON_MQTT_TEST_FAULT_INJECTION_ENABLED:-}" == "true" ]]
+          install -m 600 /dev/null "$ERPSON_CLOUD_DIAGNOSTICS_FILE"
+          python scripts/cloud_gateway_mqtt_e2e.py \
+            --workdir "$RUNNER_TEMP/phase252-gateway-mqtt" \
+            --report "$ERPSON_CLOUD_GATEWAY_MQTT_REPORT" \
+            --tested-commit "$GITHUB_SHA"
       - name: Test real Supabase Auth JWT and tenant isolation
         if: ${{ inputs.run_auth_tenant_smoke }}
         env:
@@ -361,6 +410,34 @@ jobs:
         shell: bash
         run: |
           set +e
+          for gateway_pid_file in \
+              "$RUNNER_TEMP/phase252-gateway-mqtt/gateway-mqtt.log.pid" \
+              "$RUNNER_TEMP/phase252-gateway-mqtt/gateway-http.log.pid"; do
+            if [[ -f "$gateway_pid_file" ]]; then
+              gateway_pid="$(cat "$gateway_pid_file")"
+              kill -TERM "$gateway_pid" 2>/dev/null || true
+              for _ in $(seq 1 450); do
+                kill -0 "$gateway_pid" 2>/dev/null || break
+                sleep 0.1
+              done
+              if kill -0 "$gateway_pid" 2>/dev/null; then
+                kill -KILL "$gateway_pid" 2>/dev/null || true
+              fi
+              rm -f "$gateway_pid_file"
+            fi
+          done
+          if [[ -f "$RUNNER_TEMP/phase252-api.pid" ]]; then
+            mqtt_api_pid="$(cat "$RUNNER_TEMP/phase252-api.pid")"
+            kill -TERM "$mqtt_api_pid" 2>/dev/null || true
+            for _ in $(seq 1 100); do
+              kill -0 "$mqtt_api_pid" 2>/dev/null || break
+              sleep 0.1
+            done
+            if kill -0 "$mqtt_api_pid" 2>/dev/null; then
+              kill -KILL "$mqtt_api_pid" 2>/dev/null || true
+            fi
+            rm -f "$RUNNER_TEMP/phase252-api.pid"
+          fi
           if [[ -f "$RUNNER_TEMP/erp-api.pid" ]]; then
             api_pid="$(cat "$RUNNER_TEMP/erp-api.pid")"
             kill -TERM "$api_pid" 2>/dev/null || true
@@ -374,6 +451,15 @@ jobs:
             fi
             rm -f "$RUNNER_TEMP/erp-api.pid"
           fi
+      - name: Stop Phase 2.5.2 MQTT broker and remove runner-local workload files
+        if: always() && inputs.run_gateway_cloud_mqtt_e2e
+        shell: bash
+        run: |
+          set +e
+          docker stop erp-son-phase252-mqtt >/dev/null 2>&1 || true
+          scripts/stop_phase252_tls_mosquitto.sh
+          rm -rf "$RUNNER_TEMP/phase252-gateway-mqtt"
+          rm -f "$RUNNER_TEMP/phase252-api.pid"
       - name: Ensure an offline recovery report exists when preflight blocks the run
         if: always() && inputs.run_gateway_cloud_offline_recovery_e2e
         env:
@@ -412,6 +498,35 @@ jobs:
           path.with_suffix('.md').write_text('# Phase 2.4.2 Gateway soak\n\n- Status: **BLOCKED**\n- The protected workload did not start.\n',encoding='utf-8')
           PYREPORT
           fi
+      - name: Ensure a sanitized Phase 2.5.2 MQTT report exists when preparation blocks
+        if: always() && inputs.run_gateway_cloud_mqtt_e2e
+        env:
+          ERPSON_CLOUD_GATEWAY_MQTT_REPORT: ${{ runner.temp }}/cloud-gateway-mqtt-e2e-report.json
+        run: |
+          if [[ ! -f "$ERPSON_CLOUD_GATEWAY_MQTT_REPORT" ]]; then
+            python - <<'PYMQTT'
+          import json, os
+          from pathlib import Path
+          path=Path(os.environ['ERPSON_CLOUD_GATEWAY_MQTT_REPORT'])
+          path.parent.mkdir(parents=True, exist_ok=True)
+          scenarios=('normal_120s','historical_3500_live','broker_120s_recovery',
+                     'same_sqlite_gateway_restart','commit_lost_ack_retry',
+                     'puback_before_persistence','duplicate_out_of_order_latest',
+                     'tenant_and_transport_security')
+          queues=('pending','live_pending','history_pending','in_flight',
+                  'blocked_pending','failed','error_queue','retry_deferred')
+          report={'schema_version':2,'test':'phase252_gateway_mqtt','profile':'phase252_gateway_mqtt',
+                  'status':'blocked','passed':False,'failure_category':'preflight_or_environment_blocked',
+                  'failed_conditions':['preflight_or_environment_blocked'],'workload_started':False,
+                  'scenario_results':{name:{'status':'blocked','duration_seconds':None} for name in scenarios},
+                  'final_queue_measurements':{name:None for name in queues},
+                  'cleanup_attempted':False,'cleanup_succeeded':None,'secret_free':True,
+                  'real_supabase_validation_status':'unverified_pending_owner_run'}
+          path.write_text(json.dumps(report,indent=2,sort_keys=True)+'\n',encoding='utf-8'); path.chmod(0o600)
+          path.with_suffix('.md').write_text('# Phase 2.5.2 MQTT acceptance\n\n- Status: **BLOCKED**\n- The protected runner did not start; no workload evidence was accepted.\n',encoding='utf-8')
+          path.with_suffix('.md').chmod(0o600)
+          PYMQTT
+          fi
       - name: Create credential-free JSON and Markdown run reports
         if: always()
         env:
@@ -423,6 +538,7 @@ jobs:
           ERPSON_CLOUD_GATEWAY_BACKLOG_REPORT: ${{ runner.temp }}/gateway-backlog-report.json
           ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT: ${{ runner.temp }}/gateway-offline-recovery-report.json
           ERPSON_CLOUD_GATEWAY_SOAK_REPORT: ${{ runner.temp }}/gateway-soak-report.json
+          ERPSON_CLOUD_GATEWAY_MQTT_REPORT: ${{ runner.temp }}/cloud-gateway-mqtt-e2e-report.json
           ERPSON_CLOUD_API_DIAGNOSTICS: ${{ runner.temp }}/api-database-diagnostics.jsonl
           ERPSON_CLOUD_CONNECTION_BUDGET_REPORT: ${{ runner.temp }}/cloud-connection-budget.json
           RUN_BENCHMARK: ${{ inputs.run_600s_http_benchmark }}
@@ -433,6 +549,7 @@ jobs:
           RUN_GATEWAY_BACKLOG: ${{ inputs.run_gateway_cloud_backlog_e2e }}
           RUN_GATEWAY_OFFLINE_RECOVERY: ${{ inputs.run_gateway_cloud_offline_recovery_e2e }}
           RUN_GATEWAY_SOAK: ${{ inputs.run_gateway_cloud_soak_e2e }}
+          RUN_GATEWAY_MQTT: ${{ inputs.run_gateway_cloud_mqtt_e2e }}
           ERPSON_WORKFLOW_STARTED_AT: ${{ runner.temp }}/cloud-integration-start.epoch
           ERPSON_CLOUD_PREFLIGHT_PASSED: ${{ runner.temp }}/cloud-preflight-passed
         run: |
@@ -445,6 +562,7 @@ jobs:
           if [[ "$RUN_GATEWAY_BACKLOG" == "true" ]]; then args+=(--gateway-backlog-requested); fi
           if [[ "$RUN_GATEWAY_OFFLINE_RECOVERY" == "true" ]]; then args+=(--gateway-offline-recovery-requested); fi
           if [[ "$RUN_GATEWAY_SOAK" == "true" ]]; then args+=(--gateway-soak-requested); fi
+          if [[ "$RUN_GATEWAY_MQTT" == "true" ]]; then args+=(--gateway-mqtt-requested); fi
           python scripts/cloud_integration_report.py \
             --benchmark "$ERPSON_CLOUD_BENCHMARK_REPORT" \
             --auth "$ERPSON_CLOUD_AUTH_REPORT" \
@@ -453,6 +571,7 @@ jobs:
             --gateway-backlog "$ERPSON_CLOUD_GATEWAY_BACKLOG_REPORT" \
             --gateway-offline-recovery "$ERPSON_CLOUD_GATEWAY_OFFLINE_RECOVERY_REPORT" \
             --gateway-soak "$ERPSON_CLOUD_GATEWAY_SOAK_REPORT" \
+            --gateway-mqtt "$ERPSON_CLOUD_GATEWAY_MQTT_REPORT" \
             --workflow-status "$ERPSON_WORKFLOW_STATUS" \
             --started-at-file "$ERPSON_WORKFLOW_STARTED_AT" \
             --preflight-passed-file "$ERPSON_CLOUD_PREFLIGHT_PASSED" \
@@ -477,6 +596,16 @@ jobs:
           path: |
             ${{ runner.temp }}/gateway-soak-report.json
             ${{ runner.temp }}/gateway-soak-report.md
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload standalone Phase 2.5.2 MQTT acceptance report
+        if: always() && inputs.run_gateway_cloud_mqtt_e2e
+        uses: actions/upload-artifact@v7
+        with:
+          name: cloud-gateway-mqtt-e2e-report-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/cloud-gateway-mqtt-e2e-report.json
+            ${{ runner.temp }}/cloud-gateway-mqtt-e2e-report.md
           if-no-files-found: warn
           retention-days: 14
       - name: Upload sanitized integration report
@@ -590,6 +719,51 @@ jobs:
           path: |
             ${{ runner.temp }}/gateway-offline-recovery-report.json
             ${{ runner.temp }}/gateway-offline-recovery-report.md
+          if-no-files-found: error
+          retention-days: 14
+
+  gateway-mqtt-blocked-report:
+    needs: [local-regression, cloud-integration]
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.run_gateway_cloud_mqtt_e2e && (github.ref != 'refs/heads/main' || vars.ERPSON_CLOUD_TEST_ENABLED != 'true' || needs.local-regression.result != 'success' || needs.cloud-integration.result == 'skipped' || needs.cloud-integration.result == 'cancelled' || (needs.cloud-integration.result == 'failure' && needs.cloud-integration.outputs.gateway_mqtt_runner_started != 'true')) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Write a fixed-field blocked Phase 2.5.2 MQTT report
+        env:
+          ERPSON_CLOUD_GATEWAY_MQTT_REPORT: ${{ runner.temp }}/cloud-gateway-mqtt-e2e-report.json
+          ERPSON_MQTT_BLOCK_REASON: ${{ github.ref != 'refs/heads/main' && 'main_branch_only' || vars.ERPSON_CLOUD_TEST_ENABLED != 'true' && 'cloud_environment_disabled' || needs.local-regression.result == 'cancelled' && 'local_regression_cancelled' || needs.local-regression.result == 'skipped' && 'local_regression_skipped' || needs.local-regression.result != 'success' && 'local_regression_failed' || needs.cloud-integration.result == 'cancelled' && 'approval_or_cloud_job_cancelled' || needs.cloud-integration.result == 'skipped' && 'protected_cloud_job_skipped' || (needs.cloud-integration.result == 'failure' && needs.cloud-integration.outputs.gateway_mqtt_runner_started != 'true') && 'approval_or_cloud_job_failed_before_runner' || 'preflight_blocked' }}
+        run: |
+          python - <<'PYMQTT'
+          import json, os
+          from pathlib import Path
+          path=Path(os.environ['ERPSON_CLOUD_GATEWAY_MQTT_REPORT'])
+          path.parent.mkdir(parents=True, exist_ok=True)
+          reason=os.environ['ERPSON_MQTT_BLOCK_REASON']
+          scenarios=('normal_120s','historical_3500_live','broker_120s_recovery',
+                     'same_sqlite_gateway_restart','commit_lost_ack_retry',
+                     'puback_before_persistence','duplicate_out_of_order_latest',
+                     'tenant_and_transport_security')
+          queues=('pending','live_pending','history_pending','in_flight',
+                  'blocked_pending','failed','error_queue','retry_deferred')
+          report={'schema_version':2,'test':'phase252_gateway_mqtt','profile':'phase252_gateway_mqtt',
+                  'status':'blocked','passed':False,'failure_category':reason,'failed_conditions':[reason],
+                  'workload_started':False,
+                  'scenario_results':{name:{'status':'blocked','duration_seconds':None} for name in scenarios},
+                  'final_queue_measurements':{name:None for name in queues},
+                  'cleanup_attempted':False,'cleanup_succeeded':None,'secret_free':True,
+                  'real_supabase_validation_status':'unverified_pending_owner_run'}
+          path.write_text(json.dumps(report,indent=2,sort_keys=True)+'\n',encoding='utf-8'); path.chmod(0o600)
+          md=path.with_suffix('.md')
+          md.write_text('# Phase 2.5.2 MQTT acceptance\n\n- Status: **BLOCKED**\n- Reason: `'+reason+'`\n- No cloud workload evidence was accepted.\n',encoding='utf-8'); md.chmod(0o600)
+          PYMQTT
+      - name: Upload blocked Phase 2.5.2 MQTT report
+        uses: actions/upload-artifact@v7
+        with:
+          name: cloud-gateway-mqtt-e2e-blocked-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/cloud-gateway-mqtt-e2e-report.json
+            ${{ runner.temp }}/cloud-gateway-mqtt-e2e-report.md
           if-no-files-found: error
           retention-days: 14
 

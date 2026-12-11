@@ -1,6 +1,6 @@
 """OPC UA polling plus durable SQLite store-and-forward delivery."""
 from __future__ import annotations
-import json, os, re, sqlite3, time, uuid, threading, statistics, logging, math
+import json, os, re, sqlite3, time, uuid, threading, statistics, logging, math, hashlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
@@ -136,11 +136,16 @@ class StoreAndForward:
             if manifest_path:
                 manifest = Path(manifest_path)
                 manifest.parent.mkdir(parents=True, exist_ok=True)
-                encoded = json.dumps({"message_id": message_id,
+                values = payload.get("values")
+                manifest_record = {"message_id": message_id,
                     "machine_id": str(payload.get("machine_id") or ""),
                     "source_timestamp": str(payload.get("timestamp") or ""),
-                    "source_read_at": datetime.now(timezone.utc).isoformat()},
-                    sort_keys=True, separators=(",", ":"), allow_nan=False).encode() + b"\n"
+                    "source_read_at": datetime.now(timezone.utc).isoformat()}
+                if isinstance(values, dict):
+                    canonical_values = json.dumps(values, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                    manifest_record["values_sha256"] = hashlib.sha256(canonical_values.encode("utf-8")).hexdigest()
+                encoded = json.dumps(manifest_record, sort_keys=True,
+                    separators=(",", ":"), allow_nan=False).encode() + b"\n"
                 descriptor = os.open(manifest, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 try:
                     os.write(descriptor, encoded)

@@ -155,6 +155,51 @@ def test_burst_only_cloud_profile_uses_pool_two_without_changing_full_profile(tm
     assert "NEVER_LOG" not in result.stdout + result.stderr
 
 
+def test_phase252_mqtt_cloud_preparation_uses_shared_api_pool_and_requires_explicit_gates(tmp_path):
+    import certifi
+    pem = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
+        Path(certifi.where()).read_text(), re.S)
+    assert pem
+    env = os.environ.copy()
+    env.update({
+        "RUNNER_TEMP": str(tmp_path), "RUN_GATEWAY_MQTT": "true",
+        "ERPSON_CLOUD_TEST_ENABLED": "true", "ERPSON_SUPABASE_PROJECT_REF": cloud_ci_roles.PROJECT_REF,
+        "ERPSON_EXPECTED_DB_HOST": "db.dycumykhciwzplyiqftz.supabase.co",
+        "ERPSON_SUPABASE_CA_B64": base64.b64encode(pem.group(0).encode()).decode(),
+        "ERPSON_CLOUD_RUNTIME_DATABASE_URL": "postgresql://erp_cloud_ci_runtime.dycumykhciwzplyiqftz:NEVER_LOG@db.dycumykhciwzplyiqftz.supabase.co:5432/postgres",
+        "ERPSON_CLOUD_CLEANUP_DATABASE_URL": "postgresql://erp_cloud_ci_cleanup.dycumykhciwzplyiqftz:NEVER_LOG@db.dycumykhciwzplyiqftz.supabase.co:5432/postgres",
+        "ERPSON_CLOUD_TEST_GATEWAY_TOKEN": "synthetic-gateway-token-for-test-only-0123456789",
+        "ERPSON_CLOUD_OPCUA_E2E_ENABLED": "true",
+    })
+    result = subprocess.run([sys.executable, str(ROOT / "scripts/prepare_cloud_ci_env.py"), "--require-gateway-mqtt"],
+        cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    prepared = (tmp_path / "phase231-cloud-env.sh").read_text()
+    assert "ERPSON_DB_POOL_SIZE=3" in prepared
+    assert "ERPSON_DB_MAX_OVERFLOW=0" in prepared
+    assert "ERPSON_DB_RESERVED_CONNECTIONS=1" in prepared
+    assert "ERPSON_DB_ADDITIONAL_RUNTIME_POOL_BUDGET=0" in prepared
+    assert "ERPSON_CLOUD_GATEWAY_MQTT_E2E_ENABLED=1" in prepared
+    assert "NEVER_LOG" not in result.stdout + result.stderr
+
+
+def test_phase252_mqtt_preparation_block_writes_only_a_safe_report(tmp_path):
+    report = tmp_path / "mqtt-blocked.json"
+    env = os.environ.copy()
+    env.update({
+        "RUNNER_TEMP": str(tmp_path), "ERPSON_CLOUD_GATEWAY_MQTT_REPORT": str(report),
+        "ERPSON_CLOUD_TEST_ENABLED": "false",
+    })
+    result = subprocess.run([sys.executable, str(ROOT / "scripts/prepare_cloud_ci_env.py"),
+        "--require-gateway-mqtt"], cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+    assert result.returncode == 2
+    blocked = json.loads(report.read_text())
+    assert blocked["status"] == "blocked" and blocked["workload_started"] is False
+    assert blocked["secret_free"] is True
+    assert "ERPSON_CLOUD_GATEWAY_MQTT_REPORT" not in json.dumps(blocked)
+    assert (tmp_path / "mqtt-blocked.md").is_file()
+
+
 def test_policy_normalization_requires_exact_comparisons_not_marker_presence():
     expected = "tenant_id='phase22-int-tenant-a' AND machine_id IN ('phase231-ci-furnace-melt-01','phase231-ci-furnace-hold-01')"
     rendered = "((tenant_id = 'phase22-int-tenant-a'::text) AND (machine_id = ANY (ARRAY['phase231-ci-furnace-melt-01'::character varying, 'phase231-ci-furnace-hold-01'::character varying])))"

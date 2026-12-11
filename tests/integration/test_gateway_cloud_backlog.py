@@ -154,7 +154,7 @@ def real_api_postgres(tmp_path_factory):
     except FileNotFoundError:
         pass
     with admin.begin() as connection:
-        connection.exec_driver_sql(f'CREATE ROLE "{role}" LOGIN PASSWORD \'{password}\' CONNECTION LIMIT 4')
+        connection.exec_driver_sql(f'CREATE ROLE "{role}" LOGIN PASSWORD \'{password}\' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 4')
         connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
     admin_schema = create_engine(admin_url, connect_args={"options": f"-csearch_path={schema}"})
     Base.metadata.create_all(admin_schema)
@@ -2352,8 +2352,21 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
     watcher.start()
     inflight_samples = []
     gateway_env = os.environ.copy()
+    # The real Gateway must remain SQLite-only even when this integration test receives
+    # disposable PostgreSQL credentials in its own environment.
+    for key in (
+        "DATABASE_URL", "DATABASE_URI", "SQLALCHEMY_DATABASE_URI",
+        "ERPSON_CLOUD_RUNTIME_DATABASE_URL", "ERPSON_CLOUD_RUNTIME_DATABASE_URL_RAW",
+        "ERPSON_FIXTURE_DATABASE_URL", "ERPSON_CLOUD_CLEANUP_DATABASE_URL",
+        "ERPSON_PG_TEST_URL", "ERPSON_CI_ROLE_TEST_URL", "ERPSON_PHASE252_TEST_DATABASE_URL",
+        "POSTGRES_URL", "POSTGRESQL_URL", "SUPABASE_DB_URL", "SUPABASE_DATABASE_URL",
+        "PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGSERVICE", "PGSERVICEFILE",
+    ):
+        gateway_env.pop(key, None)
     gateway_env.update({"PYTHONPATH": str(ROOT), "APP_ENV": "cloud_test", "PYTHONUNBUFFERED": "1",
         "GATEWAY_LOG_LEVEL": "INFO"})
+    assert all(not gateway_env.get(key) for key in (
+        "DATABASE_URL", "ERPSON_PG_TEST_URL", "ERPSON_CI_ROLE_TEST_URL", "PGPASSWORD"))
 
     def start_gateway(path=config_path, output_log=log_path):
         return subprocess.Popen([sys.executable, str(ROOT / "gateway/core.py"), "--config", str(path)],
@@ -2859,7 +2872,9 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         # password failures are tested against this same broker, not an in-memory fake.
         current_stage = "mqtt_security_acl_probes"
         acl_results = _mqtt_acl_security_probe(host, port, ca_file, user, password,
-        consumer_user, consumer_password, tmp_path)
+            consumer_user, consumer_password, tmp_path,
+            other_username=os.getenv("ERPSON_MQTT_OTHER_USERNAME", "gw-other"),
+            other_password=os.getenv("ERPSON_MQTT_OTHER_PASSWORD", "gw-other-ci-password"))
         acl_acceptance_keys = ("cross_tenant_publish_denied", "cross_tenant_subscribe_denied",
             "retained_publish_denied", "retained_ack_publish_denied", "invalid_credentials_rejected",
             "invalid_tls_ca_rejected", "gateway_ack_publish_denied")
@@ -3159,3 +3174,122 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         phase251_diagnostic["cleanup"] = cleanup
         _try_write_phase251_diagnostics(phase251_diagnostic)
         if sim_error: raise AssertionError("OPC UA simulator failed during the acceptance test")
+
+
+@pytest.mark.integration
+def test_phase252_mqtt_postgres_transport_contract(real_api_postgres, tmp_path):
+    """Run the Phase 2.5.1 real MQTT transport contract under the Phase 2.5.2 TLS fixture."""
+    if os.getenv("ERPSON_MQTT_TEST_ENABLE") != "1":
+        pytest.skip("requires the disposable Phase 2.5.2 TLS Mosquitto fixture")
+    return test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_path)
+
+
+@pytest.mark.integration
+def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeypatch):
+    """Exercise the full 2-second/3,500-record MQTT acceptance on disposable PostgreSQL 17."""
+    if (os.getenv("ERPSON_PG_TEST_ENABLE") != "1"
+            or os.getenv("ERPSON_MQTT_TEST_ENABLE") != "1"
+            or os.getenv("ERPSON_CI_ROLE_SETUP_E2E") != "1"):
+        pytest.skip("requires disposable PostgreSQL 17, the TLS MQTT broker, and explicit E2E opt-in")
+    from argparse import Namespace
+    from sqlalchemy.engine import make_url
+    from api_fixture_lifecycle import stop_fixture_server
+    from backend.scripts.disposable_pg_preflight import write_disposable_budget_from_admin
+    from phase252_gateway_mqtt_acceptance import _new_report, run, write_report
+
+    ctx = real_api_postgres
+    runner_temp = Path(os.environ.get("RUNNER_TEMP", "/tmp")).resolve()
+    workdir = runner_temp / "phase252-gateway-mqtt"
+    report_path = workdir / "phase252-mqtt-postgres-report.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    report_path.parent.chmod(0o700)
+    sha = os.getenv("GITHUB_SHA", "")
+    run_id = os.getenv("GITHUB_RUN_ID", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", sha) or not re.fullmatch(r"[0-9]{1,20}", run_id):
+        pytest.skip("requires the exact GitHub commit and run identity")
+
+    args = Namespace(workdir=str(workdir), tested_commit=sha)
+    initial_report = _new_report(args)
+    initial_report["failure_category"] = "disposable_test_setup_incomplete"
+    initial_report["failed_conditions"] = ["disposable_test_setup_incomplete"]
+    write_report(initial_report, report_path)
+
+    runtime_url = make_url(ctx["runtime_url"])
+    runtime_query = dict(runtime_url.query)
+    runtime_query.update({"sslmode": "disable", "options": f"-csearch_path={ctx['schema']}"})
+    runtime_url = runtime_url.set(query=runtime_query)
+    runtime_dsn = runtime_url.render_as_string(hide_password=False)
+    budget_path = runner_temp / "phase252-disposable-connection-budget.json"
+    diagnostics_path = runner_temp / "phase252-disposable-database-diagnostics.jsonl"
+    app_name = ctx["app_name"]
+    for key, value in {
+        "APP_ENV": "cloud_test",
+        "ERPSON_DISPOSABLE_PG_E2E": "1",
+        "ERPSON_PG_TEST_ENABLE": "1",
+        "ERPSON_CI_ROLE_SETUP_E2E": "1",
+        "ERPSON_PHASE252_TEST_ROLE": ctx["role"],
+        "ERPSON_PHASE252_TEST_SCHEMA": ctx["schema"],
+        "DATABASE_URL": runtime_dsn,
+        "ERPSON_EXPECTED_DB_HOST": str(runtime_url.host),
+        "ERPSON_DB_PROCESS_LABEL": "cloud_api",
+        "ERPSON_DB_POOL_SIZE": "3",
+        "ERPSON_DB_MAX_OVERFLOW": "0",
+        "ERPSON_DB_API_PROCESS_COUNT": "1",
+        "ERPSON_DB_RESERVED_CONNECTIONS": "1",
+        "ERPSON_DB_ADDITIONAL_RUNTIME_POOL_BUDGET": "0",
+        "ERPSON_DB_APPLICATION_NAME": app_name,
+        "ERPSON_DB_API_APPLICATION_NAME": app_name,
+        "ERPSON_DB_ADDITIONAL_RUNTIME_APPLICATION_NAME": "",
+        "ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE": str(ctx["registry"]),
+        "ERPSON_CLOUD_CONNECTION_BUDGET_REPORT": str(budget_path),
+        "ERPSON_CLOUD_DIAGNOSTICS_FILE": str(diagnostics_path),
+        "GATEWAY_TOKEN": ctx["token"],
+        "ERPSON_CLOUD_TEST_GATEWAY_TOKEN": ctx["token"],
+    }.items():
+        monkeypatch.setenv(key, value)
+    for key in (
+        "ERPSON_CLOUD_RUNTIME_DATABASE_URL", "ERPSON_CLOUD_RUNTIME_DATABASE_URL_RAW",
+        "ERPSON_CLOUD_CLEANUP_DATABASE_URL", "ERPSON_FIXTURE_DATABASE_URL",
+        "ERPSON_SUPABASE_CA_B64", "ERPSON_SUPABASE_PROJECT_REF", "SUPABASE_URL",
+        "ERPSON_CLOUD_GATEWAY_MQTT_E2E_ENABLED",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    diagnostics_path.write_text("", encoding="utf-8")
+    diagnostics_path.chmod(0o600)
+
+    # Release the fixture's in-process API and all runtime-role sessions before the runner
+    # starts its one production API process; otherwise the reserved slot would be misrepresented.
+    stop_fixture_server(ctx, timeout=10)
+    ctx["runtime_engine"].dispose()
+    try:
+        write_disposable_budget_from_admin(
+            runtime_url=runtime_dsn,
+            admin_url=os.environ["ERPSON_PG_TEST_URL"],
+            role=ctx["role"], schema=ctx["schema"],
+            report_path=str(budget_path), runner_temp=str(runner_temp))
+        raw_report = run(args)
+    except BaseException:
+        failed = _new_report(args)
+        failed.update({"status": "failed", "passed": False,
+            "failure_category": "disposable_test_setup_failed",
+            "failed_conditions": ["disposable_test_setup_failed"]})
+        write_report(failed, report_path)
+        raise AssertionError("Phase 2.5.2 disposable test setup failed; sanitized report was retained") from None
+
+    clean = write_report(raw_report, report_path)
+    evidence = {"status": clean.get("status"), "passed": clean.get("passed"),
+        "tested_commit": clean.get("tested_commit"), "github_run_id": clean.get("github_run_id"),
+        "run_id": clean.get("run_id"), "scenario_results": clean.get("scenario_results"),
+        "source_count": clean.get("independent_source_count"),
+        "historical_count": clean.get("seeded_historical_count"),
+        "ack_count": clean.get("application_ack_count"),
+        "telemetry_count": clean.get("telemetry_count"), "receipt_count": clean.get("receipt_count"),
+        "connection_budget": clean.get("connection_budget"),
+        "final_queue": clean.get("final_queue_measurements"),
+        "failed_conditions": clean.get("failed_conditions")}
+    print("PHASE252_DISPOSABLE_ACCEPTANCE " + json.dumps(evidence, sort_keys=True, separators=(",", ":")))
+    assert clean.get("passed") is True, json.dumps({
+        "status": clean.get("status"), "failure_category": clean.get("failure_category"),
+        "failed_conditions": clean.get("failed_conditions"),
+        "scenario_results": clean.get("scenario_results"),
+        "cleanup_succeeded": clean.get("cleanup_succeeded")}, sort_keys=True)
