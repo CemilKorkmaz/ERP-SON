@@ -1,10 +1,17 @@
 """OPC UA polling plus durable SQLite store-and-forward delivery."""
 from __future__ import annotations
-import json, os, re, sqlite3, time, uuid, threading, statistics, logging, math, hashlib
+import json, os, re, sqlite3, sys, time, uuid, threading, statistics, logging, math, hashlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
 import httpx
+
+# Direct script execution sets sys.path[0] to ``gateway/`` rather than the repository root.
+# Add the project root before importing package modules so every launcher uses the same path.
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 from gateway.shutdown_progress import ShutdownProgress
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import json
+import subprocess
 import sys
 
 import pytest
@@ -26,6 +27,14 @@ from phase252_gateway_mqtt_acceptance import (  # noqa: E402
     _read_diagnostic_sqlstates,
     write_report,
 )
+
+
+def test_gateway_script_entrypoint_can_import_repository_package():
+    result = subprocess.run([sys.executable, str(ROOT / "gateway" / "core.py"), "--help"],
+        cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert "--config" in result.stdout
+    assert "ModuleNotFoundError" not in result.stderr
 
 
 def test_runner_accepts_flat_shared_preflight_budget_report(tmp_path, monkeypatch):
