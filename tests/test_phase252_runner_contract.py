@@ -13,11 +13,12 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from phase252_gateway_mqtt_acceptance import (  # noqa: E402
     PHASE252_BROKER_CONTAINER,
+    _GATEWAY_ENV_KEYS_TO_STRIP,
     _gateway_config,
     _gateway_database_isolation_proven,
     _gateway_paho_failure_summary,
     _gateway_sender_health_summary,
-    _api_startup_diagnostic,
+    _startup_log_diagnostic,
     _mqtt_environment,
     _parse_time,
     _preflight_budget,
@@ -103,7 +104,7 @@ def test_api_startup_log_summary_exports_only_safe_failure_classes(tmp_path):
         + "    raise RuntimeError('PRIVATE_DATABASE_DETAIL')\n"
         + "RuntimeError: PRIVATE_DATABASE_DETAIL\n",
         encoding="utf-8")
-    result = _api_startup_diagnostic(log)
+    result = _startup_log_diagnostic(log)
     assert result == {
         "category": "disposable_database_preflight_failed",
         "stage": "postgresql_connection",
@@ -199,6 +200,7 @@ def test_actual_phase252_gateway_config_and_source_keep_database_access_local(tm
     assert _gateway_database_isolation_proven(config_path, {"APP_ENV": "cloud_test"})
     assert not _gateway_database_isolation_proven(config_path, {"PGPASSWORD": "inherited-secret"})
     assert not any(key in config for key in _GATEWAY_DATABASE_ENV_KEYS)
+    assert {"MQTT_TLS_CERT", "MQTT_TLS_KEY"}.issubset(_GATEWAY_ENV_KEYS_TO_STRIP)
 
     forbidden_clients = {"sqlalchemy", "psycopg", "psycopg2", "asyncpg", "supabase"}
     imported = set()
@@ -247,6 +249,15 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
         "failure_stage": "api_startup",
         "api_process_alive_at_failure": False,
         "api_process_returncode_at_failure": 2,
+        "gateway_process_returncode_at_failure": 1,
+        "gateway_startup_diagnostic": {
+            "exception_class": "FileNotFoundError",
+            "traceback_seen": True,
+            "error_line_seen": True,
+            "line_count": 4,
+            "traceback_frames": [{"function": "configure_client", "line": 27}],
+            "path": "SUPPRESSED_PRIVATE_GATEWAY_PATH",
+        },
         "api_startup_diagnostic": {
             "category": "disposable_database_preflight_failed",
             "stage": "postgresql_connection",
@@ -280,6 +291,12 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
     assert clean["failure_code"] == "api_mqtt_readiness_timeout"
     assert clean["failure_stage"] == "api_startup"
     assert clean["api_process_returncode_at_failure"] == 2
+    assert clean["gateway_process_returncode_at_failure"] == 1
+    assert clean["gateway_startup_diagnostic"] == {
+        "category": None, "stage": None, "exception_class": "FileNotFoundError",
+        "traceback_seen": True, "error_line_seen": True, "line_count": 4,
+        "traceback_frames": [{"function": "configure_client", "line": 27}],
+    }
     assert clean["api_startup_diagnostic"] == {
         "category": "disposable_database_preflight_failed",
         "stage": "postgresql_connection",
@@ -291,6 +308,7 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
     }
     assert clean["api_readiness"]["last_exception_class"] is None
     assert "SUPPRESSED_PRIVATE_DATABASE_DETAIL" not in rendered
+    assert "SUPPRESSED_PRIVATE_GATEWAY_PATH" not in rendered
     assert "ProcessExitWithPrivateData" not in rendered
 
     blocked = write_report({
@@ -309,5 +327,17 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
         "traceback_seen": None, "error_line_seen": None, "line_count": None,
         "traceback_frames": [],
     }
+    assert blocked["gateway_startup_diagnostic"] is None
+    assert blocked["gateway_process_returncode_at_failure"] is None
     assert blocked["api_readiness"]["health_http_status"] is None
     assert blocked["api_readiness"]["subscribe_reason_codes"] == [0]
+
+    gateway = write_report({
+        "status": "failed", "passed": False,
+        "failure_code": "gateway_exited_during_startup",
+        "failure_stage": "mqtt_gateway_startup",
+        "secret_free": True,
+        "real_supabase_validation_status": "unverified_pending_owner_run",
+    }, tmp_path / "mqtt-gateway-startup-report.json")
+    assert gateway["failure_code"] == "gateway_exited_during_startup"
+    assert gateway["failure_stage"] == "mqtt_gateway_startup"

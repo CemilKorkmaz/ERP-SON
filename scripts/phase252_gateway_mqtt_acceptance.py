@@ -98,7 +98,7 @@ _GATEWAY_ENV_KEYS_TO_STRIP = _GATEWAY_DATABASE_ENV_KEYS + (
     "GATEWAY_TOKEN", "ERPSON_CLOUD_TEST_GATEWAY_TOKEN", "ERPSON_SUPABASE_CA_B64",
     "ERPSON_MQTT_GATEWAY_USERNAME", "ERPSON_MQTT_GATEWAY_PASSWORD",
     "ERPSON_MQTT_OTHER_USERNAME", "ERPSON_MQTT_OTHER_PASSWORD",
-    "ERPSON_MQTT_TEST_CONTAINER", "MQTT_DATA_DIR",
+    "ERPSON_MQTT_TEST_CONTAINER", "MQTT_DATA_DIR", "MQTT_TLS_CERT", "MQTT_TLS_KEY",
     "ERPSON_PG_TEST_URL", "ERPSON_CI_ROLE_TEST_URL", "ERPSON_PHASE252_TEST_DATABASE_URL",
     "ERPSON_PHASE252_TEST_ROLE", "ERPSON_PHASE252_TEST_SCHEMA",
     "ERPSON_CLOUD_CONNECTION_BUDGET_REPORT",
@@ -1335,8 +1335,8 @@ def _start_api(api_env: dict[str, str], api_port: int, log_path: Path,
     return process
 
 
-def _api_startup_diagnostic(log_path: Path) -> dict[str, Any] | None:
-    """Extract only bounded exception classes and fixed preflight codes from the private API log."""
+def _startup_log_diagnostic(log_path: Path) -> dict[str, Any] | None:
+    """Extract only bounded exception classes and fixed preflight codes from a private service log."""
     try:
         if not log_path.is_file() or log_path.stat().st_size > 1024 * 1024:
             return None
@@ -2516,12 +2516,18 @@ def run(args) -> dict[str, Any]:
         if api_client is not None:
             report["api_readiness"] = api_client.readiness_evidence()
         if stage == "api_startup":
-            report["api_startup_diagnostic"] = _api_startup_diagnostic(api_log)
+            report["api_startup_diagnostic"] = _startup_log_diagnostic(api_log)
             if api_process is not None:
                 api_returncode = api_process.poll()
                 report["api_process_alive_at_failure"] = api_returncode is None
                 if api_returncode is not None:
                     report["api_process_returncode_at_failure"] = int(api_returncode)
+        if stage == "mqtt_gateway_startup":
+            report["gateway_startup_diagnostic"] = _startup_log_diagnostic(mqtt_gateway_log)
+            if gateway is not None and gateway.process is not None:
+                gateway_returncode = gateway.process.poll()
+                if gateway_returncode is not None:
+                    report["gateway_process_returncode_at_failure"] = int(gateway_returncode)
         report["failed_conditions"] = ["workload_or_evidence_incomplete"]
         for name, item in list(report.get("scenario_results", {}).items()):
             if isinstance(item, dict) and item.get("status") == "running":

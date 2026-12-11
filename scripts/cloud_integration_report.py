@@ -941,6 +941,8 @@ PHASE252_MQTT_FAILURE_CODES = frozenset({
     "mqtt_broker_restart_reconnect_timeout",
     "mqtt_outage_backlog_drain_timeout",
     "http_control_queue_drain_timeout",
+    "gateway_already_running", "gateway_config_unavailable", "gateway_transport_invalid",
+    "gateway_exited_during_startup", "gateway_startup_timeout",
 })
 PHASE252_MQTT_FAILURE_STAGES = frozenset({
     "environment_validation", "opcua_simulator_startup", "api_startup",
@@ -968,6 +970,35 @@ def _sanitize_mqtt_metric(value):
     for key in ("p50", "p95", "max"):
         clean[key] = _safe_number(value.get(key))
     return clean
+
+
+def _sanitize_mqtt_startup_diagnostic(startup, *, include_preflight_codes=False):
+    if not isinstance(startup, dict):
+        return None
+    category, stage = startup.get("category"), startup.get("stage")
+    exception_class = startup.get("exception_class")
+    line_count = startup.get("line_count")
+    frames = startup.get("traceback_frames")
+    safe_frames = [{"function": frame.get("function"), "line": frame.get("line")}
+        for frame in (frames[:8] if isinstance(frames, list) else [])
+        if isinstance(frame, dict)
+        and isinstance(frame.get("function"), str)
+        and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", frame["function"])
+        and type(frame.get("line")) is int and 0 <= frame["line"] <= 100000]
+    return {
+        "category": category if include_preflight_codes and isinstance(category, str)
+            and category in PHASE252_MQTT_API_STARTUP_CATEGORIES else None,
+        "stage": stage if include_preflight_codes and isinstance(stage, str)
+            and stage in PHASE252_MQTT_API_STARTUP_STAGES else None,
+        "exception_class": exception_class if isinstance(exception_class, str)
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", exception_class) else None,
+        "traceback_seen": startup.get("traceback_seen")
+            if isinstance(startup.get("traceback_seen"), bool) else None,
+        "error_line_seen": startup.get("error_line_seen")
+            if isinstance(startup.get("error_line_seen"), bool) else None,
+        "line_count": line_count if type(line_count) is int and 0 <= line_count <= 100000 else None,
+        "traceback_frames": safe_frames,
+    }
 
 
 def sanitize_gateway_mqtt(raw, requested=False):
@@ -1175,35 +1206,14 @@ def sanitize_gateway_mqtt(raw, requested=False):
     process_returncode = raw.get("api_process_returncode_at_failure")
     clean["api_process_returncode_at_failure"] = (
         process_returncode if type(process_returncode) is int and -255 <= process_returncode <= 255 else None)
-    startup = raw.get("api_startup_diagnostic")
-    if isinstance(startup, dict):
-        category = startup.get("category")
-        stage = startup.get("stage")
-        exception_class = startup.get("exception_class")
-        line_count = startup.get("line_count")
-        frames = startup.get("traceback_frames")
-        safe_frames = [{"function": frame.get("function"), "line": frame.get("line")}
-            for frame in (frames[:8] if isinstance(frames, list) else [])
-            if isinstance(frame, dict)
-            and isinstance(frame.get("function"), str)
-            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", frame["function"])
-            and type(frame.get("line")) is int and 0 <= frame["line"] <= 100000]
-        clean["api_startup_diagnostic"] = {
-            "category": category if isinstance(category, str)
-                and category in PHASE252_MQTT_API_STARTUP_CATEGORIES else None,
-            "stage": stage if isinstance(stage, str)
-                and stage in PHASE252_MQTT_API_STARTUP_STAGES else None,
-            "exception_class": exception_class if isinstance(exception_class, str)
-                and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", exception_class) else None,
-            "traceback_seen": startup.get("traceback_seen")
-                if isinstance(startup.get("traceback_seen"), bool) else None,
-            "error_line_seen": startup.get("error_line_seen")
-                if isinstance(startup.get("error_line_seen"), bool) else None,
-            "line_count": line_count if type(line_count) is int and 0 <= line_count <= 100000 else None,
-            "traceback_frames": safe_frames,
-        }
-    else:
-        clean["api_startup_diagnostic"] = None
+    clean["api_startup_diagnostic"] = _sanitize_mqtt_startup_diagnostic(
+        raw.get("api_startup_diagnostic"), include_preflight_codes=True)
+    clean["gateway_startup_diagnostic"] = _sanitize_mqtt_startup_diagnostic(
+        raw.get("gateway_startup_diagnostic"))
+    clean["gateway_process_returncode_at_failure"] = (
+        raw.get("gateway_process_returncode_at_failure")
+        if type(raw.get("gateway_process_returncode_at_failure")) is int
+        and -255 <= raw["gateway_process_returncode_at_failure"] <= 255 else None)
     readiness = raw.get("api_readiness")
     readiness = readiness if isinstance(readiness, dict) else {}
     status_keys = ("health_http_status", "mqtt_health_http_status")

@@ -3295,6 +3295,8 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
         "api_process_returncode_at_failure": clean.get("api_process_returncode_at_failure"),
         "api_startup_diagnostic": clean.get("api_startup_diagnostic"),
         "api_readiness": clean.get("api_readiness"),
+        "gateway_startup_diagnostic": clean.get("gateway_startup_diagnostic"),
+        "gateway_process_returncode_at_failure": clean.get("gateway_process_returncode_at_failure"),
         "scenario_results": clean.get("scenario_results"),
         "source_count": clean.get("independent_source_count"),
         "historical_count": clean.get("seeded_historical_count"),
@@ -3315,6 +3317,8 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
             "api_process_returncode_at_failure": clean.get("api_process_returncode_at_failure"),
             "api_startup_diagnostic": clean.get("api_startup_diagnostic"),
             "api_readiness": clean.get("api_readiness"),
+            "gateway_startup_diagnostic": clean.get("gateway_startup_diagnostic"),
+            "gateway_process_returncode_at_failure": clean.get("gateway_process_returncode_at_failure"),
             "cleanup_succeeded": clean.get("cleanup_succeeded"),
         }
         print("::error title=Phase 2.5.2 disposable acceptance::"
