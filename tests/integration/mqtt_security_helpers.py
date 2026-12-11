@@ -184,6 +184,7 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
         result["retained_publish_disconnect_reason_codes"] = list(connection["disconnect_reason_codes"])
         result["retained_publish_verification_suback_codes"] = subscribe_codes
         result["retained_publish_retained_deliveries"] = retained_messages
+        result["retained_publish_no_retained_copy"] = no_retained_copy
     finally:
         _close(client)
 
@@ -215,6 +216,7 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
         result["retained_ack_publish_disconnect_reason_codes"] = list(connection["disconnect_reason_codes"])
         result["retained_ack_verification_suback_codes"] = subscribe_codes
         result["retained_ack_retained_deliveries"] = retained_messages
+        result["retained_ack_no_retained_copy"] = no_retained_copy
     finally:
         _close(client)
 

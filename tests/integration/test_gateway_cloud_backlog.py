@@ -2864,19 +2864,29 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
             "retained_publish_denied", "retained_ack_publish_denied", "invalid_credentials_rejected",
             "invalid_tls_ca_rejected", "gateway_ack_publish_denied")
         security_acl_passed = all(acl_results.get(key) is True for key in acl_acceptance_keys)
-        acl_reason_keys = (
-            "cross_tenant_subscribe_reason_codes", "cross_tenant_authorized_publish_acked",
-            "retained_publish_client_accepted", "retained_publish_reason_codes",
-            "retained_publish_disconnect_reason_codes",
-            "retained_publish_verification_suback_codes", "retained_publish_retained_deliveries",
-            "retained_ack_client_accepted", "retained_ack_publish_reason_codes",
-            "retained_ack_publish_disconnect_reason_codes",
-            "retained_ack_verification_suback_codes", "retained_ack_retained_deliveries",
-        )
+        def retained_probe_evidence(prefix, reason_prefix=None):
+            reason_prefix = reason_prefix or prefix
+            puback = acl_results.get(f"{reason_prefix}_reason_codes", [])
+            disconnect = acl_results.get(f"{reason_prefix}_disconnect_reason_codes", [])
+            suback = acl_results.get(f"{prefix}_verification_suback_codes", [])
+            deliveries = acl_results.get(f"{prefix}_retained_deliveries", [])
+            return {
+                "client_accepted": acl_results.get(f"{prefix}_client_accepted"),
+                "puback_codes": puback[:3],
+                "disconnect_codes": sorted(set(disconnect)),
+                "verification_suback_codes": suback[:3],
+                "retained_delivery_count": len(deliveries),
+                "no_retained_copy": acl_results.get(f"{prefix}_no_retained_copy"),
+            }
         assert security_acl_passed, {
             "failed_acl_checks": [key for key in acl_acceptance_keys
                 if acl_results.get(key) is not True],
-            "acl_reason_evidence": {key: acl_results.get(key) for key in acl_reason_keys},
+            "acl_reason_evidence": {
+                "cross_tenant_subscribe_reason_codes": acl_results.get("cross_tenant_subscribe_reason_codes"),
+                "cross_tenant_authorized_publish_acked": acl_results.get("cross_tenant_authorized_publish_acked"),
+                "retained_telemetry": retained_probe_evidence("retained_publish"),
+                "retained_ack": retained_probe_evidence("retained_ack", "retained_ack_publish"),
+            },
         }
         assert acl_results["cross_tenant_publish_denied"] is True
         assert acl_results["cross_tenant_subscribe_denied"] is True
