@@ -3033,6 +3033,7 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
             "payload_identity_mismatch_rejected":payload_identity_mismatch_rejected,
             "invalid_credentials_rejected":acl_results["invalid_credentials_rejected"],
             "invalid_tls_ca_rejected":acl_results["invalid_tls_ca_rejected"],
+            "retained_ack_publish_denied":acl_results["retained_ack_publish_denied"],
             "concurrent_duplicate_ingestion_idempotency":duplicate_idempotency_report,
             "forged_ack_rejected":d_forged_ack_left_pending,"graceful_shutdown":graceful_status.get("drain_timed_out") is False,
             "connection_budget":{"role_limit":4,"api_pool_size":3,"max_overflow":0,
