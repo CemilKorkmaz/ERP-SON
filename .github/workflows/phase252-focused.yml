@@ -31,6 +31,7 @@ on:
       - 'tests/test_disposable_pg_preflight.py'
       - 'tests/test_mqtt_test_faults.py'
       - 'tests/test_phase252_api_routes.py'
+      - 'tests/test_phase252_runner_contract.py'
       - 'tests/test_phase252_workflow_contract.py'
       - 'tests/test_cloud_actions_report.py'
       - 'backend/requirements.txt'
@@ -96,7 +97,8 @@ jobs:
           tests/test_phase252_api_routes.py
           tests/test_phase252_runner_contract.py
           tests/test_phase252_workflow_contract.py
-      - name: Run real Gateway, OPC UA, TLS MQTT, SQLite, FastAPI, and disposable PostgreSQL contract
+          tests/test_cloud_ci_setup.py
+      - name: Run the protected MQTT CLI contract with real Gateway, OPC UA, TLS MQTT, SQLite, FastAPI, and disposable PostgreSQL
         shell: bash
         run: |
           set -euo pipefail

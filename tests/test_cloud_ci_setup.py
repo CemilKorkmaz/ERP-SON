@@ -183,6 +183,172 @@ def test_phase252_mqtt_cloud_preparation_uses_shared_api_pool_and_requires_expli
     assert "NEVER_LOG" not in result.stdout + result.stderr
 
 
+def test_phase252_mqtt_profile_handoff_reaches_real_cli_from_fresh_shell_with_synthetic_inputs(tmp_path):
+    import certifi
+    pem = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
+        Path(certifi.where()).read_text(), re.S)
+    assert pem
+    runner_temp = tmp_path / "runner"
+    home = tmp_path / "home"
+    hook_dir = tmp_path / "hook"
+    runner_temp.mkdir()
+    home.mkdir()
+    hook_dir.mkdir()
+    report_path = runner_temp / "phase252-cli-report.json"
+    workdir = runner_temp / "phase252-gateway-mqtt"
+    probe_path = tmp_path / "handoff-state.json"
+    sha = "e1a86c1df4870461b0e0f9c162b6d7e48da52284"
+    synthetic_runtime_password = "SYNTHETIC_RUNTIME_PASSWORD_DO_NOT_LEAK"
+    synthetic_cleanup_password = "SYNTHETIC_CLEANUP_PASSWORD_DO_NOT_LEAK"
+    synthetic_gateway_token = "SYNTHETIC_GATEWAY_TOKEN_DO_NOT_LEAK_0123456789"
+    synthetic_exception_message = "SYNTHETIC_HANDOFF_EXCEPTION_DO_NOT_LEAK"
+    expected_host = "127.0.0.1"
+    prepare_env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "HOME": str(home),
+        "RUNNER_TEMP": str(runner_temp),
+        "ERPSON_CLOUD_TEST_ENABLED": "true",
+        "ERPSON_SUPABASE_PROJECT_REF": cloud_ci_roles.PROJECT_REF,
+        "ERPSON_EXPECTED_DB_HOST": expected_host,
+        "ERPSON_SUPABASE_CA_B64": base64.b64encode(pem.group(0).encode()).decode(),
+        "ERPSON_CLOUD_RUNTIME_DATABASE_URL": (
+            "postgresql://erp_cloud_ci_runtime.dycumykhciwzplyiqftz:"
+            f"{synthetic_runtime_password}@{expected_host}:5432/phase252_synthetic"),
+        "ERPSON_CLOUD_CLEANUP_DATABASE_URL": (
+            "postgresql://erp_cloud_ci_cleanup.dycumykhciwzplyiqftz:"
+            f"{synthetic_cleanup_password}@{expected_host}:5432/phase252_synthetic"),
+        "ERPSON_CLOUD_TEST_GATEWAY_TOKEN": synthetic_gateway_token,
+        "ERPSON_CLOUD_OPCUA_E2E_ENABLED": "true",
+        "RUN_GATEWAY_MQTT": "true",
+    }
+    prepared = subprocess.run([sys.executable, str(ROOT / "scripts/prepare_cloud_ci_env.py"),
+        "--require-gateway-mqtt"], cwd=ROOT, env=prepare_env,
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+    assert prepared.returncode == 0, prepared.stderr
+    profile_file = runner_temp / "phase231-cloud-env.sh"
+    assert profile_file.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(profile_file.stat().st_mode) == 0o600
+
+    (hook_dir / "sitecustomize.py").write_text("""\
+import builtins, json, os, socket, subprocess
+from pathlib import Path
+profile_state = {
+    "protected_mqtt_profile_enabled": os.getenv("ERPSON_CLOUD_GATEWAY_MQTT_E2E_ENABLED") == "1",
+    "runtime_dsn_handed_off": bool(os.getenv("DATABASE_URL")),
+    "cleanup_dsn_handed_off": bool(os.getenv("ERPSON_FIXTURE_DATABASE_URL")),
+    "gateway_token_handed_off": len(os.getenv("GATEWAY_TOKEN", "")) >= 32,
+    "opcua_authorization_handed_off": os.getenv("ERPSON_CLOUD_OPCUA_E2E_ENABLED") == "true",
+    "pool_size": os.getenv("ERPSON_DB_POOL_SIZE"),
+    "max_overflow": os.getenv("ERPSON_DB_MAX_OVERFLOW"),
+    "reserved_connections": os.getenv("ERPSON_DB_RESERVED_CONNECTIONS"),
+    "additional_runtime_budget": os.getenv("ERPSON_DB_ADDITIONAL_RUNTIME_POOL_BUDGET"),
+}
+Path(os.environ["PHASE252_HANDOFF_PROFILE_STATE"]).write_text(
+    json.dumps(profile_state, sort_keys=True), encoding="utf-8")
+state_path = Path(os.environ["PHASE252_HANDOFF_STATE"])
+state = {"db_or_external_tcp_attempts": 0, "database_engine_attempts": 0,
+         "child_process_starts": 0}
+def persist():
+    state_path.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+persist()
+original_connect = socket.socket.connect
+def guarded_connect(sock, address):
+    if isinstance(address, tuple):
+        state["db_or_external_tcp_attempts"] += 1
+        persist()
+        raise OSError("synthetic outbound network blocked")
+    return original_connect(sock, address)
+socket.socket.connect = guarded_connect
+original_popen = subprocess.Popen
+def guarded_popen(*args, **kwargs):
+    state["child_process_starts"] += 1
+    persist()
+    return original_popen(*args, **kwargs)
+subprocess.Popen = guarded_popen
+try:
+    import sqlalchemy
+    def guarded_create_engine(*args, **kwargs):
+        state["database_engine_attempts"] += 1
+        persist()
+        raise RuntimeError("synthetic database engine blocked")
+    sqlalchemy.create_engine = guarded_create_engine
+except BaseException:
+    pass
+original_import = builtins.__import__
+def fail_gateway_import(name, globals=None, locals=None, fromlist=(), level=0):
+    if name == "gateway.core":
+        raise ModuleNotFoundError(
+            "SYNTHETIC_HANDOFF_EXCEPTION_DO_NOT_LEAK "
+            "SYNTHETIC_RUNTIME_PASSWORD_DO_NOT_LEAK "
+            "SYNTHETIC_CLEANUP_PASSWORD_DO_NOT_LEAK "
+            "SYNTHETIC_GATEWAY_TOKEN_DO_NOT_LEAK_0123456789",
+            name="gateway")
+    return original_import(name, globals, locals, fromlist, level)
+builtins.__import__ = fail_gateway_import
+""", encoding="utf-8")
+    shell_env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "HOME": str(home),
+        "TMPDIR": str(tmp_path),
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_SHA": sha,
+        "GITHUB_RUN_ID": "99000123463",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "PYTHONUNBUFFERED": "1",
+        "PYTHONPATH": str(hook_dir),
+        "PHASE252_HANDOFF_STATE": str(probe_path),
+        "PHASE252_HANDOFF_PROFILE_STATE": str(tmp_path / "handoff-observed-profile.json"),
+    }
+    command = 'source "$1"; exec "$2" "$3" --workdir "$4" --report "$5" --tested-commit "$6"'
+    handoff = subprocess.run([
+        "bash", "--noprofile", "--norc", "-c", command, "phase252-fresh-shell",
+        str(profile_file), sys.executable, str(ROOT / "scripts/cloud_gateway_mqtt_e2e.py"),
+        str(workdir), str(report_path), sha,
+    ], cwd=tmp_path, env=shell_env, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=20)
+    assert handoff.returncode == 1
+    state = json.loads(probe_path.read_text(encoding="utf-8"))
+    assert state == {
+        "db_or_external_tcp_attempts": 0,
+        "database_engine_attempts": 0,
+        "child_process_starts": 0,
+    }
+    report_text = report_path.read_text(encoding="utf-8")
+    report = json.loads(report_text)
+    marker = json.loads((tmp_path / "handoff-observed-profile.json").read_text(encoding="utf-8"))
+    assert marker == {
+        "protected_mqtt_profile_enabled": True,
+        "runtime_dsn_handed_off": True,
+        "cleanup_dsn_handed_off": True,
+        "gateway_token_handed_off": True,
+        "opcua_authorization_handed_off": True,
+        "pool_size": "3",
+        "max_overflow": "0",
+        "reserved_connections": "1",
+        "additional_runtime_budget": "0",
+    }
+    assert report["status"] == "failed" and report["passed"] is False
+    assert report["failure_category"] == "ModuleNotFoundError"
+    assert report["failure_stage"] == "runner_imports"
+    assert report["failure_code"] == "runner_import_failed"
+    assert report["workload_started"] is False
+    assert report["cleanup_attempted"] is False and report["cleanup_succeeded"] is None
+    assert report["tested_commit"] == sha
+    assert report["github_run_id"] == "99000123463"
+    assert report["startup_diagnostic"]["missing_internal_module"] == "gateway"
+    assert report["startup_diagnostic"]["cleanup_attempted"] is False
+    assert list(workdir.iterdir()) == []
+    markdown = report_path.with_suffix(".md").read_text(encoding="utf-8")
+    public_output = report_text + markdown + handoff.stdout + handoff.stderr + prepared.stdout + prepared.stderr
+    for private in (synthetic_runtime_password, synthetic_cleanup_password,
+                    synthetic_gateway_token, synthetic_exception_message,
+                    "SYNTHETIC_HANDOFF_EXCEPTION_DO_NOT_LEAK",
+                    "127.0.0.1:5432/phase252_synthetic"):
+        assert private not in public_output
+    assert "DATABASE_URL" not in prepared.stdout + prepared.stderr
+
+
 def test_phase252_mqtt_preparation_block_writes_only_a_safe_report(tmp_path):
     report = tmp_path / "mqtt-blocked.json"
     env = os.environ.copy()

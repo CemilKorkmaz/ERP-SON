@@ -21,12 +21,13 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-for _path in (ROOT / "scripts", ROOT / "tests" / "integration", ROOT / "backend"):
+for _path in (ROOT, ROOT / "scripts", ROOT / "tests" / "integration", ROOT / "backend"):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
@@ -53,6 +54,9 @@ from cloud_integration_report import (  # noqa: E402
     PHASE252_MQTT_API_STARTUP_STAGES,
     PHASE252_MQTT_CLEANUP_FAILURE_CODES,
     PHASE252_MQTT_FAILURE_CODES,
+    PHASE252_MQTT_FAILURE_STAGES,
+    PHASE252_MQTT_INTERNAL_MODULE_NAMES,
+    PHASE252_MQTT_STARTUP_DIAGNOSTIC_STAGES,
     sanitize_gateway_mqtt,
 )
 from mqtt_security_helpers import probe as security_probe  # noqa: E402
@@ -118,6 +122,67 @@ def _safe_cleanup_failure_code(value: str) -> str | None:
             value):
         return value
     return None
+
+
+def _safe_exception_message(exc: BaseException) -> str | None:
+    """Read only a literal, single-string argument; never format an exception object."""
+    try:
+        args = exc.args
+        if type(args) is tuple and len(args) == 1 and type(args[0]) is str:
+            return args[0]
+    except BaseException:
+        return None
+    return None
+
+
+def _runner_startup_diagnostic(exc: BaseException, *, stage: str,
+                               report: dict[str, Any], cleanup_attempted: bool) -> dict[str, Any]:
+    """Return fixed, path-free startup evidence; never serialize exception text or locals."""
+    frame = None
+    try:
+        frames = traceback.extract_tb(exc.__traceback__)
+    except BaseException:
+        frames = []
+    for candidate in reversed(frames):
+        try:
+            candidate_path = Path(candidate.filename).resolve()
+            if candidate_path.is_relative_to(ROOT):
+                frame = candidate
+                break
+        except (OSError, RuntimeError, ValueError):
+            continue
+    function = getattr(frame, "name", None)
+    if not isinstance(function, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", function):
+        function = "module_import" if frame is not None else None
+    source_line = getattr(frame, "lineno", None)
+    if type(source_line) is not int or not 0 <= source_line <= 100000:
+        source_line = None
+    missing_module = getattr(exc, "name", None)
+    if not isinstance(missing_module, str) or missing_module not in PHASE252_MQTT_INTERNAL_MODULE_NAMES:
+        missing_module = None
+    exception_class = type(exc).__name__
+    if not isinstance(exception_class, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", exception_class):
+        exception_class = "Exception"
+    stage = stage if stage in PHASE252_MQTT_STARTUP_DIAGNOSTIC_STAGES else "runner_initialization"
+    attempt = report.get("github_run_attempt")
+    try:
+        attempt = int(attempt)
+    except (TypeError, ValueError):
+        attempt = None
+    return {
+        "stage": stage,
+        "exception_class": exception_class,
+        "missing_internal_module": missing_module,
+        "source_function": function,
+        "source_line": source_line,
+        "workload_started": report.get("workload_started") is True,
+        "cleanup_attempted": cleanup_attempted is True,
+        "cleanup_succeeded": report.get("cleanup_succeeded")
+            if isinstance(report.get("cleanup_succeeded"), bool) else None,
+        "tested_commit": report.get("tested_commit"),
+        "github_run_id": report.get("github_run_id"),
+        "github_run_attempt": attempt,
+    }
 
 
 def _sha256(value: str) -> str:
@@ -1691,7 +1756,9 @@ class _DisposablePostgresFixtureCleanup:
                 self.engine.dispose()
             except Exception:
                 pass
-            if isinstance(exc, RuntimeError) and str(exc).startswith("disposable_cleanup_"):
+            message = _safe_exception_message(exc)
+            if isinstance(exc, RuntimeError) and message is not None \
+                    and message.startswith("disposable_cleanup_"):
                 raise
             raise RuntimeError(
                 f"disposable_cleanup_health_snapshot_failed_{type(exc).__name__}") from None
@@ -1754,8 +1821,13 @@ class _DisposablePostgresFixtureCleanup:
             self.engine.dispose()
             return True
         except Exception as exc:
-            self.engine.dispose()
-            if isinstance(exc, RuntimeError) and str(exc).startswith("disposable_cleanup_"):
+            try:
+                self.engine.dispose()
+            except Exception:
+                pass
+            message = _safe_exception_message(exc)
+            if isinstance(exc, RuntimeError) and message is not None \
+                    and message.startswith("disposable_cleanup_"):
                 raise
             raise RuntimeError(f"disposable_cleanup_failed_{type(exc).__name__}") from None
 
@@ -1800,21 +1872,20 @@ def _new_report(args) -> dict[str, Any]:
     }
 
 
-def run(args) -> dict[str, Any]:
-    from gateway.core import StoreAndForward
-    from mqtt_protocol import topic_for
-
+def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
+    report = report if isinstance(report, dict) else _new_report(args)
     started = time.monotonic()
-    report = _new_report(args)
     runner_temp = Path(os.getenv("RUNNER_TEMP", "/tmp")).resolve()
     work = Path(args.workdir).resolve()
     if work == runner_temp or not work.is_relative_to(runner_temp):
-        report["failure_category"] = "workdir_outside_runner_temp"
-        report["failed_conditions"] = ["workdir_outside_runner_temp"]
+        report.update({"status": "blocked", "passed": False,
+            "failure_category": "workdir_outside_runner_temp",
+            "failure_stage": "runner_initialization",
+            "failed_conditions": ["workdir_outside_runner_temp"]})
         return report
     work.mkdir(parents=True, exist_ok=True, mode=0o700)
     work.chmod(0o700)
-    control_dir = Path(os.getenv("ERPSON_MQTT_TEST_FAULT_CONTROL_DIR", ""))
+    control_dir: Path | None = None
     mqtt_values: dict[str, str] = {}
     api_process: subprocess.Popen | None = None
     api_client: _ApiClient | None = None
@@ -1840,7 +1911,8 @@ def run(args) -> dict[str, Any]:
     simulator_stopped = False
     cleanup_succeeded = False
     run_error: BaseException | None = None
-    stage = "environment_validation"
+    stage = "runner_initialization"
+    report["_active_failure_stage"] = stage
     test_start_utc: datetime | None = None
     mqtt_sqlite = work / "gateway-mqtt.sqlite3"
     mqtt_manifest = work / "mqtt-live-source-manifest.jsonl"
@@ -1890,6 +1962,13 @@ def run(args) -> dict[str, Any]:
     mqtt_restart_startup_offset = 0
     http_gateway_startup_offset = 0
     try:
+        stage = "runner_imports"
+        report["_active_failure_stage"] = stage
+        from gateway.core import StoreAndForward
+        from mqtt_protocol import topic_for
+
+        stage = "environment_validation"
+        report["_active_failure_stage"] = stage
         disposable_pg_mode = _disposable_pg_mode_enabled()
         protected_cloud_mode = os.getenv("ERPSON_CLOUD_GATEWAY_MQTT_E2E_ENABLED") == "1"
         if disposable_pg_mode == protected_cloud_mode:
@@ -2591,54 +2670,84 @@ def run(args) -> dict[str, Any]:
 
     except BaseException as exc:
         run_error = exc
-        report["failure_category"] = type(exc).__name__ if type(exc).__name__ in {
-            "RuntimeError", "TimeoutError", "OSError", "ValueError", "AssertionError"} else "workload_failed"
-        message = str(exc)
-        report["failure_code"] = message if message in PHASE252_MQTT_FAILURE_CODES else None
+        exception_class = type(exc).__name__
+        # Record the primary failure before collecting any optional evidence. If any later
+        # diagnostic/cleanup operation fails, the CLI retains this original stage and class.
         report["failure_stage"] = stage
-        if api_client is not None:
-            report["api_readiness"] = api_client.readiness_evidence()
-        if stage == "api_startup":
-            report["api_startup_diagnostic"] = _startup_log_diagnostic(api_log)
-            if api_process is not None:
-                api_returncode = api_process.poll()
-                report["api_process_alive_at_failure"] = api_returncode is None
-                if api_returncode is not None:
-                    report["api_process_returncode_at_failure"] = int(api_returncode)
-        if stage == "mqtt_gateway_startup":
-            report["gateway_startup_diagnostic"] = _startup_log_diagnostic(mqtt_gateway_log)
-        if gateway is not None:
-            gateway_process = gateway.process
-            report["gateway_process_present_at_failure"] = gateway_process is not None
-            if gateway_process is not None:
-                gateway_returncode = gateway_process.poll()
-                report["gateway_process_alive_at_failure"] = gateway_returncode is None
-                if gateway_returncode is not None:
-                    report["gateway_process_returncode_at_failure"] = int(gateway_returncode)
-            report["gateway_failure_diagnostic"] = _startup_log_diagnostic(mqtt_gateway_log)
-        if (stage in {"steady_workload_window", "historical_backlog_drain"}
-                and healthy_started > 0):
-            if report.get("steady_workload_duration_seconds") is None:
-                report["steady_workload_duration_seconds"] = round(time.monotonic() - healthy_started, 3)
-            observed_until = datetime.now(timezone.utc)
-            steady_diagnostic = _steady_window_diagnostic(
-                mqtt_manifest, history_enqueue_started, healthy_start_utc, observed_until)
-            report["steady_window_diagnostic"] = steady_diagnostic
-            overlap_count = steady_diagnostic.get("source_reads_since_history_enqueue")
-            if type(overlap_count) is int:
-                report["live_source_ids_during_history"] = overlap_count
-            try:
-                queue_at_failure = sqlite_mqtt_queue_state(mqtt_sqlite)
-            except Exception:
-                queue_at_failure = None
-            if queue_at_failure is not None:
-                report["final_queue_measurements"] = queue_at_failure
+        if stage == "runner_imports" and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", exception_class):
+            report["failure_category"] = exception_class
+            report["failure_code"] = "runner_import_failed"
+        else:
+            report["failure_category"] = exception_class if exception_class in {
+                "RuntimeError", "TimeoutError", "OSError", "ValueError", "AssertionError"} else "workload_failed"
+            message = _safe_exception_message(exc)
+            report["failure_code"] = message if message in PHASE252_MQTT_FAILURE_CODES else None
+        report["status"] = "failed"
+        report["passed"] = False
         report["failed_conditions"] = ["workload_or_evidence_incomplete"]
+        if report.get("workload_started") is not True:
+            try:
+                report["startup_diagnostic"] = _runner_startup_diagnostic(
+                    exc, stage=stage, report=report, cleanup_attempted=False)
+            except BaseException:
+                report["startup_diagnostic"] = {
+                    "stage": stage if stage in PHASE252_MQTT_STARTUP_DIAGNOSTIC_STAGES
+                        else "runner_initialization",
+                    "exception_class": exception_class,
+                    "missing_internal_module": None,
+                    "source_function": None,
+                    "source_line": None,
+                    "workload_started": False,
+                    "cleanup_attempted": False,
+                    "cleanup_succeeded": None,
+                    "tested_commit": report.get("tested_commit"),
+                    "github_run_id": report.get("github_run_id"),
+                    "github_run_attempt": report.get("github_run_attempt"),
+                }
+        try:
+            if api_client is not None:
+                report["api_readiness"] = api_client.readiness_evidence()
+            if stage == "api_startup":
+                report["api_startup_diagnostic"] = _startup_log_diagnostic(api_log)
+                if api_process is not None:
+                    api_returncode = api_process.poll()
+                    report["api_process_alive_at_failure"] = api_returncode is None
+                    if api_returncode is not None:
+                        report["api_process_returncode_at_failure"] = int(api_returncode)
+            if stage == "mqtt_gateway_startup":
+                report["gateway_startup_diagnostic"] = _startup_log_diagnostic(mqtt_gateway_log)
+            if gateway is not None:
+                gateway_process = gateway.process
+                report["gateway_process_present_at_failure"] = gateway_process is not None
+                if gateway_process is not None:
+                    gateway_returncode = gateway_process.poll()
+                    report["gateway_process_alive_at_failure"] = gateway_returncode is None
+                    if gateway_returncode is not None:
+                        report["gateway_process_returncode_at_failure"] = int(gateway_returncode)
+                report["gateway_failure_diagnostic"] = _startup_log_diagnostic(mqtt_gateway_log)
+            if (stage in {"steady_workload_window", "historical_backlog_drain"}
+                    and healthy_started > 0):
+                if report.get("steady_workload_duration_seconds") is None:
+                    report["steady_workload_duration_seconds"] = round(time.monotonic() - healthy_started, 3)
+                observed_until = datetime.now(timezone.utc)
+                steady_diagnostic = _steady_window_diagnostic(
+                    mqtt_manifest, history_enqueue_started, healthy_start_utc, observed_until)
+                report["steady_window_diagnostic"] = steady_diagnostic
+                overlap_count = steady_diagnostic.get("source_reads_since_history_enqueue")
+                if type(overlap_count) is int:
+                    report["live_source_ids_during_history"] = overlap_count
+                queue_at_failure = sqlite_mqtt_queue_state(mqtt_sqlite)
+                if queue_at_failure is not None:
+                    report["final_queue_measurements"] = queue_at_failure
+        except BaseException:
+            # These are supplementary; never allow them to replace the primary exception.
+            pass
         for name, item in list(report.get("scenario_results", {}).items()):
             if isinstance(item, dict) and item.get("status") == "running":
                 report["scenario_results"][name] = {"status": "failed", "duration_seconds": None}
     finally:
-        if control_dir and control_dir.is_dir():
+        report["_active_failure_stage"] = "runner_cleanup"
+        if control_dir is not None and control_dir.is_dir():
             try:
                 (control_dir / "release-persist-hold").touch(mode=0o600, exist_ok=True)
             except OSError:
@@ -2706,31 +2815,45 @@ def run(args) -> dict[str, Any]:
                     cleanup_stage = "record_probe_ids"
                     cleanup_guard.record([{"message_id": value} for value in known_probe_ids])
                 cleanup_attempted = True
+                report["cleanup_attempted"] = True
                 cleanup_stage = "database_cleanup"
                 cleanup_guard.cleanup()
                 cleanup_succeeded = True
+                report["cleanup_succeeded"] = True
             except Exception as exc:
                 cleanup_attempted = True
                 cleanup_succeeded = False
+                report["cleanup_attempted"] = True
+                report["cleanup_succeeded"] = False
                 report["cleanup_failure_stage"] = cleanup_stage
                 report["cleanup_failure_category"] = type(exc).__name__
-                cleanup_error = str(exc)
-                report["cleanup_failure_code"] = _safe_cleanup_failure_code(cleanup_error)
+                cleanup_error = _safe_exception_message(exc)
+                report["cleanup_failure_code"] = (
+                    _safe_cleanup_failure_code(cleanup_error) if cleanup_error is not None else None)
             finally:
                 try:
                     cleanup_stage = "dispose_cleanup_engine"
                     cleanup_guard.close()
                 except Exception as exc:
                     cleanup_succeeded = False
+                    report["cleanup_attempted"] = cleanup_attempted is True
+                    report["cleanup_succeeded"] = False
                     report.setdefault("cleanup_failure_stage", cleanup_stage)
                     report.setdefault("cleanup_failure_category", type(exc).__name__)
-                    cleanup_error = str(exc)
-                    report.setdefault("cleanup_failure_code", _safe_cleanup_failure_code(cleanup_error))
+                    cleanup_error = _safe_exception_message(exc)
+                    report.setdefault("cleanup_failure_code", (
+                        _safe_cleanup_failure_code(cleanup_error) if cleanup_error is not None else None))
         else:
             cleanup_attempted = False
         report["cleanup_attempted"] = cleanup_attempted if cleanup_guard is not None else False
         report["cleanup_succeeded"] = cleanup_succeeded if cleanup_guard is not None else None
         report["scoped_cleanup_succeeded"] = cleanup_succeeded if cleanup_guard is not None else False
+        startup_diagnostic = report.get("startup_diagnostic")
+        if isinstance(startup_diagnostic, dict):
+            startup_diagnostic["cleanup_attempted"] = report["cleanup_attempted"] is True
+            startup_diagnostic["cleanup_succeeded"] = report.get("cleanup_succeeded") \
+                if isinstance(report.get("cleanup_succeeded"), bool) else None
+            startup_diagnostic["workload_started"] = report.get("workload_started") is True
         report["shutdown_components"] = {
             "mqtt_gateways": [{
                 "exit_code": item.get("exit_code"),
@@ -2821,6 +2944,7 @@ def run(args) -> dict[str, Any]:
         report["status"] = "passed" if report["passed"] else "failed"
         if failures and "failure_category" not in report:
             report["failure_category"] = "acceptance_conditions_failed"
+    report.pop("_active_failure_stage", None)
     return report
 
 
@@ -2869,42 +2993,109 @@ def main() -> int:
     parser.add_argument("--tested-commit", required=True)
     args = parser.parse_args()
     report_path = Path(args.report)
+    raw = _new_report(args)
     if not re.fullmatch(r"[0-9a-f]{40}", args.tested_commit):
-        raw = {"schema_version": 2, "profile": "phase252_gateway_mqtt", "status": "blocked",
-            "passed": False, "tested_commit": "", "failure_category": "tested_commit_invalid",
-            "failed_conditions": ["tested_commit_invalid"], "scenario_results": _blocked_scenarios("blocked"),
-            "final_queue_measurements": {key: None for key in PHASE252_QUEUE_KEYS}, "secret_free": True,
-            "real_supabase_validation_status": "unverified_pending_owner_run"}
+        raw.update({"status": "blocked", "passed": False, "tested_commit": "",
+            "failure_category": "tested_commit_invalid",
+            "failed_conditions": ["tested_commit_invalid"],
+            "scenario_results": _blocked_scenarios("blocked")})
     else:
+        raw["_active_failure_stage"] = "runner_initialization"
         try:
-            raw = run(args)
+            raw = run(args, report=raw)
         except BaseException as exc:
-            raw = {"schema_version": 2, "profile": "phase252_gateway_mqtt", "status": "failed",
-                "passed": False, "workload_started": False,
-                "failure_category": type(exc).__name__ if type(exc).__name__ in {
-                    "RuntimeError", "TimeoutError", "OSError", "ValueError"} else "workload_failed",
-                "failed_conditions": ["workload_or_evidence_incomplete"], "tested_commit": args.tested_commit,
-                "scenario_results": _blocked_scenarios("blocked"),
-                "final_queue_measurements": {key: None for key in PHASE252_QUEUE_KEYS},
-                "secret_free": True, "real_supabase_validation_status": "unverified_pending_owner_run"}
+            existing_stage = raw.get("failure_stage")
+            if isinstance(existing_stage, str) and existing_stage in PHASE252_MQTT_FAILURE_STAGES:
+                # A cleanup/reporting error after an already recorded workload failure is secondary.
+                # Keep the original failure fields and startup evidence intact.
+                raw["status"] = "failed"
+                raw["passed"] = False
+                diagnostic = raw.get("startup_diagnostic")
+                if isinstance(diagnostic, dict):
+                    diagnostic["workload_started"] = raw.get("workload_started") is True
+                    if isinstance(raw.get("cleanup_attempted"), bool):
+                        diagnostic["cleanup_attempted"] = raw["cleanup_attempted"]
+                    diagnostic["cleanup_succeeded"] = raw.get("cleanup_succeeded") \
+                        if isinstance(raw.get("cleanup_succeeded"), bool) else None
+            else:
+                stage = raw.get("_active_failure_stage")
+                if not isinstance(stage, str) or stage not in PHASE252_MQTT_FAILURE_STAGES:
+                    stage = "runner_initialization"
+                exception_class = type(exc).__name__
+                if stage == "runner_imports" and re.fullmatch(
+                        r"[A-Za-z][A-Za-z0-9_]{0,63}", exception_class):
+                    raw["failure_category"] = exception_class
+                    raw["failure_code"] = "runner_import_failed"
+                else:
+                    raw["failure_category"] = (
+                        "runner_cleanup_failed" if stage == "runner_cleanup" else "runner_startup_failed")
+                    safe_message = _safe_exception_message(exc)
+                    raw["failure_code"] = (safe_message
+                        if safe_message in PHASE252_MQTT_FAILURE_CODES else None)
+                raw.update({"status": "failed", "passed": False,
+                    "failure_stage": stage,
+                    "failed_conditions": ["workload_or_evidence_incomplete"]})
+                if raw.get("workload_started") is not True:
+                    try:
+                        raw["startup_diagnostic"] = _runner_startup_diagnostic(
+                            exc, stage=stage, report=raw,
+                            cleanup_attempted=raw.get("cleanup_attempted") is True)
+                    except BaseException:
+                        raw["startup_diagnostic"] = {
+                            "stage": stage if stage in PHASE252_MQTT_STARTUP_DIAGNOSTIC_STAGES
+                                else "runner_initialization",
+                            "exception_class": exception_class if re.fullmatch(
+                                r"[A-Za-z][A-Za-z0-9_]{0,63}", exception_class) else "Exception",
+                            "missing_internal_module": None,
+                            "source_function": None,
+                            "source_line": None,
+                            "workload_started": False,
+                            "cleanup_attempted": raw.get("cleanup_attempted") is True,
+                            "cleanup_succeeded": raw.get("cleanup_succeeded")
+                                if isinstance(raw.get("cleanup_succeeded"), bool) else None,
+                            "tested_commit": raw.get("tested_commit"),
+                            "github_run_id": raw.get("github_run_id"),
+                            "github_run_attempt": raw.get("github_run_attempt"),
+                        }
+        raw.pop("_active_failure_stage", None)
     try:
         clean = write_report(raw, report_path)
-    except Exception:
-        blocked = {"schema_version": 2, "profile": "phase252_gateway_mqtt", "status": "failed",
-            "passed": False, "tested_commit": args.tested_commit if re.fullmatch(r"[0-9a-f]{40}", args.tested_commit) else None,
-            "failure_category": "report_sanitization_failed", "failed_conditions": ["report_sanitization_failed"],
-            "scenario_results": _blocked_scenarios("blocked"),
-            "final_queue_measurements": {key: None for key in PHASE252_QUEUE_KEYS},
-            "secret_free": True, "real_supabase_validation_status": "unverified_pending_owner_run"}
-        clean = sanitize_gateway_mqtt(blocked, requested=True)
-        report_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        report_path.write_text(json.dumps(clean, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        report_path.chmod(0o600)
-        report_path.with_suffix(".md").write_text(
-            "# Phase 2.5.2 MQTT acceptance\n\n- Status: **FAILED**\n"
-            "- Failure: report sanitization failed; workload evidence is not accepted.\n",
-            encoding="utf-8")
-        return 1
+    except BaseException:
+        # Fall back through the same strict field allowlist and preserve the primary startup
+        # diagnostic; never replace it with a raw reporting or cleanup exception message.
+        fallback = _new_report(args)
+        for key in ("run_id", "github_run_id", "github_run_attempt", "tested_commit",
+                    "failure_category", "failure_code", "failure_stage", "startup_diagnostic",
+                    "workload_started", "cleanup_attempted", "cleanup_succeeded",
+                    "scoped_cleanup_succeeded", "scenario_results", "final_queue_measurements"):
+            if key in raw:
+                fallback[key] = raw[key]
+        fallback.update({"status": "failed", "passed": False,
+            "failed_conditions": raw.get("failed_conditions") or ["report_sanitization_failed"]})
+        if fallback.get("startup_diagnostic") is None:
+            fallback["failure_category"] = "report_sanitization_failed"
+            fallback["failure_code"] = None
+            fallback["failure_stage"] = raw.get("failure_stage")
+        try:
+            clean = sanitize_gateway_mqtt(fallback, requested=True)
+            encoded = json.dumps(clean, indent=2, sort_keys=True, allow_nan=False)
+            if len(encoded.encode("utf-8")) > REPORT_MAX_BYTES or REPORT_FORBIDDEN.search(encoded):
+                return 1
+            report_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            temporary = report_path.with_suffix(report_path.suffix + ".tmp")
+            temporary.write_text(encoded + "\n", encoding="utf-8")
+            temporary.chmod(0o600)
+            temporary.replace(report_path)
+            report_path.chmod(0o600)
+            markdown_path = report_path.with_suffix(".md")
+            markdown_path.write_text(
+                "# Phase 2.5.2 MQTT acceptance\n\n- Status: **FAILED**\n"
+                "- Workload evidence was not accepted; sanitized startup evidence is retained in JSON.\n",
+                encoding="utf-8")
+            markdown_path.chmod(0o600)
+            return 1
+        except BaseException:
+            return 1
     return 0 if clean.get("passed") is True else 1
 
 

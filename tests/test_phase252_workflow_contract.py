@@ -113,6 +113,9 @@ def test_phase252_real_broker_tests_are_opted_in_only_by_the_disposable_workflow
         "test_phase252_disposable_postgres_mqtt_acceptance",
     }
     assert all("ERPSON_DISPOSABLE_PG_E2E" in body for body in gated_tests.values())
+    disposable_acceptance = gated_tests["test_phase252_disposable_postgres_mqtt_acceptance"]
+    assert "scripts/cloud_gateway_mqtt_e2e.py" in disposable_acceptance
+    assert "subprocess.run" in disposable_acceptance
 
     broad_ci = (ROOT / ".github/workflows/blank.yml").read_text(encoding="utf-8")
     assert "ERPSON_DISPOSABLE_PG_E2E" not in broad_ci
@@ -124,6 +127,10 @@ def test_focused_workflow_keeps_cloud_mqtt_opt_in_and_adds_secret_free_disposabl
     focused = ROOT / ".github/workflows/phase252-focused.yml"
     assert focused.is_file()
     workflow = focused.read_text(encoding="utf-8")
+    push_trigger = workflow.split("  workflow_dispatch:", 1)[0]
+    assert "- 'arena/85998ca4-erp-son'" in push_trigger
+    assert "tests/test_phase252_runner_contract.py" in workflow
+    assert "tests/test_cloud_ci_setup.py" in workflow
     assert "postgres:17-alpine" in workflow
     assert "scripts/start_phase252_tls_mosquitto.sh" in workflow
     broker_setup = (ROOT / "scripts/start_phase252_tls_mosquitto.sh").read_text(encoding="utf-8")
