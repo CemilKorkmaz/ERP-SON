@@ -1265,8 +1265,35 @@ def sanitize_gateway_mqtt(raw, requested=False):
     clean["cleanup_failure_category"] = (cleanup_category
         if isinstance(cleanup_category, str) and cleanup_category in safe_cleanup_classes else None)
     cleanup_code = raw.get("cleanup_failure_code")
+    cleanup_suffix_code = (isinstance(cleanup_code, str)
+        and re.fullmatch(r"disposable_cleanup_failed_[A-Za-z][A-Za-z0-9_]{0,63}", cleanup_code))
     clean["cleanup_failure_code"] = (cleanup_code if isinstance(cleanup_code, str)
-        and cleanup_code in PHASE252_MQTT_CLEANUP_FAILURE_CODES else None)
+        and (cleanup_code in PHASE252_MQTT_CLEANUP_FAILURE_CODES or cleanup_suffix_code) else None)
+    shutdown = raw.get("shutdown_components")
+    shutdown = shutdown if isinstance(shutdown, dict) else {}
+
+    def sanitize_stop_result(value):
+        if not isinstance(value, dict):
+            return None
+        code = value.get("exit_code")
+        return {
+            "exit_code": code if type(code) is int and -255 <= code <= 255 else None,
+            "graceful": value.get("graceful") if isinstance(value.get("graceful"), bool) else None,
+            "timed_out": value.get("timed_out") if isinstance(value.get("timed_out"), bool) else None,
+        }
+
+    clean["shutdown_components"] = {
+        "mqtt_gateways": [sanitize_stop_result(value) for value in
+            (shutdown.get("mqtt_gateways")[:4]
+                if isinstance(shutdown.get("mqtt_gateways"), list) else [])
+            if isinstance(value, dict)],
+        "http_gateway": sanitize_stop_result(shutdown.get("http_gateway")),
+        "api_exit_code": (shutdown.get("api_exit_code")
+            if type(shutdown.get("api_exit_code")) is int
+            and -255 <= shutdown["api_exit_code"] <= 255 else None),
+        "simulator_stopped": (shutdown.get("simulator_stopped")
+            if isinstance(shutdown.get("simulator_stopped"), bool) else None),
+    }
     readiness = raw.get("api_readiness")
     readiness = readiness if isinstance(readiness, dict) else {}
     status_keys = ("health_http_status", "mqtt_health_http_status")

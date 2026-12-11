@@ -2678,6 +2678,18 @@ def run(args) -> dict[str, Any]:
         report["cleanup_attempted"] = cleanup_attempted if cleanup_guard is not None else False
         report["cleanup_succeeded"] = cleanup_succeeded if cleanup_guard is not None else None
         report["scoped_cleanup_succeeded"] = cleanup_succeeded if cleanup_guard is not None else False
+        report["shutdown_components"] = {
+            "mqtt_gateways": [{
+                "exit_code": item.get("exit_code"),
+                "graceful": item.get("graceful"),
+                "timed_out": item.get("timed_out"),
+            } for item in mqtt_stop_results if isinstance(item, dict)][:4],
+            "http_gateway": ({key: http_stop_result.get(key)
+                for key in ("exit_code", "graceful", "timed_out")}
+                if isinstance(http_stop_result, dict) else None),
+            "api_exit_code": api_exit_code,
+            "simulator_stopped": simulator_stopped,
+        }
         report["graceful_shutdown"] = bool(
             mqtt_stop_results and all(item.get("graceful") is True for item in mqtt_stop_results)
             and http_stop_result is not None and http_stop_result.get("graceful") is True

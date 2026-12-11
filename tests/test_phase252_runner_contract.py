@@ -320,6 +320,16 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
         },
         "cleanup_failure_category": "RuntimeError",
         "cleanup_failure_code": "disposable_cleanup_verification_failed",
+        "shutdown_components": {
+            "mqtt_gateways": [
+                {"exit_code": 0, "graceful": True, "timed_out": False},
+                {"exit_code": -15, "graceful": False, "timed_out": True},
+            ],
+            "http_gateway": {"exit_code": 0, "graceful": True, "timed_out": False},
+            "api_exit_code": 0,
+            "simulator_stopped": False,
+            "private_details": "SUPPRESSED_PRIVATE_SHUTDOWN_DETAIL",
+        },
         "api_startup_diagnostic": {
             "category": "disposable_database_preflight_failed",
             "stage": "postgresql_connection",
@@ -371,6 +381,15 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
     }
     assert clean["cleanup_failure_category"] == "RuntimeError"
     assert clean["cleanup_failure_code"] == "disposable_cleanup_verification_failed"
+    assert clean["shutdown_components"] == {
+        "mqtt_gateways": [
+            {"exit_code": 0, "graceful": True, "timed_out": False},
+            {"exit_code": -15, "graceful": False, "timed_out": True},
+        ],
+        "http_gateway": {"exit_code": 0, "graceful": True, "timed_out": False},
+        "api_exit_code": 0,
+        "simulator_stopped": False,
+    }
     assert clean["gateway_startup_diagnostic"] == {
         "category": None, "stage": None, "exception_class": "FileNotFoundError",
         "traceback_seen": True, "error_line_seen": True, "line_count": 4,
@@ -390,6 +409,7 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
     assert "SUPPRESSED_PRIVATE_GATEWAY_PATH" not in rendered
     assert "SUPPRESSED_PRIVATE_GATEWAY_DETAIL" not in rendered
     assert "SUPPRESSED_PRIVATE_ID" not in rendered
+    assert "SUPPRESSED_PRIVATE_SHUTDOWN_DETAIL" not in rendered
     assert "ProcessExitWithPrivateData" not in rendered
 
     blocked = write_report({
@@ -402,6 +422,10 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
         "steady_window_diagnostic": {"manifest_row_count": "private-count"},
         "cleanup_failure_category": ["private-class"],
         "cleanup_failure_code": "postgresql://private-password@host/db",
+        "shutdown_components": {
+            "mqtt_gateways": [{"exit_code": "private", "graceful": "yes", "timed_out": []}],
+            "http_gateway": "private", "api_exit_code": 9999, "simulator_stopped": "yes",
+        },
         "api_readiness": {"health_http_status": 9001, "subscribe_reason_codes": [0, "private"]},
         "secret_free": True,
         "real_supabase_validation_status": "unverified_pending_owner_run",
@@ -421,6 +445,13 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
     assert blocked["steady_window_diagnostic"]["manifest_row_count"] is None
     assert blocked["cleanup_failure_category"] is None
     assert blocked["cleanup_failure_code"] is None
+    assert blocked["shutdown_components"] == {
+        "mqtt_gateways": [
+            {"exit_code": None, "graceful": None, "timed_out": None}],
+        "http_gateway": None,
+        "api_exit_code": None,
+        "simulator_stopped": None,
+    }
     assert blocked["api_readiness"]["health_http_status"] is None
     assert blocked["api_readiness"]["subscribe_reason_codes"] == [0]
 
@@ -443,3 +474,12 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
     }, tmp_path / "mqtt-live-overlap-report.json")
     assert overlap["failure_code"] == "mqtt_live_sampling_did_not_overlap_history"
     assert overlap["failure_stage"] == "historical_backlog_drain"
+
+    cleanup = write_report({
+        "status": "failed", "passed": False,
+        "cleanup_failure_category": "RuntimeError",
+        "cleanup_failure_code": "disposable_cleanup_failed_ForeignKeyViolation",
+        "secret_free": True,
+        "real_supabase_validation_status": "unverified_pending_owner_run",
+    }, tmp_path / "mqtt-cleanup-failure-report.json")
+    assert cleanup["cleanup_failure_code"] == "disposable_cleanup_failed_ForeignKeyViolation"
