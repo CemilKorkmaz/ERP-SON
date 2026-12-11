@@ -1,5 +1,7 @@
 """Real Mosquitto ACL, authentication, retained-message, and TLS-negative probes."""
 from __future__ import annotations
+import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -142,6 +144,92 @@ def _no_retained_delivery(host, port, ca_file, username, password, topic, *, cli
         _close(client)
 
 
+def _mqtt_remaining_length(length):
+    encoded = bytearray()
+    while True:
+        digit = length % 128
+        length //= 128
+        if length:
+            digit |= 0x80
+        encoded.append(digit)
+        if not length:
+            return bytes(encoded)
+
+
+def _mqtt_utf8(value):
+    encoded = value.encode("utf-8")
+    return len(encoded).to_bytes(2, "big") + encoded
+
+
+def _read_mqtt_packet(sock):
+    first = sock.recv(1)
+    if not first:
+        raise EOFError
+    multiplier, remaining = 1, 0
+    while True:
+        byte = sock.recv(1)
+        if not byte:
+            raise EOFError
+        digit = byte[0]
+        remaining += (digit & 0x7f) * multiplier
+        if not digit & 0x80:
+            break
+        multiplier *= 128
+        if multiplier > 128 ** 4:
+            raise ValueError("Malformed MQTT remaining length")
+    body = bytearray()
+    while len(body) < remaining:
+        chunk = sock.recv(remaining - len(body))
+        if not chunk:
+            raise EOFError
+        body.extend(chunk)
+    return first[0] >> 4, bytes(body)
+
+
+def _publish_retained_mqtt5(host, port, ca_file, username, password, topic, payload, *, client_id):
+    """Send MQTT 5 retained PUBLISH and preserve the wire reason code.
+
+    Mosquitto can use a minimal one-byte MQTT 5 DISCONNECT reason; Paho 2.1.0
+    maps that packet to normal-disconnect code 0, so this narrow probe reads the
+    broker packet directly rather than treating Paho's lossy callback as evidence.
+    """
+    outcome = {"connect_reason": None, "response_kind": None, "response_reason_code": None,
+               "client_accepted": False, "transport_exception_class": None}
+    try:
+        context = ssl.create_default_context(cafile=ca_file)
+        with socket.create_connection((host, port), timeout=5) as raw_sock:
+            with context.wrap_socket(raw_sock, server_hostname=host) as sock:
+                sock.settimeout(5)
+                flags = 0x02 | 0x80 | 0x40  # clean start, username, password
+                connect_body = (b"\x00\x04MQTT\x05" + bytes((flags,)) + b"\x00\x0a\x00"
+                    + _mqtt_utf8(client_id) + _mqtt_utf8(username) + _mqtt_utf8(password))
+                sock.sendall(b"\x10" + _mqtt_remaining_length(len(connect_body)) + connect_body)
+                packet_type, connack = _read_mqtt_packet(sock)
+                if packet_type != 2 or len(connack) < 2:
+                    raise ValueError("Unexpected MQTT CONNACK")
+                outcome["connect_reason"] = connack[1]
+                if connack[1] != 0:
+                    outcome["response_kind"] = "connect_rejected"
+                    return outcome
+                publish_body = (_mqtt_utf8(topic) + b"\x00\x01\x00" + payload)
+                sock.sendall(b"\x33" + _mqtt_remaining_length(len(publish_body)) + publish_body)
+                outcome["client_accepted"] = True
+                packet_type, response = _read_mqtt_packet(sock)
+                if packet_type == 4:  # PUBACK
+                    outcome["response_kind"] = "puback"
+                    outcome["response_reason_code"] = response[2] if len(response) >= 3 else 0
+                    sock.sendall(b"\xe0\x00")
+                elif packet_type == 14:  # DISCONNECT
+                    outcome["response_kind"] = "disconnect"
+                    outcome["response_reason_code"] = response[0] if response else 0
+                else:
+                    outcome["response_kind"] = f"packet_{packet_type}"
+    except (OSError, EOFError, TimeoutError) as exc:
+        outcome["response_kind"] = "transport_error"
+        outcome["transport_exception_class"] = type(exc).__name__
+    return outcome
+
+
 def probe(host, port, ca_file, username, password, consumer_username, consumer_password, tmp_path: Path):
     result = {}
     identity_topic = "v1/phase22-int-tenant-a/phase231-ci-factory-a/phase231-ci-gateway-a"
@@ -168,25 +256,30 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
     result["cross_tenant_subscribe_reason_codes"] = subscribe_codes
     result["cross_tenant_authorized_publish_acked"] = authorized_publish_acked
 
-    client, connection = _connect(host, port, ca_file, username, password,
+    retained_result = _publish_retained_mqtt5(host, port, ca_file, username, password,
+        identity_topic + "/telemetry", b"phase251-retained-telemetry-probe",
         client_id="phase251-security-retained-publish")
-    try:
-        assert connection["connect_reason"] == 0
-        denied, reason_codes, publish_accepted = _publish_denial(client, identity_topic + "/telemetry", b"{}",
-            connection, retain=True)
-        no_retained_copy, subscribe_codes, retained_messages = _no_retained_delivery(host, port,
-            ca_file, consumer_username, consumer_password, identity_topic + "/telemetry",
-            client_id="phase251-security-retained-telemetry-check")
-        accepted_puback = bool(reason_codes) and all(code < 0x80 for code in reason_codes)
-        result["retained_publish_denied"] = denied or (accepted_puback and no_retained_copy)
-        result["retained_publish_client_accepted"] = publish_accepted
-        result["retained_publish_reason_codes"] = reason_codes
-        result["retained_publish_disconnect_reason_codes"] = list(connection["disconnect_reason_codes"])
-        result["retained_publish_verification_suback_codes"] = subscribe_codes
-        result["retained_publish_retained_deliveries"] = retained_messages
-        result["retained_publish_no_retained_copy"] = no_retained_copy
-    finally:
-        _close(client)
+    no_retained_copy, subscribe_codes, retained_messages = _no_retained_delivery(host, port,
+        ca_file, consumer_username, consumer_password, identity_topic + "/telemetry",
+        client_id="phase251-security-retained-telemetry-check")
+    puback_ok = (retained_result["response_kind"] == "puback" and
+                 retained_result["response_reason_code"] is not None and
+                 retained_result["response_reason_code"] < 0x80)
+    explicitly_denied = (retained_result["response_kind"] == "disconnect" and
+        retained_result["response_reason_code"] in {0x87, 0x9A}) or (
+        retained_result["response_kind"] == "puback" and
+        retained_result["response_reason_code"] is not None and
+        retained_result["response_reason_code"] >= 0x80)
+    result["retained_publish_denied"] = explicitly_denied or (puback_ok and no_retained_copy)
+    result["retained_publish_client_accepted"] = retained_result["client_accepted"]
+    result["retained_publish_reason_codes"] = ([retained_result["response_reason_code"]]
+        if retained_result["response_kind"] == "puback" and retained_result["response_reason_code"] is not None else [])
+    result["retained_publish_disconnect_reason_codes"] = ([retained_result["response_reason_code"]]
+        if retained_result["response_kind"] == "disconnect" and retained_result["response_reason_code"] is not None else [])
+    result["retained_publish_verification_suback_codes"] = subscribe_codes
+    result["retained_publish_retained_deliveries"] = retained_messages
+    result["retained_publish_no_retained_copy"] = no_retained_copy
+    result["retained_publish_transport_exception_class"] = retained_result["transport_exception_class"]
 
     client, connection = _connect(host, port, ca_file, username, password,
                                   client_id="phase251-security-gateway-ack-publish")
@@ -200,25 +293,30 @@ def probe(host, port, ca_file, username, password, consumer_username, consumer_p
     finally:
         _close(client)
 
-    client, connection = _connect(host, port, ca_file, consumer_username, consumer_password,
+    retained_ack_result = _publish_retained_mqtt5(host, port, ca_file, consumer_username,
+        consumer_password, identity_topic + "/ingestion-ack", b"phase251-retained-ack-probe",
         client_id="phase251-security-retained-ack")
-    try:
-        assert connection["connect_reason"] == 0
-        denied, reason_codes, publish_accepted = _publish_denial(client, identity_topic + "/ingestion-ack", b"{}",
-            connection, retain=True)
-        no_retained_copy, subscribe_codes, retained_messages = _no_retained_delivery(host, port,
-            ca_file, username, password, identity_topic + "/ingestion-ack",
-            client_id="phase251-security-retained-ack-check")
-        accepted_puback = bool(reason_codes) and all(code < 0x80 for code in reason_codes)
-        result["retained_ack_publish_denied"] = denied or (accepted_puback and no_retained_copy)
-        result["retained_ack_client_accepted"] = publish_accepted
-        result["retained_ack_publish_reason_codes"] = reason_codes
-        result["retained_ack_publish_disconnect_reason_codes"] = list(connection["disconnect_reason_codes"])
-        result["retained_ack_verification_suback_codes"] = subscribe_codes
-        result["retained_ack_retained_deliveries"] = retained_messages
-        result["retained_ack_no_retained_copy"] = no_retained_copy
-    finally:
-        _close(client)
+    no_retained_copy, subscribe_codes, retained_messages = _no_retained_delivery(host, port,
+        ca_file, username, password, identity_topic + "/ingestion-ack",
+        client_id="phase251-security-retained-ack-check")
+    ack_puback_ok = (retained_ack_result["response_kind"] == "puback" and
+        retained_ack_result["response_reason_code"] is not None and
+        retained_ack_result["response_reason_code"] < 0x80)
+    ack_explicitly_denied = (retained_ack_result["response_kind"] == "disconnect" and
+        retained_ack_result["response_reason_code"] in {0x87, 0x9A}) or (
+        retained_ack_result["response_kind"] == "puback" and
+        retained_ack_result["response_reason_code"] is not None and
+        retained_ack_result["response_reason_code"] >= 0x80)
+    result["retained_ack_publish_denied"] = ack_explicitly_denied or (ack_puback_ok and no_retained_copy)
+    result["retained_ack_client_accepted"] = retained_ack_result["client_accepted"]
+    result["retained_ack_publish_reason_codes"] = ([retained_ack_result["response_reason_code"]]
+        if retained_ack_result["response_kind"] == "puback" and retained_ack_result["response_reason_code"] is not None else [])
+    result["retained_ack_publish_disconnect_reason_codes"] = ([retained_ack_result["response_reason_code"]]
+        if retained_ack_result["response_kind"] == "disconnect" and retained_ack_result["response_reason_code"] is not None else [])
+    result["retained_ack_verification_suback_codes"] = subscribe_codes
+    result["retained_ack_retained_deliveries"] = retained_messages
+    result["retained_ack_no_retained_copy"] = no_retained_copy
+    result["retained_ack_transport_exception_class"] = retained_ack_result["transport_exception_class"]
 
     invalid_client, invalid_auth = _connect(host, port, ca_file, username, "incorrect-ci-password",
                                              client_id="phase251-security-invalid-auth")
