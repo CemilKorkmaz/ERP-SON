@@ -126,6 +126,27 @@ def test_3500_history_rows_remain_while_latest_per_machine_is_claimed_once(tmp_p
     assert store.count()==3502 and len(store.claim("history",100,"history-1"))==100
     store.close()
 
+def test_mqtt_batch_ack_durably_reconciles_valid_ids_with_ordered_audit(tmp_path):
+    store = StoreAndForward(str(tmp_path / "mqtt-batch-ack.sqlite3"), audit_enabled=True)
+    ids = [store.enqueue(item(timestamp=(datetime.now(timezone.utc)-timedelta(hours=1)).isoformat()))
+           for _ in range(4)]
+    claimed = store.claim("history", 4, "mqtt-owner")
+    assert {mid for mid, _payload in claimed} == set(ids)
+    evidence = [(mid, {"committed_at": datetime.now(timezone.utc).isoformat(),
+        "application_ack_received_monotonic_ns": 123456789,
+        "application_ack_latency_ms": 12.5, "duplicate": False}) for mid in ids]
+    assert store.acknowledged_batch(evidence, worker_id="mqtt-owner") == set(ids)
+    assert store.count() == 0
+    events = store.db.execute(
+        "SELECT event,message_id FROM gateway_audit WHERE message_id IN (%s) ORDER BY event_id" %
+        ",".join("?" for _ in ids), ids).fetchall()
+    for mid in ids:
+        message_events = [event for event, event_mid in events if event_mid == mid]
+        assert message_events.index("mqtt_application_ack_received") < message_events.index("sqlite_ack_commit_complete")
+        assert message_events.index("acknowledged") < message_events.index("sqlite_ack_commit_complete")
+    store.close()
+
+
 def test_live_sender_finishes_while_history_http_request_is_slow(tmp_path):
     import time
     from concurrent.futures import ThreadPoolExecutor

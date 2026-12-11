@@ -222,46 +222,37 @@ class Hub:
             self.queue.task_done()
 
 hub = Hub()
-class MqttAckListener:
-    """API-process subscriber republishes worker-committed MQTT messages to WebSocket clients."""
-    def __init__(self) -> None:
-        self.loop = None
-        self.client = None
-    def start(self) -> None:
-        if os.getenv("MQTT_ACK_LISTENER_ENABLED", "false").lower() != "true": return
-        import paho.mqtt.client as mqtt
-        self.loop = asyncio.get_running_loop()
-        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="erp-api-ack-listener")
-        if os.getenv("MQTT_USERNAME"): self.client.username_pw_set(os.environ["MQTT_USERNAME"], os.getenv("MQTT_PASSWORD"))
-        if os.getenv("MQTT_TLS_CA"): self.client.tls_set(ca_certs=os.environ["MQTT_TLS_CA"])
-        self.client.on_connect = lambda client, _ud, _flags, rc, _props: client.subscribe("v1/+/+/+/ingestion-ack", qos=1) if rc == 0 else None
-        self.client.on_message = self._on_message
-        self.client.connect_async(os.getenv("MQTT_HOST", "127.0.0.1"), int(os.getenv("MQTT_PORT", "1883")), 30)
-        self.client.loop_start()
-    def _on_message(self, _client, _userdata, message) -> None:
-        try:
-            ack = json.loads(message.payload)
-            if not ack.get("accepted") or not ack.get("message_id"): return
-            parts = message.topic.split("/")
-            if len(parts) != 5 or parts[0] != "v1" or parts[4] != "ingestion-ack": return
-            _v, tenant, factory, gateway, _kind = parts
-            with SessionLocal() as db:
-                row = db.scalar(select(Telemetry).where(Telemetry.message_id == ack["message_id"],
-                    Telemetry.tenant_id == tenant, Telemetry.factory_id == factory, Telemetry.gateway_id == gateway))
-                if row is None: return
-                payload = _serialize(row)
-            if self.loop and not self.loop.is_closed():
-                asyncio.run_coroutine_threadsafe(hub.publish({"type":"telemetry","data":payload}), self.loop)
-        except Exception as exc:
-            exception_class = type(exc).__name__
-            safe_class = exception_class if exception_class in _SAFE_EXCEPTION_CLASSES else "Other"
-            logging.getLogger("erp.telemetry.mqtt").warning(json.dumps({
-                "event": "mqtt_ingestion_ack_rejected", "exception_class": safe_class},
-                sort_keys=True, separators=(",", ":")))
-    def stop(self) -> None:
-        if self.client: self.client.loop_stop(); self.client.disconnect()
+def _mqtt_gateway_config() -> tuple[dict[str, Any], dict[str, str]]:
+    """Load a deployment allowlist and per-Gateway ACK keys; only local demo has fixtures."""
+    app_env = os.getenv("APP_ENV", "local").lower()
+    if app_env in {"local", "demo", "test"}:
+        default_identity = "demo-tenant/demo-factory/demo-gateway"
+        allowed_default = {default_identity: "local-demo"}
+        secret_default = {default_identity: "local-demo-only-mqtt-ack-key-change-before-deployment"}
+    else:
+        allowed_default, secret_default = {}, {}
+    try:
+        allowed = json.loads(os.getenv("AUTHORIZED_GATEWAYS") or json.dumps(allowed_default))
+        secrets = json.loads(os.getenv("MQTT_ACK_SECRETS") or json.dumps(secret_default))
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("MQTT Gateway allowlist and ACK secrets must be valid JSON objects") from exc
+    if not isinstance(allowed, dict) or not isinstance(secrets, dict):
+        raise RuntimeError("MQTT Gateway allowlist and ACK secrets must be JSON objects")
+    return allowed, secrets
 
-mqtt_ack_listener = MqttAckListener()
+
+mqtt_ingestion_consumer = None
+
+def _mqtt_ingestion_worker_count() -> int:
+    max_workers = min(2, max(1, POOL_SIZE - 1))
+    raw = os.getenv("MQTT_INGESTION_WORKERS", str(max_workers))
+    try:
+        count = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("MQTT_INGESTION_WORKERS must fit the reserved API database pool budget") from exc
+    if not 1 <= count <= max_workers:
+        raise RuntimeError("MQTT_INGESTION_WORKERS must fit the reserved API database pool budget")
+    return count
 
 def ensure_local_demo_seed() -> None:
     """Seed two isolated demo tenants and the simulator registry only in local mode."""
@@ -312,13 +303,33 @@ def ensure_local_demo_seed() -> None:
 
 @asynccontextmanager
 async def lifespan(_app):
+    global mqtt_ingestion_consumer
     ensure_local_demo_seed()
     hub.start()
-    mqtt_ack_listener.start()
+    consumer_enabled = os.getenv("MQTT_INGESTION_ENABLED", "false").lower() == "true"
+    if consumer_enabled:
+        from .mqtt_ingestion import MqttIngestionConsumer
+        allowed, ack_secrets = _mqtt_gateway_config()
+        loop = asyncio.get_running_loop()
+        def committed_to_ui(payload, created):
+            if created and not loop.is_closed():
+                asyncio.run_coroutine_threadsafe(
+                    hub.publish({"type": "telemetry", "data": payload.model_dump(mode="json")}), loop)
+        mqtt_ingestion_consumer = MqttIngestionConsumer(persist=persist_sync, persist_batch=persist_batch_sync,
+            telemetry_model=TelemetryIn, allowed_gateways=allowed, ack_secrets=ack_secrets,
+            host=os.getenv("MQTT_HOST", "127.0.0.1"), port=int(os.getenv("MQTT_PORT", "1883")),
+            username=os.getenv("MQTT_USERNAME"), password=os.getenv("MQTT_PASSWORD"),
+            tls_ca_file=os.getenv("MQTT_TLS_CA"), tls_cert_file=os.getenv("MQTT_TLS_CERT"),
+            tls_key_file=os.getenv("MQTT_TLS_KEY"), app_env=os.getenv("APP_ENV", "local"),
+            worker_count=_mqtt_ingestion_worker_count(),
+            on_committed=committed_to_ui)
+        mqtt_ingestion_consumer.start()
     try: yield
     finally:
         await hub.stop()
-        mqtt_ack_listener.stop()
+        if mqtt_ingestion_consumer:
+            mqtt_ingestion_consumer.close()
+            mqtt_ingestion_consumer = None
         # Dispose idle QueuePool connections at graceful shutdown so session-mode pooler
         # backends are released rather than retained by a stopped API process.
         engine.dispose()
@@ -590,36 +601,17 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
                 Machine.gateway_id == first.gateway_id, Machine.is_active.is_(True))).all() if scope_ok else []
             machines = {row.id: row for row in machine_rows}
             message_ids = {str(payloads[i].message_id) for i in candidate_indexes}
-            stage = "receipt_lookup"
-            receipt_rows = db.scalars(select(TelemetryIngestionReceipt).where(
-                TelemetryIngestionReceipt.message_id.in_(message_ids))).all()
-            receipts = {row.message_id: row for row in receipt_rows}
-
-            new_indexes: list[int] = []
-            for i in candidate_indexes:
-                p = payloads[i]; mid = str(p.message_id)
-                if not scope_ok or p.machine_id not in machines:
-                    results[i] = {"message_id": mid, "accepted": False, "duplicate": False, "status": "rejected",
-                                  "error": "Gateway, tenant, factory and assigned machine are not active or do not match"}
-                    continue
-                if APP_ENV == "production" and p.source == "simulation":
-                    results[i] = {"message_id": mid, "accepted": False, "duplicate": False, "status": "rejected",
-                                  "error": "Simulation telemetry is disabled in production"}
-                    continue
-                receipt = receipts.get(mid)
-                if receipt:
-                    same = (receipt.tenant_id, receipt.factory_id, receipt.gateway_id, receipt.payload_hash) == (
-                        p.tenant_id, p.factory_id, p.gateway_id, hashes[i])
-                    results[i] = {"message_id": mid, "accepted": same, "duplicate": same,
-                                  "status": "duplicate" if same else "rejected",
-                                  **({} if same else {"error": "Message ID was previously accepted with a different identity or payload"})}
-                    continue
-                new_indexes.append(i)
-
-            if new_indexes:
-                machine_keys = sorted({(payloads[i].tenant_id, payloads[i].machine_id) for i in new_indexes})
-                if db.bind.dialect.name == "postgresql":
-                    lock_keys = [f"{tenant_id}:{machine_id}" for tenant_id, machine_id in machine_keys]
+            if db.bind.dialect.name == "postgresql" and scope_ok:
+                # Serialize retries before reading receipts. Taking the previous machine lock
+                # after this SELECT allowed concurrent redeliveries to both observe no receipt;
+                # the loser then hit telemetry's unique constraint instead of being an ACKable duplicate.
+                valid_indexes = [i for i in candidate_indexes if payloads[i].machine_id in machines]
+                advisory_machine_keys = sorted({(payloads[i].tenant_id, payloads[i].machine_id)
+                    for i in valid_indexes})
+                lock_keys = sorted({f"{tenant_id}:{machine_id}"
+                    for tenant_id, machine_id in advisory_machine_keys} |
+                    {f"message-id:{payloads[i].message_id}" for i in valid_indexes})
+                if lock_keys:
                     stage = "advisory_lock"
                     lock_started = time.perf_counter()
                     lock_metrics = db.execute(text("""
@@ -648,6 +640,34 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
                         sql_stats["advisory_lock_wait_ms"] = db_lock_elapsed_ms
                         sql_stats["advisory_lock_query_ms"] = lock_query_ms
                         sql_stats["advisory_lock_round_trip_ms"] = max(0.0, lock_query_ms-db_lock_elapsed_ms)
+            stage = "receipt_lookup"
+            receipt_rows = db.scalars(select(TelemetryIngestionReceipt).where(
+                TelemetryIngestionReceipt.message_id.in_(message_ids))).all()
+            receipts = {row.message_id: row for row in receipt_rows}
+
+            new_indexes: list[int] = []
+            for i in candidate_indexes:
+                p = payloads[i]; mid = str(p.message_id)
+                if not scope_ok or p.machine_id not in machines:
+                    results[i] = {"message_id": mid, "accepted": False, "duplicate": False, "status": "rejected",
+                                  "error": "Gateway, tenant, factory and assigned machine are not active or do not match"}
+                    continue
+                if APP_ENV == "production" and p.source == "simulation":
+                    results[i] = {"message_id": mid, "accepted": False, "duplicate": False, "status": "rejected",
+                                  "error": "Simulation telemetry is disabled in production"}
+                    continue
+                receipt = receipts.get(mid)
+                if receipt:
+                    same = (receipt.tenant_id, receipt.factory_id, receipt.gateway_id, receipt.payload_hash) == (
+                        p.tenant_id, p.factory_id, p.gateway_id, hashes[i])
+                    results[i] = {"message_id": mid, "accepted": same, "duplicate": same,
+                                  "status": "duplicate" if same else "rejected",
+                                  **({} if same else {"error": "Message ID was previously accepted with a different identity or payload"})}
+                    continue
+                new_indexes.append(i)
+
+            if new_indexes:
+                machine_keys = sorted({(payloads[i].tenant_id, payloads[i].machine_id) for i in new_indexes})
                 stage = "snapshot_lock"
                 snapshot_lock_started = time.perf_counter()
                 snapshots = db.scalars(select(MachineLatestValue).where(

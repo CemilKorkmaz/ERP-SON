@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -20,6 +23,9 @@ from sqlalchemy.orm import sessionmaker
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from api_fixture_lifecycle import (ApiFixtureLifecycleError, reset_fault_state, start_fixture_server,
+    stop_fixture_server, stop_subprocess, verify_fixture_readiness)
 
 
 class ApiFaultAndDelayASGI:
@@ -35,12 +41,15 @@ class ApiFaultAndDelayASGI:
         self.response_delay_index = 0
         self.observed_delays: list[float] = []
         self.response_summaries: list[dict] = []
+        self.request_starts: list[tuple[str, float]] = []
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
         path = scope.get("path", "")
+        if path == "/api/telemetry/ingest/batch":
+            self.request_starts.append((path, time.monotonic()))
         if path == "/api/telemetry/ingest/batch" and self.fail_next_batch:
             self.fail_next_batch -= 1
             body = b'{"detail":"temporary test transport failure"}'
@@ -139,6 +148,11 @@ def real_api_postgres(tmp_path_factory):
     token = "phase232-disposable-gateway-token-" + uuid4().hex
     tmp = tmp_path_factory.mktemp("gateway-backlog-postgres")
     registry = tmp / "runtime-connections.jsonl"
+    diagnostics_file = Path(os.getenv("RUNNER_TEMP", "/tmp")) / "phase251-runtime-db-diagnostics.jsonl"
+    try:
+        diagnostics_file.unlink()
+    except FileNotFoundError:
+        pass
     with admin.begin() as connection:
         connection.exec_driver_sql(f'CREATE ROLE "{role}" LOGIN PASSWORD \'{password}\' CONNECTION LIMIT 4')
         connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
@@ -178,68 +192,109 @@ def real_api_postgres(tmp_path_factory):
                   main._test_db_rtt_ms, os.environ.get("ERPSON_DB_PROCESS_LABEL"),
                   os.environ.get("ERPSON_DB_API_APPLICATION_NAME"),
                   os.environ.get("ERPSON_DB_APPLICATION_NAME"),
-                  os.environ.get("ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE"))
+                  os.environ.get("ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE"),
+                  os.environ.get("ERPSON_CLOUD_DIAGNOSTICS_FILE"))
     os.environ["ERPSON_DB_PROCESS_LABEL"] = "cloud_api"
     os.environ["ERPSON_DB_API_APPLICATION_NAME"] = app_name
     os.environ["ERPSON_DB_APPLICATION_NAME"] = app_name
     os.environ["ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE"] = str(registry)
+    os.environ["ERPSON_CLOUD_DIAGNOSTICS_FILE"] = str(diagnostics_file)
     main.engine, main.SessionLocal = runtime_engine, RuntimeSession
     main.APP_ENV, main.GATEWAY_TOKEN, main._test_db_rtt_ms = "cloud_test", token, 0
     instrument_pool(runtime_engine, pool_size=3, max_overflow=0, pool_timeout=20, connect_timeout=5)
+    pool_observation = {"lock": threading.Lock(), "events": {}, "backend_pids": {},
+        "active_records": {}, "peak_checked_out": 0}
+    def observe_pool_event(name, connection_record):
+        key = id(connection_record)
+        with pool_observation["lock"]:
+            pool_observation["events"][name] = pool_observation["events"].get(name, 0) + 1
+            pid = connection_record.info.get("_erp_server_backend_pid")
+            if name == "connect" and isinstance(pid, int):
+                pool_observation["backend_pids"][key] = pid
+            if name == "checkout":
+                pool_observation["active_records"][key] = pool_observation["backend_pids"].get(key)
+                pool_observation["peak_checked_out"] = max(pool_observation["peak_checked_out"],
+                    len(pool_observation["active_records"]))
+            elif name == "checkin":
+                pool_observation["active_records"].pop(key, None)
+            elif name == "close":
+                pool_observation["backend_pids"].pop(key, None)
+                pool_observation["active_records"].pop(key, None)
+    for event_name in ("connect", "checkout", "checkin", "close", "invalidate"):
+        event.listen(runtime_engine, event_name,
+            lambda *args, name=event_name: observe_pool_event(name, args[1]))
 
     state = ApiFaultAndDelayASGI(main.app)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = int(sock.getsockname()[1])
-    import uvicorn
-    server = uvicorn.Server(uvicorn.Config(state, host="127.0.0.1", port=port,
-                                           log_level="error", lifespan="off"))
-    server_thread = threading.Thread(target=server.run, daemon=True)
-    server_thread.start()
-    deadline = time.monotonic() + 15
-    import httpx
     api_url = f"http://127.0.0.1:{port}"
-    while time.monotonic() < deadline:
-        try:
-            response = httpx.get(api_url + "/ready", timeout=1)
-            if response.status_code == 200:
-                break
-        except Exception:
-            time.sleep(.05)
-    else:
-        raise AssertionError("disposable actual FastAPI app did not become ready")
     fixture_context = {"admin": admin, "admin_engine": admin_schema, "AdminSession": AdminSession,
         "runtime_engine": runtime_engine, "RuntimeSession": RuntimeSession,
+        "runtime_pool_observation": pool_observation,
+        "runtime_pool_budget": {"pool_size": 3, "max_overflow": 0,
+            "role_connection_limit": 4, "reserved_connections": 1},
         "role": role, "schema": schema, "token": token, "app_name": app_name,
-        "api_url": api_url, "state": state, "server": server, "server_thread": server_thread,
-        "registry": registry, "main": main, "runtime_url": runtime_url,
+        "api_url": api_url, "api_host": "127.0.0.1", "api_port": port,
+        "state": state, "server": None, "server_thread": None,
+        "registry": registry, "diagnostics_file": diagnostics_file,
+        "main": main, "runtime_url": runtime_url,
         "machine_ids": tuple(MACHINES), "tenant_id": TENANT_A,
         "factory_id": FACTORY, "gateway_id": GATEWAY}
     try:
+        assert start_fixture_server(fixture_context, timeout=15) == 200
         yield fixture_context
     finally:
         soak_api = fixture_context.get("phase242_api_process")
-        if soak_api is not None and soak_api.poll() is None:
-            soak_api.terminate()
-            try: soak_api.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                soak_api.kill(); soak_api.wait(timeout=5)
-        server.should_exit = True
-        server_thread.join(timeout=10)
-        runtime_engine.dispose()
+        subprocess_cleanup = stop_subprocess(soak_api, terminate_timeout=10, kill_timeout=5)
+        fixture_context["phase242_api_process"] = None
+        fixture_stop_error = None
+        for _attempt in range(3):
+            try:
+                stop_fixture_server(fixture_context, timeout=10)
+                fixture_stop_error = None
+                break
+            except Exception as stop_exc:
+                fixture_stop_error = type(stop_exc).__name__
+                time.sleep(.1)
+        if fixture_stop_error is None:
+            runtime_engine.dispose()
         admin_schema.dispose()
-        with admin.begin() as connection:
-            connection.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-            connection.exec_driver_sql(f'DROP ROLE "{role}"')
+        lingering_phase242_sessions = None
+        phase242_app_name = fixture_context.get("phase242_app_name")
+        if phase242_app_name and subprocess_cleanup["process_stopped"]:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                try:
+                    lingering_phase242_sessions = _phase242_role_sessions(fixture_context, phase242_app_name)
+                    if lingering_phase242_sessions.get("session_count") == 0:
+                        break
+                except Exception:
+                    lingering_phase242_sessions = {"query_error_class": "session_check_failed"}
+                    break
+                time.sleep(.1)
+        subprocess_released = subprocess_cleanup["process_stopped"] and (
+            not phase242_app_name or (lingering_phase242_sessions or {}).get("session_count") == 0)
+        if subprocess_released and fixture_stop_error is None:
+            with admin.begin() as connection:
+                connection.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+                connection.exec_driver_sql(f'DROP ROLE "{role}"')
         admin.dispose()
         (main.engine, main.SessionLocal, main.APP_ENV, main.GATEWAY_TOKEN, main._test_db_rtt_ms,
-         old_label, old_expected, old_application, old_registry) = old_values
+         old_label, old_expected, old_application, old_registry, old_diagnostics) = old_values
         for key, value in (("ERPSON_DB_PROCESS_LABEL", old_label),
                            ("ERPSON_DB_API_APPLICATION_NAME", old_expected),
                            ("ERPSON_DB_APPLICATION_NAME", old_application),
-                           ("ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE", old_registry)):
+                           ("ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE", old_registry),
+                           ("ERPSON_CLOUD_DIAGNOSTICS_FILE", old_diagnostics)):
             if value is None: os.environ.pop(key, None)
             else: os.environ[key] = value
+        if fixture_stop_error:
+            raise ApiFixtureLifecycleError("fixture_teardown", fixture_stop_error)
+        if not subprocess_released:
+            raise AssertionError("Phase 2.4.2 subprocess/session cleanup incomplete; schema retained: "
+                f"process_stopped={subprocess_cleanup['process_stopped']}, "
+                f"session_count={(lingering_phase242_sessions or {}).get('session_count')}")
 
 
 def _payload(message_id: str, machine_id: str, ctx, *, stamp=None) -> dict:
@@ -998,6 +1053,169 @@ def test_late_older_gateway_history_keeps_newer_machine_snapshot(real_api_postgr
                     for field, value in backup.items(): setattr(current, field, value)
 
 
+def _arm_control_fault(control, lock, stage):
+    if stage not in {"persist", "ack"}:
+        raise ValueError("unsupported test fault stage")
+    with lock:
+        pause_key = f"pause_{stage}"
+        if control[pause_key]:
+            raise RuntimeError(f"{stage} fault is already armed")
+        control[f"{stage}_target"] = None
+        control[f"{stage}_hold_count"] = 0
+        control[f"{stage}_entered"].clear()
+        control[f"{stage}_release"].clear()
+        if stage == "persist":
+            control["persist_batch_target"] = None
+        control[pause_key] = True
+
+
+def _hold_control_fault(control, lock, stage, message_id, batch_id=None):
+    """Hold every delivery of one chosen ID until its fault is explicitly disarmed."""
+    if stage not in {"persist", "ack"}:
+        raise ValueError("unsupported test fault stage")
+    with lock:
+        if not control[f"pause_{stage}"]:
+            return False
+        target_key = f"{stage}_target"
+        target = control[target_key]
+        if target is None:
+            target = message_id
+            control[target_key] = target
+            if stage == "persist":
+                control["persist_batch_target"] = batch_id
+        should_hold = target == message_id
+        if should_hold:
+            control[f"{stage}_hold_count"] += 1
+            control[f"{stage}_entered"].set()
+    if should_hold:
+        control[f"{stage}_release"].wait()
+    return should_hold
+
+
+def _release_control_fault(control, lock, stage):
+    """Disarm and release atomically so retries cannot enter a half-released hook."""
+    if stage not in {"persist", "ack"}:
+        raise ValueError("unsupported test fault stage")
+    with lock:
+        control[f"pause_{stage}"] = False
+        control[f"{stage}_release"].set()
+
+
+def _control_fault_hold_count(control, lock, stage):
+    with lock:
+        return int(control[f"{stage}_hold_count"])
+
+
+def _control_fault_snapshot(control, lock):
+    with lock:
+        return {stage: {"armed": bool(control[f"pause_{stage}"]),
+            "target_hold_count": int(control[f"{stage}_hold_count"]),
+            "release_set": control[f"{stage}_release"].is_set()}
+            for stage in ("persist", "ack")}
+
+
+def _assert_concurrent_duplicate_ingestion_is_idempotent(ctx):
+    """Force two retries to wait before receipt lookup, then require one insert + one duplicate ACK."""
+    from concurrent.futures import ThreadPoolExecutor
+    from sqlalchemy import func, text
+    from backend.app.main import TelemetryIn, persist_batch_sync
+    from backend.app.models import MachineLatestValue, Telemetry, TelemetryIngestionReceipt
+
+    message_id = str(uuid4())
+    machine_id = ctx["machine_ids"][0]
+    payload_data = _payload(message_id, machine_id, ctx,
+        stamp=datetime(2000, 1, 1, tzinfo=timezone.utc))
+    payloads = [TelemetryIn.model_validate(dict(payload_data)) for _ in range(2)]
+    machine_key = f"{ctx['tenant_id']}:{machine_id}"
+    message_key = f"message-id:{message_id}"
+    admin_connection = ctx["admin"].connect()
+    lock_transaction = None
+    previous_snapshot = None
+    barrier = threading.Barrier(3)
+    executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="duplicate-idempotency")
+    futures = []
+    results = []
+    try:
+        lock_transaction = admin_connection.begin()
+        for key in sorted((machine_key, message_key)):
+            admin_connection.execute(text(
+                "SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key})
+        with ctx["AdminSession"]() as db:
+            previous = db.get(MachineLatestValue, (ctx["tenant_id"], machine_id))
+            previous_snapshot = None if previous is None else {name: getattr(previous, name) for name in (
+                "factory_id", "gateway_id", "timestamp", "message_id", "quality", "source", "values_json")}
+        def persist_retry(payload):
+            barrier.wait(timeout=5)
+            return persist_batch_sync([payload])[0]
+        futures = [executor.submit(persist_retry, payload) for payload in payloads]
+        barrier.wait(timeout=5)
+        def both_waiting_on_advisory_lock():
+            with ctx["admin"].connect() as connection:
+                return int(connection.execute(text("""
+                    SELECT count(*) FROM pg_stat_activity
+                    WHERE usename=:role AND application_name=:app_name
+                      AND state='active' AND wait_event_type='Lock'
+                """), {"role": ctx["role"], "app_name": ctx["app_name"]}).scalar_one()) >= 2
+        assert _wait_until(both_waiting_on_advisory_lock, 10), \
+            "concurrent duplicate requests did not both reach the held PostgreSQL advisory lock"
+        lock_transaction.commit()
+        results = [future.result(timeout=15) for future in futures]
+        assert all(result.get("accepted") is True for result in results), results
+        assert sorted(bool(result.get("duplicate")) for result in results) == [False, True], results
+        with ctx["AdminSession"]() as db:
+            telemetry_count = db.scalar(select(func.count()).select_from(Telemetry).where(
+                Telemetry.message_id == message_id))
+            receipt_count = db.scalar(select(func.count()).select_from(TelemetryIngestionReceipt).where(
+                TelemetryIngestionReceipt.message_id == message_id))
+        assert (int(telemetry_count or 0), int(receipt_count or 0)) == (1, 1)
+        return {"confirmed": True, "concurrent_attempts": 2, "accepted": 2,
+            "inserted": 1, "duplicate": 1, "telemetry_rows": int(telemetry_count or 0),
+            "receipt_rows": int(receipt_count or 0), "role_pool_size": 3,
+            "max_overflow": 0, "role_limit": 4, "reserved_connections": 1}
+    finally:
+        if lock_transaction is not None and lock_transaction.is_active:
+            lock_transaction.commit()
+        admin_connection.close()
+        try:
+            barrier.abort()
+        except threading.BrokenBarrierError:
+            pass
+        executor.shutdown(wait=True, cancel_futures=True)
+        from sqlalchemy import delete
+        with ctx["AdminSession"].begin() as db:
+            db.execute(delete(TelemetryIngestionReceipt).where(
+                TelemetryIngestionReceipt.message_id == message_id))
+            db.execute(delete(Telemetry).where(Telemetry.message_id == message_id))
+            current = db.get(MachineLatestValue, (ctx["tenant_id"], machine_id))
+            if current is not None and current.message_id == message_id:
+                if previous_snapshot is None:
+                    db.delete(current)
+                else:
+                    for name, value in previous_snapshot.items():
+                        setattr(current, name, value)
+            elif current is None and previous_snapshot is not None:
+                db.add(MachineLatestValue(tenant_id=ctx["tenant_id"], machine_id=machine_id,
+                    **previous_snapshot))
+
+
+def _phase242_role_sessions(ctx, app_name):
+    try:
+        with ctx["admin"].connect() as connection:
+            rows = connection.execute(text("""
+                SELECT pid, state FROM pg_stat_activity
+                WHERE usename=:role AND application_name=:app_name
+                  AND datname=current_database()
+                ORDER BY pid
+            """), {"role": ctx["role"], "app_name": app_name}).all()
+        return {"backend_pids": [int(row[0]) for row in rows],
+            "session_count": len(rows),
+            "by_state": {state: sum(1 for row in rows if row[1] == state)
+                for state in sorted({row[1] for row in rows})}}
+    except Exception as exc:
+        return {"backend_pids": [], "session_count": None,
+            "query_error_class": type(exc).__name__}
+
+
 @pytest.mark.integration
 def test_phase242_short_real_gateway_soak_on_disposable_postgres(real_api_postgres, tmp_path):
     """180-second shared-acceptance regression; deliberately not a one-hour soak."""
@@ -1018,8 +1236,7 @@ def test_phase242_short_real_gateway_soak_on_disposable_postgres(real_api_postgr
     # The fixture normally serves FastAPI in a thread for faster regressions. For the soak
     # resource profile, run the same real app in a distinct subprocess so API RSS/threads/Fds
     # are not conflated with pytest's process.
-    ctx["server"].should_exit = True
-    ctx["server_thread"].join(timeout=10)
+    stop_fixture_server(ctx, timeout=10)
     ctx["runtime_engine"].dispose()
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -1029,11 +1246,13 @@ def test_phase242_short_real_gateway_soak_on_disposable_postgres(real_api_postgr
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from backend.app import main
+from backend.app.database import instrument_pool
 engine=create_engine(os.environ['PHASE242_RUNTIME_DSN'],
     connect_args={'options': '-csearch_path=' + os.environ['PHASE242_SCHEMA'],
                   'application_name': os.environ['PHASE242_APP_NAME'], 'connect_timeout': 5},
     pool_size=3, max_overflow=0, pool_timeout=20, pool_pre_ping=True,
     pool_reset_on_return='rollback')
+instrument_pool(engine, pool_size=3, max_overflow=0, pool_timeout=20, connect_timeout=5)
 main.engine=engine
 main.SessionLocal=sessionmaker(bind=engine, expire_on_commit=False)
 main.APP_ENV='cloud_test'
@@ -1042,34 +1261,95 @@ main._test_db_rtt_ms=0
 uvicorn.run(main.app, host='127.0.0.1', port=int(os.environ['PHASE242_API_PORT']),
             log_level='error', access_log=False, lifespan='off')
 """, encoding="utf-8")
+    phase242_app_name = ctx["app_name"] + "_soak242"
+    ctx["phase242_app_name"] = phase242_app_name
+    ctx["phase242_lifecycle"] = {"process_pid": None, "process_alive_before_stop": None,
+        "process_alive_at_mqtt_start": None, "sessions_before_stop": None,
+        "sessions_after_stop": None, "release_verified": False}
     api_env = {**os.environ, "PYTHONPATH": str(ROOT), "APP_ENV": "cloud_test",
         "PHASE242_RUNTIME_DSN": ctx["runtime_url"].render_as_string(hide_password=False),
-        "PHASE242_SCHEMA": ctx["schema"], "PHASE242_APP_NAME": ctx["app_name"],
-        "PHASE242_GATEWAY_TOKEN": ctx["token"], "PHASE242_API_PORT": str(api_port)}
-    api_log = (tmp_path / "phase242_api.log").open("wb")
-    api_process = subprocess.Popen([sys.executable, str(api_script)], cwd=ROOT,
-        env=api_env, stdin=subprocess.DEVNULL, stdout=api_log, stderr=subprocess.STDOUT)
-    api_log.close()
-    ctx["phase242_api_process"] = api_process
-    api_url = f"http://127.0.0.1:{api_port}"
-    import httpx
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline:
-        if api_process.poll() is not None:
-            raise AssertionError("disposable soak API subprocess exited during startup")
-        try:
-            if httpx.get(api_url + "/ready", timeout=1).status_code == 200: break
-        except httpx.HTTPError:
+        "PHASE242_SCHEMA": ctx["schema"], "PHASE242_APP_NAME": phase242_app_name,
+        "PHASE242_GATEWAY_TOKEN": ctx["token"], "PHASE242_API_PORT": str(api_port),
+        "ERPSON_DB_PROCESS_LABEL": "phase242_soak_api"}
+    diagnostics_before_soak = _runtime_db_diagnostic_snapshot(ctx["diagnostics_file"])
+    api_process = None
+    try:
+        with (tmp_path / "phase242_api.log").open("wb") as api_log:
+            api_process = subprocess.Popen([sys.executable, str(api_script)], cwd=ROOT,
+                env=api_env, stdin=subprocess.DEVNULL, stdout=api_log, stderr=subprocess.STDOUT)
+        ctx["phase242_api_process"] = api_process
+        api_url = f"http://127.0.0.1:{api_port}"
+        import httpx
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if api_process.poll() is not None:
+                raise AssertionError("disposable soak API subprocess exited during startup")
+            try:
+                if httpx.get(api_url + "/ready", timeout=1).status_code == 200: break
+            except httpx.HTTPError:
+                time.sleep(.1)
+        else:
+            raise AssertionError("disposable soak API subprocess did not become ready")
+        run = asyncio.run(run_profile(profile="short", workdir=tmp_path / "phase242-short",
+            api_url=api_url, token=ctx["token"], run_id=run_id,
+            tenant_id=ctx["tenant_id"], factory_id=ctx["factory_id"], gateway_id=ctx["gateway_id"],
+            machine_ids=ctx["machine_ids"], api_pid=api_process.pid, generation_seconds=180,
+            fault_plan=((45, 30),), recovery_window_seconds=30))
+        settlement = asyncio.run(_settle_api(api_url, ctx["token"], run_id, timeout=60))
+        assert settlement["settled"] is True, settlement
+    finally:
+        active_exception = sys.exc_info()[0] is not None
+        before = _phase242_role_sessions(ctx, phase242_app_name)
+        diagnostics_before_stop = _runtime_db_diagnostic_snapshot(ctx["diagnostics_file"])
+        process_alive_before_stop = bool(api_process and api_process.poll() is None)
+        process_cleanup = stop_subprocess(api_process, terminate_timeout=10, kill_timeout=5)
+        process_exit_code = process_cleanup["exit_code"]
+        forced_kill = process_cleanup["forced_kill"]
+        cleanup_error_class = process_cleanup["cleanup_error_class"]
+        after = _phase242_role_sessions(ctx, phase242_app_name)
+        diagnostics_after_stop = _runtime_db_diagnostic_snapshot(ctx["diagnostics_file"])
+        deadline = time.monotonic() + 10
+        while after.get("session_count") not in (0, None) and time.monotonic() < deadline:
             time.sleep(.1)
-    else:
-        raise AssertionError("disposable soak API subprocess did not become ready")
-    run = asyncio.run(run_profile(profile="short", workdir=tmp_path / "phase242-short",
-        api_url=api_url, token=ctx["token"], run_id=run_id,
-        tenant_id=ctx["tenant_id"], factory_id=ctx["factory_id"], gateway_id=ctx["gateway_id"],
-        machine_ids=ctx["machine_ids"], api_pid=api_process.pid, generation_seconds=180,
-        fault_plan=((45, 30),), recovery_window_seconds=30))
-    settlement = asyncio.run(_settle_api(api_url, ctx["token"], run_id, timeout=60))
-    assert settlement["settled"] is True, settlement
+            after = _phase242_role_sessions(ctx, phase242_app_name)
+        process_stopped = api_process is None or api_process.poll() is not None
+        release_verified = process_stopped and after.get("session_count") == 0
+        lifecycle = {"process_pid": api_process.pid if api_process else None,
+            "process_exit_code": process_exit_code, "forced_kill": forced_kill,
+            "cleanup_error_class": cleanup_error_class,
+            "process_alive_before_stop": process_alive_before_stop,
+            "process_alive_after_soak": process_alive_before_stop,
+            "sessions_before_stop": before, "sessions_after_stop": after,
+            "diagnostics_before_start": diagnostics_before_soak,
+            "diagnostics_before_stop": diagnostics_before_stop,
+            "diagnostics_after_stop": diagnostics_after_stop,
+            "phase242_physical_connections_opened": max(0,
+                diagnostics_before_stop.get("connection_opens_by_process", {}).get("phase242_soak_api", 0)
+                - diagnostics_before_soak.get("connection_opens_by_process", {}).get("phase242_soak_api", 0)),
+            "phase242_sqlstate_53300_failures": sum(item.get("count", 0)
+                for item in diagnostics_before_stop.get("connection_failures", [])
+                if item.get("process_label") == "phase242_soak_api" and item.get("sqlstate") == "53300"),
+            "release_verified": release_verified,
+            "fixture_server_restore_attempted": bool(release_verified),
+            "fixture_server_restored": False,
+            "fixture_restore_failure_stage": None,
+            "fixture_restore_transport_exception_class": None}
+        ctx["phase242_lifecycle"] = lifecycle
+        restore_error = None
+        if release_verified:
+            try:
+                lifecycle["fixture_server_ready_status"] = start_fixture_server(ctx, timeout=15)
+                lifecycle["fixture_server_restored"] = True
+            except ApiFixtureLifecycleError as restore_exc:
+                restore_error = restore_exc
+                lifecycle["fixture_restore_failure_stage"] = restore_exc.stage
+                lifecycle["fixture_restore_transport_exception_class"] = restore_exc.transport_exception_class
+        if not active_exception and not release_verified:
+            raise AssertionError("Phase 2.4.2 subprocess or DB sessions remained; fixture API restore withheld: "
+                f"{lifecycle}")
+        if not active_exception and restore_error is not None:
+            raise AssertionError("Phase 2.4.2 cleanup released the subprocess, but HTTP fixture restore failed: "
+                f"stage={restore_error.stage}, transport_exception_class={restore_error.transport_exception_class}")
 
     class Recorder:
         def __init__(self):
@@ -1183,3 +1463,1699 @@ uvicorn.run(main.app, host='127.0.0.1', port=int(os.environ['PHASE242_API_PORT']
         "scoped_database_cleanup_transaction_succeeded": True,
     }
     print("PHASE242_SHORT_SOAK_EVIDENCE " + json.dumps(evidence, sort_keys=True, allow_nan=False))
+
+
+def _mqtt_audit_rows(path: Path):
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)) as db:
+        return db.execute("SELECT event,message_id,recorded_at,monotonic_ns,duration_ms,remote_utc "
+                          "FROM gateway_audit ORDER BY event_id").fetchall()
+
+
+def _mqtt_queue_state(path: Path):
+    from gateway.core import StoreAndForward
+    store = StoreAndForward(str(path), audit_enabled=True)
+    result = {"metrics": store.metrics(), "ids": store.queue_ids(), "audit": store.audit_summary()}
+    store.close()
+    return result
+
+
+def _mqtt_summary_before_http(queue_state: dict, gateway_log_summary: dict, *,
+        consumer_metrics: dict, consumer_queue_size: int, consumer_unfinished_tasks: int,
+        consumer_connected: bool) -> dict:
+    """Separate, bounded MQTT evidence using StoreAndForward.audit_summary's set/count schema."""
+    audit = queue_state["audit"]
+    categories = gateway_log_summary.get("categories", {})
+    failure_events = [item for category in ("gateway_sender_failed",
+        "gateway_sender_recoverable_failure", "gateway_mqtt_failure")
+        for item in categories.get(category, []) if isinstance(item, dict)]
+    return {"queue_metrics": queue_state["metrics"],
+        "durable_generated_ids": len(audit.get("generated_ids", set())),
+        "acknowledged_ids": len(audit.get("acknowledged_ids", set())),
+        "retry_events": int(audit.get("retry_count", 0)),
+        "duplicate_ack_events": int(audit.get("duplicate_count", 0)),
+        "duplicate_enqueue_events": int(audit.get("duplicate_enqueue_count", 0)),
+        "sender_failure_event_count": len(failure_events),
+        "sender_exception_classes": sorted({item.get(key) for item in failure_events
+            for key in ("exception_class", "source_exception_class", "primary_exception_class",
+                "recovery_exception_class") if isinstance(item.get(key), str)}),
+        "paho_return_codes": sorted({item["paho_return_code"] for item in failure_events
+            if type(item.get("paho_return_code")) is int}),
+        "paho_return_symbols": sorted({item["paho_return_symbol"] for item in failure_events
+            if isinstance(item.get("paho_return_symbol"), str)}),
+        "consumer": {"connected": bool(consumer_connected), "metrics": dict(consumer_metrics),
+            "queue_size": int(consumer_queue_size), "unfinished_tasks": int(consumer_unfinished_tasks)}}
+
+
+def _mqtt_readonly_diagnostic_snapshot(path: Path):
+    """Bounded, read-only aggregate snapshot; always closes its observer connection."""
+    if not path.is_file():
+        return None
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)) as db:
+        db.execute("PRAGMA query_only=ON")
+        now = time.time()
+        row = db.execute("""
+            WITH clock(t) AS (VALUES(?))
+            SELECT count(*),
+                   coalesce(sum(CASE WHEN lane='live' AND error_blocked=0 THEN 1 ELSE 0 END),0),
+                   coalesce(sum(CASE WHEN lane='history' AND error_blocked=0 THEN 1 ELSE 0 END),0),
+                   coalesce(sum(CASE WHEN error_blocked=1 THEN 1 ELSE 0 END),0),
+                   coalesce(sum(CASE WHEN lease_until>clock.t THEN 1 ELSE 0 END),0),
+                   coalesce(sum(CASE WHEN lane='live' AND error_blocked=0 AND retry_after<=clock.t
+                       AND (lease_owner IS NULL OR lease_until<=clock.t) THEN 1 ELSE 0 END),0),
+                   coalesce(sum(CASE WHEN error_blocked=0 AND retry_after<=clock.t
+                       AND (lease_owner IS NULL OR lease_until<=clock.t) THEN 1 ELSE 0 END),0),
+                   coalesce(sum(CASE WHEN retry_after>clock.t THEN 1 ELSE 0 END),0),
+                   coalesce(sum(CASE WHEN lane='live' AND lease_until>clock.t THEN 1 ELSE 0 END),0),
+                   count(DISTINCT CASE WHEN lease_until>clock.t THEN lease_owner END),
+                   coalesce(max(CASE WHEN lease_until>clock.t THEN lease_until-clock.t END),0),
+                   min(created_at), max(created_at)
+            FROM outbound, clock
+        """, (now,)).fetchone()
+        error_queue = int(db.execute("SELECT count(*) FROM error_queue").fetchone()[0])
+        event_rows = db.execute("""
+            SELECT event, count(*), count(DISTINCT message_id)
+            FROM gateway_audit
+            WHERE event IN ('source_read','generated','durable_enqueue_commit','eligible','claimed',
+                'lane_claimed_live','lane_claimed_history','mqtt_publish_started','mqtt_broker_puback',
+                'mqtt_database_commit_confirmed','mqtt_application_ack_received','valid_ack_received',
+                'sqlite_ack_commit_complete','http_request_started','http_response_received',
+                'acknowledged','duplicate_ack','retry','rejected')
+            GROUP BY event
+        """).fetchall()
+        ack_union = db.execute("""
+            SELECT count(*), count(DISTINCT message_id) FROM gateway_audit
+            WHERE event IN ('acknowledged','duplicate_ack')
+        """).fetchone()
+    try:
+        timestamps = [datetime.fromisoformat(value).replace(tzinfo=timezone.utc)
+            if datetime.fromisoformat(value).tzinfo is None else datetime.fromisoformat(value).astimezone(timezone.utc)
+            for value in (row[11], row[12]) if value]
+        ages = [max(0.0, (datetime.now(timezone.utc) - stamp).total_seconds()) for stamp in timestamps]
+    except (ValueError, TypeError):
+        ages = []
+    metrics = {"pending": int(row[0]), "live_pending": int(row[1]),
+        "history_pending": int(row[2]), "blocked_pending": int(row[3]),
+        "in_flight": int(row[4]), "live_claimable": int(row[5]),
+        "all_claimable": int(row[6]), "retry_deferred": int(row[7]),
+        "live_leased": int(row[8]), "active_lease_owner_count": int(row[9]),
+        "max_remaining_lease_seconds": round(float(row[10]), 3),
+        "error_queue": error_queue,
+        "oldest_pending_age_seconds": round(max(ages), 2) if ages else 0.0,
+        "newest_pending_age_seconds": round(min(ages), 2) if ages else 0.0}
+    audit = {event: {"events": int(count), "unique_ids": int(unique_ids)}
+        for event, count, unique_ids in event_rows}
+    audit["acknowledged"] = {"events": int(ack_union[0]), "unique_ids": int(ack_union[1])}
+    return {"metrics": metrics, "audit": audit}
+
+
+def _sanitize_sender_failure(value):
+    if not isinstance(value, dict):
+        return None
+    class_re = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,79}$")
+    function_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,79}$")
+    result = {}
+    for key in ("component", "operation", "stage"):
+        item = value.get(key)
+        if isinstance(item, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,80}", item):
+            result[key] = item
+    for key in ("exception_class", "source_exception_class", "primary_exception_class",
+                "recovery_exception_class", "sqlite_error_name"):
+        item = value.get(key)
+        if isinstance(item, str) and class_re.fullmatch(item):
+            result[key] = item
+    function = value.get("source_function")
+    if isinstance(function, str) and function_re.fullmatch(function):
+        result["source_function"] = function
+    for key in ("source_line", "paho_return_code", "sqlite_error_code", "sender_loop_iterations",
+                "last_successful_send_calls", "last_successful_ack_count", "consecutive_failures"):
+        item = value.get(key)
+        if type(item) is int and 0 <= item <= 2**31 - 1:
+            result[key] = item
+    age = value.get("seconds_since_last_success")
+    if isinstance(age, (int, float)) and 0 <= age <= 1e9:
+        result["seconds_since_last_success"] = round(float(age), 3)
+    for key in ("primary", "recoverable", "fatal"):
+        if type(value.get(key)) is bool:
+            result[key] = value[key]
+    symbol = value.get("paho_return_symbol")
+    if isinstance(symbol, str) and re.fullmatch(r"[A-Z_]{1,32}", symbol):
+        result["paho_return_symbol"] = symbol
+    return result or None
+
+
+def _gateway_log_summary(path: Path | None, start_offset: int = 0):
+    if path is None or not path.is_file():
+        return {"available": False, "line_count": 0, "categories": {}}
+    try:
+        data = path.read_bytes()[max(0, int(start_offset)):][-512 * 1024:]
+        lines = data.decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return {"available": False, "line_count": 0, "categories": {}}
+    categories = {"gateway_start": [], "gateway_batch": [], "gateway_batch_failed": [],
+        "gateway_batch_retry": [], "gateway_sender_failed": [],
+        "gateway_sender_recoverable_failure": [], "gateway_mqtt_failure": [],
+        "gateway_shutdown": [], "gateway_metrics": []}
+    for line in lines:
+        if "gateway_start " in line:
+            match = re.search(r"transport=(http|mqtt).*poll_interval_s=([0-9.]+).*batch_size=([0-9]+).*concurrency=([0-9]+)", line)
+            if match: categories["gateway_start"].append({"transport": match.group(1),
+                "poll_interval_seconds": float(match.group(2)), "batch_size": int(match.group(3)),
+                "concurrency": int(match.group(4))})
+        elif "gateway_batch_failed " in line:
+            match = re.search(r"lane=(live|history) status=([0-9]{3}) batch_size=([0-9]+)", line)
+            if match: categories["gateway_batch_failed"].append({"lane": match.group(1),
+                "http_status": int(match.group(2)), "batch_size": int(match.group(3))})
+        elif "gateway_batch_retry " in line:
+            match = re.search(r"lane=(live|history) category=([A-Za-z0-9_]+) batch_size=([0-9]+)", line)
+            if match: categories["gateway_batch_retry"].append({"lane": match.group(1),
+                "category": match.group(2), "batch_size": int(match.group(3))})
+        elif "gateway_sender_failed " in line:
+            raw = line.split("gateway_sender_failed ", 1)[1]
+            try: parsed = _sanitize_sender_failure(json.loads(raw))
+            except (json.JSONDecodeError, TypeError): parsed = None
+            if parsed: categories["gateway_sender_failed"].append(parsed)
+            else:
+                match = re.search(r"lane=(live|history) category=([A-Za-z0-9_]+)", line)
+                if match: categories["gateway_sender_failed"].append({"lane": match.group(1), "category": match.group(2)})
+        elif "gateway_sender_recoverable_failure " in line:
+            raw = line.split("gateway_sender_recoverable_failure ", 1)[1]
+            try: parsed = _sanitize_sender_failure(json.loads(raw))
+            except (json.JSONDecodeError, TypeError): parsed = None
+            if parsed: categories["gateway_sender_recoverable_failure"].append(parsed)
+        elif "gateway_mqtt_failure " in line:
+            raw = line.split("gateway_mqtt_failure ", 1)[1]
+            try: parsed = _sanitize_sender_failure(json.loads(raw))
+            except (json.JSONDecodeError, TypeError): parsed = None
+            if parsed: categories["gateway_mqtt_failure"].append(parsed)
+        elif "gateway_shutdown " in line:
+            match = re.search(r"queue_start=([0-9]+) queue_end=([0-9]+).*drain_timed_out=(True|False)", line)
+            if match: categories["gateway_shutdown"].append({"queue_start": int(match.group(1)),
+                "queue_end": int(match.group(2)), "drain_timed_out": match.group(3) == "True"})
+        elif "gateway_metrics " in line:
+            try:
+                payload = json.loads(line.split("gateway_metrics ", 1)[1])
+                numeric_keys = ("opcua_connected", "poll_interval_seconds", "new_messages",
+                    "total_generated", "total_acknowledged", "live_pending", "history_pending",
+                    "pending", "in_flight", "blocked_pending", "error_queue", "oldest_pending_age_seconds",
+                    "newest_pending_age_seconds", "retry", "rejected", "timeouts", "opcua_read_errors",
+                    "opcua_reconnects", "acked_per_second", "new_per_second", "net_queue_delta")
+                stats = {key: payload.get(key) for key in numeric_keys
+                    if isinstance(payload.get(key), (bool, int, float)) or payload.get(key) is None}
+                delivery = payload.get("mqtt_delivery") if isinstance(payload.get("mqtt_delivery"), dict) else {}
+                delivery_keys = ("published", "broker_puback", "application_ack", "application_ack_duplicate",
+                    "application_ack_timeout",
+                    "publish_error", "inflight_max_observed", "send_calls", "busy_skips",
+                    "disconnected_skips", "empty_claims", "claimed_batches", "claimed_messages",
+                    "transport_ready", "network_loop_alive", "active_messages", "send_lock_busy",
+                    "max_inflight_configured", "puback_timeout_seconds", "application_ack_timeout_seconds",
+                    "lease_seconds")
+                mqtt_state = {key: delivery.get(key) for key in delivery_keys
+                    if isinstance(delivery.get(key), (bool, int, float)) or delivery.get(key) is None}
+                mqtt_state["last_failure"] = _sanitize_sender_failure(delivery.get("last_failure"))
+                raw_network_error = delivery.get("network_error_category")
+                if isinstance(raw_network_error, str):
+                    raw_network_error = raw_network_error.split("@", 1)[0]
+                    allowed_network_errors = {"network_loop_error", "connect_timeout", "OSError",
+                        "ConnectionError", "ConnectionRefusedError", "TimeoutError", "RuntimeError",
+                        "ValueError", "gaierror", "SSLError"}
+                    mqtt_state["network_error_category"] = (raw_network_error
+                        if raw_network_error in allowed_network_errors else "other")
+                else:
+                    mqtt_state["network_error_category"] = None
+                for metric in ("transport_latency_ms", "application_ack_latency_ms"):
+                    value = delivery.get(metric)
+                    if isinstance(value, dict):
+                        mqtt_state[metric] = {key: value.get(key) for key in ("count", "p50", "p95", "max")}
+                scheduler = payload.get("mqtt_scheduler") if isinstance(payload.get("mqtt_scheduler"), dict) else {}
+                scheduler_keys = ("loop_iterations", "send_calls", "in_send_call", "last_send_duration_ms",
+                    "last_send_exception_class", "zero_ack_returns", "acknowledged_messages", "sender_task_count")
+                scheduler_state = {key: scheduler.get(key) for key in scheduler_keys
+                    if isinstance(scheduler.get(key), (bool, int, float)) or scheduler.get(key) is None}
+                raw_send_exception = scheduler.get("last_send_exception_class")
+                scheduler_state["last_send_exception_class"] = (raw_send_exception
+                    if raw_send_exception in {None, "RuntimeError", "ValueError", "OSError",
+                        "TimeoutError", "OperationalError", "ConnectionError", "MqttPublishFailure",
+                        "MqttRecoveryFailure", "KeyError", "UnboundLocalError"} else "other")
+                raw_lifecycle = scheduler.get("sender_lifecycle") if isinstance(scheduler.get("sender_lifecycle"), dict) else {}
+                lifecycle_keys = ("healthy", "successful_send_calls", "last_ack_count",
+                    "consecutive_recoverable_failures", "seconds_since_last_success",
+                    "last_exception_class", "fatal_exception_class")
+                lifecycle_state = {key: raw_lifecycle.get(key) for key in lifecycle_keys
+                    if isinstance(raw_lifecycle.get(key), (bool, int, float)) or raw_lifecycle.get(key) is None}
+                for key in ("last_exception_class", "fatal_exception_class"):
+                    raw_class = raw_lifecycle.get(key)
+                    if isinstance(raw_class, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,79}", raw_class):
+                        lifecycle_state[key] = raw_class
+                lifecycle_state["last_failure"] = _sanitize_sender_failure(raw_lifecycle.get("last_failure"))
+                scheduler_state["sender_lifecycle"] = lifecycle_state
+                scheduler_state["sender_tasks"] = [{"name": task.get("name") if task.get("name") == "mqtt-sender" else "other",
+                    "done": task.get("done") is True, "cancelled": task.get("cancelled") is True,
+                    "exception_class": task.get("exception_class") if task.get("exception_class") in
+                        {None, "RuntimeError", "ValueError", "OSError", "TimeoutError", "OperationalError",
+                         "ConnectionError", "MqttPublishFailure", "MqttRecoveryFailure", "KeyError",
+                         "UnboundLocalError"} else "other"}
+                    for task in scheduler.get("sender_tasks", []) if isinstance(task, dict)][:8]
+                categories["gateway_metrics"].append({"stats": stats, "mqtt_delivery": mqtt_state,
+                    "mqtt_scheduler": scheduler_state})
+            except (ValueError, TypeError, KeyError):
+                pass
+        elif "gateway_batch " in line:
+            match = re.search(r"lane=(live|history) sent=([0-9]+) acked=([0-9]+).*retry=([0-9]+) rejected=([0-9]+)", line)
+            if match: categories["gateway_batch"].append({"lane": match.group(1),
+                "sent": int(match.group(2)), "acked": int(match.group(3)),
+                "retry": int(match.group(4)), "rejected": int(match.group(5))})
+    return {"available": True, "line_count": len(lines), "truncated_to_last_bytes": len(data) >= 512 * 1024,
+        "categories": {key: values[-100:] for key, values in categories.items()}}
+
+
+def _gateway_shutdown_snapshot(path: Path | None):
+    if path is None or not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    allowed = ("shutdown_reason", "shutdown_duration_seconds", "queue_drain_duration_seconds",
+        "queue_start", "queue_end", "in_flight_end", "error_queue_end", "blocked_end",
+        "sender_retry_count", "sender_timeouts", "sender_rejected", "sender_acknowledged",
+        "sender_inserted", "sender_idempotent_duplicates", "drain_timed_out",
+        "mqtt_sender_healthy", "mqtt_sender_fatal_exception_class")
+    result = {key: raw.get(key) for key in allowed
+        if isinstance(raw.get(key), (bool, int, float, str)) or raw.get(key) is None}
+    lifecycle = raw.get("mqtt_sender_lifecycle")
+    if isinstance(lifecycle, dict):
+        result["mqtt_sender_lifecycle"] = {key: lifecycle.get(key) for key in (
+            "healthy", "successful_send_calls", "last_ack_count", "consecutive_recoverable_failures",
+            "seconds_since_last_success")
+            if isinstance(lifecycle.get(key), (bool, int, float)) or lifecycle.get(key) is None}
+        for key in ("last_exception_class", "fatal_exception_class"):
+            value = lifecycle.get(key)
+            if isinstance(value, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,79}", value):
+                result["mqtt_sender_lifecycle"][key] = value
+        result["mqtt_sender_lifecycle"]["last_failure"] = _sanitize_sender_failure(lifecycle.get("last_failure"))
+    metrics = raw.get("mqtt_transport_metrics")
+    if isinstance(metrics, dict):
+        result["mqtt_transport_metrics"] = {key: metrics.get(key) for key in (
+            "published", "broker_puback", "application_ack", "application_ack_timeout",
+            "publish_error", "inflight_max_observed", "send_calls", "busy_skips",
+            "disconnected_skips", "empty_claims", "claimed_batches", "claimed_messages",
+            "transport_ready", "network_loop_alive", "active_messages", "send_lock_busy")}
+    return result
+
+
+def _runtime_db_diagnostic_snapshot(path: Path):
+    if not path.is_file():
+        return {"available": False, "event_counts": {}, "connection_opens_by_process": {},
+            "connection_failures": []}
+    try:
+        lines = path.read_bytes()[-256 * 1024:].decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return {"available": False, "event_counts": {}, "connection_opens_by_process": {},
+            "connection_failures": []}
+    event_counts, failures, connection_opens_by_process = {}, [], {}
+    allow_events = {"database_connection_failure", "database_connection_opened",
+        "database_connection_invalidated", "database_stage_timing", "database_pool_summary",
+        "gateway_authorization"}
+    for line in lines[-1024:]:
+        try:
+            item = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        name = item.get("event")
+        if name not in allow_events:
+            continue
+        event_counts[name] = event_counts.get(name, 0) + 1
+        process_label = item.get("process_label")
+        process_label = process_label if process_label in {"cloud_api", "cloud_preflight",
+            "phase231_benchmark", "opcua_e2e", "phase242_soak_api"} else "other"
+        if name == "database_connection_opened":
+            connection_opens_by_process[process_label] = connection_opens_by_process.get(process_label, 0) + 1
+        if name == "database_connection_failure":
+            failures.append({key: item.get(key) for key in (
+                "failure_stage", "error_category", "sqlstate", "failure_subtype",
+                "exception_class", "driver_exception_class", "connection_invalidated", "retryable")}
+                | {"process_label": process_label})
+    failure_counts = {}
+    for item in failures:
+        key = (item.get("failure_stage"), item.get("error_category"), item.get("sqlstate"),
+               item.get("failure_subtype"), item.get("process_label"))
+        failure_counts[key] = failure_counts.get(key, 0) + 1
+    return {"available": True, "event_counts": event_counts,
+        "connection_opens_by_process": connection_opens_by_process,
+        "connection_failures": [{"failure_stage": key[0], "error_category": key[1],
+            "sqlstate": key[2], "failure_subtype": key[3], "process_label": key[4], "count": count}
+            for key, count in sorted(failure_counts.items())],
+        "recent_connection_failures": failures[-50:]}
+
+
+def _runtime_role_session_snapshot(ctx):
+    """Return sanitized pg_stat_activity ownership evidence, never SQL or connection strings."""
+    try:
+        with ctx["admin"].connect() as connection:
+            rows = connection.execute(text("""
+                SELECT pid, application_name, state, wait_event_type,
+                       CASE WHEN xact_start IS NULL THEN NULL
+                            ELSE extract(epoch FROM (clock_timestamp()-xact_start)) END AS transaction_age_seconds
+                FROM pg_stat_activity
+                WHERE usename=:role AND datname=current_database()
+                ORDER BY pid
+            """), {"role": ctx["role"]}).mappings().all()
+        sessions = []
+        for row in rows:
+            app_name = row["application_name"] if isinstance(row["application_name"], str) else ""
+            if app_name == ctx.get("app_name"):
+                component = "fixture_api_pool"
+            elif app_name == ctx.get("phase242_app_name"):
+                component = "phase242_soak_subprocess_pool"
+            else:
+                component = "other_or_unmatched"
+            sessions.append({"backend_pid": int(row["pid"]), "component": component,
+                "state": row["state"] if row["state"] in {"active", "idle", "idle in transaction", "idle in transaction (aborted)"} else "other",
+                "wait_event_type": row["wait_event_type"] if row["wait_event_type"] in {"Client", "IO", "Lock", "LWLock", "Timeout", "Activity", "IPC", "Extension", None} else "other",
+                "transaction_age_seconds": round(float(row["transaction_age_seconds"]), 3)
+                    if row["transaction_age_seconds"] is not None else None})
+        by_state = {}
+        for item in sessions:
+            by_state[item["state"]] = by_state.get(item["state"], 0) + 1
+        return {"sessions": sessions, "session_count": len(sessions), "by_state": by_state}
+    except Exception as exc:
+        return {"sessions": [], "session_count": None,
+            "query_error_class": type(exc).__name__}
+
+
+def _mqtt_outgoing_qos1_count(client) -> int | None:
+    messages = getattr(client, "_out_messages", None)
+    mutex = getattr(client, "_out_message_mutex", None)
+    if messages is None:
+        return None
+    if mutex is None:
+        return len(messages)
+    with mutex:
+        return len(messages)
+
+
+def _runtime_pool_snapshot(ctx):
+    from backend.app import database_diagnostics
+    engine = ctx["runtime_engine"]
+    pool = engine.pool
+    observation = ctx["runtime_pool_observation"]
+    with observation["lock"]:
+        events = dict(observation["events"])
+        active_pids = sorted({pid for pid in observation["active_records"].values() if pid is not None})
+        opened_pids = sorted(set(observation["backend_pids"].values()))
+        peak_checked_out = observation["peak_checked_out"]
+    return {"component": "cloud_api_shared_runtime_pool", "engine_instance_id": id(engine),
+        "pool_instance_id": id(pool), "main_engine_is_runtime_engine": ctx["main"].engine is engine,
+        "sessionmaker_uses_runtime_engine": ctx["main"].SessionLocal.kw.get("bind") is engine,
+        "configured_pool_size": 3, "configured_max_overflow": 0, "role_connection_limit": 4,
+        "reserved_connection_budget": 1, "pool_checked_out": pool.checkedout(),
+        "pool_checked_in": pool.checkedin(), "pool_overflow": pool.overflow(),
+        "pool_size_now": pool.size(), "pool_status": pool.status(),
+        "physical_connection_event_counts": events, "peak_checked_out": peak_checked_out,
+        "currently_checked_out_backend_pids": active_pids,
+        "opened_backend_pids": opened_pids,
+        "role_sessions": _runtime_role_session_snapshot(ctx),
+        "phase242_lifecycle": dict(ctx.get("phase242_lifecycle") or {}),
+        "sqlalchemy_diagnostics": database_diagnostics.pool_snapshot(pool,
+            pool_size=3, max_overflow=0, pool_timeout=20, connect_timeout=5),
+        "sanitized_database_events": _runtime_db_diagnostic_snapshot(ctx["diagnostics_file"])}
+
+
+def _phase251_diagnostic_paths():
+    raw = os.getenv("ERPSON_PHASE251_DIAGNOSTICS_DIR", "").strip()
+    if raw:
+        directory = Path(raw)
+    else:
+        directory = Path(os.getenv("RUNNER_TEMP", "/tmp")) / "phase251-diagnostics"
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / "phase251-mqtt-integration-diagnostics.json", directory / "phase251-mqtt-integration-diagnostics.md"
+
+
+def _sanitize_phase251_diagnostic(value, *, depth=0):
+    if depth > 8:
+        return "[depth-limited]"
+    if isinstance(value, dict):
+        safe = {}
+        for key, item in list(value.items())[:100]:
+            safe_key = str(key)[:80]
+            normalized = safe_key.lower()
+            if any(term in normalized for term in ("password", "secret", "authorization", "credential", "dsn", "connection_string")):
+                continue
+            if "token" in normalized:
+                safe[safe_key] = bool(item) if normalized.endswith("_configured") else "[redacted]"
+            else:
+                safe[safe_key] = _sanitize_phase251_diagnostic(item, depth=depth + 1)
+        return safe
+    if isinstance(value, (list, tuple, set)):
+        return [_sanitize_phase251_diagnostic(item, depth=depth + 1)
+            for item in list(value)[:100]]
+    if isinstance(value, str):
+        text_value = value[:512]
+        text_value = re.sub(r"(?i)(postgres(?:ql)?(?:\+[^:/@]+)?://)[^\s]+", r"\1[redacted]", text_value)
+        text_value = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/-]+=*", r"\1[redacted]", text_value)
+        text_value = re.sub(r"(?i)(password|token|secret|authorization)\s*[:=]\s*[^\s,;]+", r"\1=[redacted]", text_value)
+        return text_value
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return None
+
+
+def _write_phase251_diagnostics(payload):
+    json_path, markdown_path = _phase251_diagnostic_paths()
+    safe_payload = _sanitize_phase251_diagnostic(payload)
+    encoded = json.dumps(safe_payload, sort_keys=True, indent=2, allow_nan=False)
+    if len(encoded.encode("utf-8")) > 1024 * 1024:
+        safe_payload = {"schema_version": 1,
+            "tested_commit": safe_payload.get("tested_commit"),
+            "scenario_reached": safe_payload.get("scenario_reached"),
+            "primary_failure": safe_payload.get("primary_failure"),
+            "cleanup_status": safe_payload.get("cleanup_status"),
+            "artifact_truncated": True}
+        encoded = json.dumps(safe_payload, sort_keys=True, indent=2, allow_nan=False)
+    json_path.write_text(encoded + "\n", encoding="utf-8")
+    json_path.chmod(0o600)
+    lines = ["# Phase 2.5.1 MQTT integration diagnostics", "",
+        f"- Tested commit: `{safe_payload.get('tested_commit') or 'unknown'}`",
+        f"- Scenario reached: `{safe_payload.get('scenario_reached') or 'unknown'}`",
+        f"- Primary failure: `{safe_payload.get('primary_failure') or 'none'}`",
+        f"- Cleanup: `{safe_payload.get('cleanup_status') or 'unknown'}`", "",
+        "## Sanitized evidence", "", "```json", encoded, "```", ""]
+    markdown_path.write_text("\n".join(lines), encoding="utf-8")
+    markdown_path.chmod(0o600)
+    return str(json_path), str(markdown_path)
+
+
+def _try_write_phase251_diagnostics(payload):
+    try:
+        return _write_phase251_diagnostics(payload)
+    except Exception as exc:
+        print(f"Phase 2.5.1 diagnostic artifact write failed: {type(exc).__name__}", file=sys.stderr)
+        return None
+
+
+def _http_comparator_diagnostic(*, ctx, sqlite_path: Path, manifest_path: Path,
+        gateway_log_path: Path, gateway_config: dict, gateway_env: dict, process,
+        consumer, api_state, request_start_index: int, response_start_index: int,
+        started_at: float, scenario_status: dict, connection_checkpoint, failure_stage: str,
+        failure_reason: str):
+    from sqlalchemy import func, select
+    from backend.app.models import Telemetry, TelemetryIngestionReceipt
+    source_ids = set()
+    source_stamps = []
+    if manifest_path.is_file():
+        for line in manifest_path.read_text(errors="replace").splitlines():
+            try:
+                item = json.loads(line)
+                source_ids.add(item["message_id"])
+                source_stamps.append(datetime.fromisoformat(item["source_read_at"]).timestamp())
+            except (ValueError, KeyError, TypeError):
+                continue
+    generation_rate = (len(source_stamps) / max(.001, max(source_stamps)-min(source_stamps))
+        if len(source_stamps) > 1 else None)
+    queue_state = _mqtt_readonly_diagnostic_snapshot(sqlite_path)
+    audit_counts = (queue_state or {}).get("audit", {})
+    acknowledged_count = audit_counts.get("acknowledged", {}).get("unique_ids")
+    attempted_count = audit_counts.get("http_request_started", {}).get("unique_ids")
+    durable_count = audit_counts.get("generated", {}).get("unique_ids")
+    requests = [stamp for path, stamp in api_state.request_starts[request_start_index:]
+                if path == "/api/telemetry/ingest/batch"]
+    summaries = api_state.response_summaries[response_start_index:]
+    status_counts, result_counts, category_counts = {}, {}, {}
+    allowed_results = {"inserted", "duplicate", "rejected", "retry"}
+    allowed_categories = {"database_retry", "deadlock", "serialization_failure", "lock_timeout",
+        "integrity_violation", "connection_failure", "postgres_connection_limit", "statement_timeout",
+        "pool_timeout", "database_authentication_failure", "database_operational_error",
+        "unexpected_application_error", "identity_mismatch", "source_not_allowed", "invalid_payload",
+        "validation_rejected", "idempotency_conflict", "other"}
+    for item in summaries:
+        status = str(item.get("status", "unknown"))
+        status_counts[status] = status_counts.get(status, 0) + 1
+        for value in item.get("result_statuses", []):
+            key = value if value in allowed_results else "other"
+            result_counts[key] = result_counts.get(key, 0) + 1
+        for value in item.get("error_categories", []):
+            key = value if value in allowed_categories else "other"
+            category_counts[key] = category_counts.get(key, 0) + 1
+    try:
+        with ctx["AdminSession"]() as db:
+            telemetry_ids = set(db.scalars(select(Telemetry.message_id).where(
+                Telemetry.message_id.in_(source_ids))).all()) if source_ids else set()
+            receipt_ids = set(db.scalars(select(TelemetryIngestionReceipt.message_id).where(
+                TelemetryIngestionReceipt.message_id.in_(source_ids))).all()) if source_ids else set()
+            row_counts = db.execute(select(Telemetry.message_id, func.count()).where(
+                Telemetry.message_id.in_(source_ids)).group_by(Telemetry.message_id)).all() if source_ids else []
+        db_reconciliation = {"telemetry_ids": len(telemetry_ids), "receipt_ids": len(receipt_ids),
+            "exactly_once_ids": sum(1 for _mid, count in row_counts if int(count) == 1),
+            "duplicate_rows": sum(1 for _mid, count in row_counts if int(count) != 1)}
+    except Exception as exc:
+        db_reconciliation = {"query_error_class": type(exc).__name__}
+    pool_snapshot = connection_checkpoint("http_comparator_failure")
+    queue_metrics = (queue_state or {}).get("metrics") or {}
+    gateway_log_summary = _gateway_log_summary(gateway_log_path)
+    shutdown_events = gateway_log_summary.get("categories", {}).get("gateway_shutdown", [])
+    return {"schema_version": 1, "tested_commit": os.getenv("GITHUB_SHA"),
+        "scenario_reached": failure_stage, "scenario_status": dict(scenario_status),
+        "elapsed_seconds": round(time.monotonic() - started_at, 3),
+        "primary_failure": failure_reason, "cleanup_status": "pending_pre_teardown",
+        "effective_http_config": {"transport": gateway_config.get("transport"),
+            "backend_url_configured": bool(gateway_config.get("backend_url")),
+            "gateway_token_configured": bool(gateway_env.get("GATEWAY_TOKEN")),
+            "batch_size": gateway_config.get("batch_size"),
+            "max_concurrency": gateway_config.get("max_concurrency"),
+            "poll_interval_seconds": gateway_config.get("poll_interval_seconds"),
+            "live_flush_interval_seconds": gateway_config.get("live_flush_interval_seconds"),
+            "machine_count": len(gateway_config.get("machines", []))},
+        "gateway_process": {"pid": process.pid if process else None,
+            "exit_status": process.poll() if process else None},
+        "workload": {"source_ids": len(source_ids), "durable_generated_ids": durable_count,
+            "source_generation_rate_messages_per_second": generation_rate,
+            "request_attempts": len(requests), "unique_attempted_ids": attempted_count,
+            "acknowledged_ids": acknowledged_count, "persisted_telemetry_ids": db_reconciliation.get("telemetry_ids"),
+            "persisted_receipt_ids": db_reconciliation.get("receipt_ids"),
+            "database_reconciliation": db_reconciliation},
+        "queue": {key: queue_metrics.get(key) for key in (
+            "pending", "live_pending", "history_pending", "in_flight", "blocked_pending",
+            "error_queue", "oldest_pending_age_seconds", "newest_pending_age_seconds")},
+        "gateway_audit_event_counts": {name: audit_counts.get(name, {}).get("events", 0)
+            for name in ("http_request_started", "http_response_received", "acknowledged",
+                "duplicate_ack", "retry", "rejected")},
+        "retry_state": {"audit_retry_events": audit_counts.get("retry", {}).get("events"),
+            "retry_result_count": result_counts.get("retry", 0),
+            "gateway_retry_log_events": sum(len(gateway_log_summary.get("categories", {}).get(name, []))
+                for name in ("gateway_batch_retry", "gateway_sender_failed"))},
+        "gateway_shutdown_status": shutdown_events[-1] if shutdown_events else None,
+        "http_response_status_counts": status_counts,
+        "ingestion_result_status_counts": result_counts,
+        "ingestion_error_category_counts": category_counts,
+        "consumer": {"connected": consumer.connected.is_set(), "queue_size": consumer._queue.qsize(),
+            "unfinished_tasks": consumer._queue.unfinished_tasks, "metrics": dict(consumer.metrics),
+            "live_workers": sum(worker.is_alive() for worker in consumer._workers)},
+        "runtime_connection_ownership": pool_snapshot,
+        "http_api_readiness": ctx.get("http_api_readiness"),
+        "gateway_log_summary": gateway_log_summary,
+        "cleanup": {"gateway_terminated": False, "consumer_closed": False,
+            "opcua_simulator_stopped": False}}
+
+
+def _targeted_persisted_source_counts(ctx, source_ids):
+    if not source_ids or len(source_ids) > 5000:
+        return {"telemetry_ids": None, "receipt_ids": None}
+    from sqlalchemy import func, select
+    from backend.app.models import Telemetry, TelemetryIngestionReceipt
+    try:
+        with ctx["AdminSession"]() as db:
+            telemetry_count = db.scalar(select(func.count(func.distinct(Telemetry.message_id))).where(
+                Telemetry.message_id.in_(source_ids)))
+            receipt_count = db.scalar(select(func.count(func.distinct(TelemetryIngestionReceipt.message_id))).where(
+                TelemetryIngestionReceipt.message_id.in_(source_ids)))
+        return {"telemetry_ids": int(telemetry_count or 0), "receipt_ids": int(receipt_count or 0)}
+    except Exception as exc:
+        return {"telemetry_ids": None, "receipt_ids": None,
+            "query_error_class": type(exc).__name__}
+
+
+def _safe_http_comparator_diagnostic(**kwargs):
+    try:
+        return _http_comparator_diagnostic(**kwargs)
+    except Exception as exc:
+        return {"schema_version": 1, "tested_commit": os.getenv("GITHUB_SHA"),
+            "scenario_reached": kwargs.get("failure_stage"),
+            "primary_failure": kwargs.get("failure_reason"),
+            "diagnostic_capture_error_class": type(exc).__name__,
+            "cleanup_status": "pending_pre_teardown", "http_response_status_counts": None,
+            "consumer": None, "runtime_connection_ownership": None,
+            "source_count": None, "durable_count": None, "attempted_count": None,
+            "acknowledged_count": None, "persisted_count": None,
+            "final_queue": None, "retry_state": None, "gateway_shutdown_status": None}
+
+
+def _mqtt_acknowledged_ids(path: Path, message_ids: set[str]) -> set[str]:
+    if not message_ids:
+        return set()
+    placeholders = ",".join("?" for _ in message_ids)
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)) as db:
+        rows = db.execute("SELECT DISTINCT message_id FROM gateway_audit "
+            "WHERE event IN ('acknowledged','duplicate_ack') AND message_id IN (" + placeholders + ")",
+            tuple(message_ids)).fetchall()
+    return {row[0] for row in rows}
+
+
+def _wait_until(predicate, timeout: float, interval: float = .05):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate(): return True
+        time.sleep(interval)
+    return bool(predicate())
+
+
+def _window_resource_samples(pid: int, start: float, duration: float, store_path: Path):
+    rss_values, cpu_values, inflight_values = [], [], []
+    previous, previous_at = _proc_resource_sample(pid), time.monotonic()
+    if previous: rss_values.append(previous["rss_bytes"])
+    deadline = start + duration
+    while time.monotonic() < deadline:
+        current = _proc_resource_sample(pid); now = time.monotonic()
+        if current:
+            rss_values.append(current["rss_bytes"])
+            if previous:
+                elapsed = max(.001, now - previous_at)
+                cpu = (current["cpu_seconds"] - previous["cpu_seconds"]) / elapsed * 100
+                if cpu >= 0: cpu_values.append(cpu)
+            previous, previous_at = current, now
+        try: inflight_values.append(_mqtt_queue_state(store_path)["metrics"]["in_flight"])
+        except Exception: pass
+        time.sleep(min(.5, max(.01, deadline - time.monotonic())))
+    return rss_values, cpu_values, inflight_values
+
+
+def _proc_resource_sample(pid: int):
+    try:
+        status = Path(f"/proc/{pid}/status").read_text()
+        stat = Path(f"/proc/{pid}/stat").read_text().split()
+        rss = next(int(line.split()[1]) * 1024 for line in status.splitlines() if line.startswith("VmRSS:"))
+        cpu = (int(stat[13]) + int(stat[14])) / os.sysconf("SC_CLK_TCK")
+        return {"rss_bytes": rss, "cpu_seconds": cpu}
+    except (OSError, StopIteration, ValueError, IndexError):
+        return None
+
+
+def _percentile(values, quantile):
+    if not values: return None
+    ordered = sorted(values)
+    return round(ordered[min(len(ordered)-1, max(0, int((len(ordered)-1)*quantile)))], 3)
+
+
+def _summary(values):
+    return {"count":len(values),"p50":_percentile(values,.5),"p95":_percentile(values,.95),
+            "max":max(values,default=None)}
+
+
+def _window_latency_summary(audit_rows, start, end, ack_events):
+    sources, acknowledgements = {}, {}
+    for event, message_id, _recorded, monotonic_ns, _duration, _remote in audit_rows:
+        if event == "source_read": sources.setdefault(message_id, monotonic_ns)
+        if event in ack_events: acknowledgements.setdefault(message_id, monotonic_ns)
+    values = [(acknowledgements[mid]-source_ns)/1_000_000 for mid,source_ns in sources.items()
+        if start*1_000_000_000 <= source_ns <= end*1_000_000_000
+        and mid in acknowledgements and source_ns <= acknowledgements[mid] <= end*1_000_000_000]
+    return {"count":len(values),"p50":_percentile(values,.5),"p95":_percentile(values,.95),
+            "max":max(values,default=None)}
+
+
+@pytest.mark.integration
+def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_path):
+    """Actual OPC UA Gateway + SQLite + TLS Mosquitto + API ingestion + disposable PostgreSQL."""
+    if os.getenv("ERPSON_MQTT_TEST_ENABLE") != "1":
+        pytest.skip("requires real disposable TLS Mosquitto broker from CI")
+    from simulator.server import FactorySimulator
+    from backend.app.main import TelemetryIn
+    from backend.app.models import MachineLatestValue, Telemetry, TelemetryIngestionReceipt
+    from backend.app.mqtt_ingestion import MqttIngestionConsumer
+    from backend.scripts.cloud_ci_roles import MACHINES
+    from mqtt_protocol import topic_for
+    from mqtt_acceptance import evaluate_mqtt_acceptance
+    sys.path.insert(0, str(ROOT / "tests" / "integration"))
+    from mqtt_security_helpers import probe as _mqtt_acl_security_probe
+    import paho.mqtt.client as mqtt
+
+    ctx = real_api_postgres
+    current_stage = "test_setup"
+    scenario_status = {}
+    connection_checkpoints = []
+    phase251_diagnostic = None
+    phase251_report = None
+    mqtt_steady_state_progress = []
+    duplicate_idempotency_report = None
+    def connection_checkpoint(label):
+        snapshot = _runtime_pool_snapshot(ctx)
+        snapshot["checkpoint"] = label
+        snapshot["elapsed_monotonic_seconds"] = round(time.monotonic() - test_started_at, 3)
+        phase242_proc = ctx.get("phase242_api_process")
+        phase242_lifecycle = dict(ctx.get("phase242_lifecycle") or {})
+        if label == "before_mqtt_consumer_start" and phase242_lifecycle:
+            phase242_lifecycle["process_alive_at_mqtt_start"] = bool(
+                phase242_proc is not None and phase242_proc.poll() is None)
+            phase242_lifecycle["runtime_sessions_at_mqtt_start"] = {
+                "session_count": sum(item["component"] == "phase242_soak_subprocess_pool"
+                    for item in snapshot["role_sessions"].get("sessions", [])),
+                "backend_pids": [item["backend_pid"] for item in snapshot["role_sessions"].get("sessions", [])
+                    if item["component"] == "phase242_soak_subprocess_pool"]}
+            phase242_lifecycle["release_verified_before_mqtt_start"] = (
+                not phase242_lifecycle["process_alive_at_mqtt_start"]
+                and phase242_lifecycle["runtime_sessions_at_mqtt_start"]["session_count"] == 0)
+            ctx["phase242_lifecycle"].update(phase242_lifecycle)
+        snapshot["phase242_lifecycle"] = phase242_lifecycle
+        if connection_checkpoints:
+            baseline_failures = connection_checkpoints[0]["sqlalchemy_diagnostics"].get("connection_failures", [])
+            current_failures = snapshot["sqlalchemy_diagnostics"].get("connection_failures", [])
+            def failure_map(items):
+                return {(item.get("failure_stage"), item.get("error_category"), item.get("sqlstate"),
+                    item.get("failure_subtype")): int(item.get("count", 0)) for item in items}
+            baseline_map, current_map = failure_map(baseline_failures), failure_map(current_failures)
+            snapshot["sqlalchemy_failure_delta_since_consumer_baseline"] = [
+                {"failure_stage": key[0], "error_category": key[1], "sqlstate": key[2],
+                 "failure_subtype": key[3], "count": max(0, current_map.get(key, 0)-baseline_map.get(key, 0))}
+                for key in current_map if current_map.get(key, 0) > baseline_map.get(key, 0)]
+            baseline_db_failures = connection_checkpoints[0]["sanitized_database_events"].get("connection_failures", [])
+            current_db_failures = snapshot["sanitized_database_events"].get("connection_failures", [])
+            def db_failure_map(items):
+                return {(item.get("failure_stage"), item.get("error_category"), item.get("sqlstate"),
+                    item.get("failure_subtype"), item.get("process_label")): int(item.get("count", 0))
+                    for item in items}
+            baseline_db_map, current_db_map = db_failure_map(baseline_db_failures), db_failure_map(current_db_failures)
+            snapshot["postgres_failure_delta_since_consumer_baseline"] = [
+                {"failure_stage": key[0], "error_category": key[1], "sqlstate": key[2],
+                 "failure_subtype": key[3], "process_label": key[4],
+                 "count": max(0, current_db_map.get(key, 0)-baseline_db_map.get(key, 0))}
+                for key in current_db_map if current_db_map.get(key, 0) > baseline_db_map.get(key, 0)]
+            baseline_opens = connection_checkpoints[0]["sanitized_database_events"].get(
+                "connection_opens_by_process", {})
+            current_opens = snapshot["sanitized_database_events"].get("connection_opens_by_process", {})
+            snapshot["physical_connection_open_delta_since_consumer_baseline"] = {
+                label: max(0, current_opens.get(label, 0)-baseline_opens.get(label, 0))
+                for label in set(baseline_opens) | set(current_opens)
+                if current_opens.get(label, 0) > baseline_opens.get(label, 0)}
+        connection_checkpoints.append(snapshot)
+        return snapshot
+    test_started_at = time.monotonic()
+    startup_connections = connection_checkpoint("before_mqtt_consumer_start")
+    phase242_lifecycle = ctx.get("phase242_lifecycle")
+    if phase242_lifecycle:
+        assert phase242_lifecycle.get("release_verified_before_mqtt_start") is True, {
+            "phase242_lifecycle": phase242_lifecycle,
+            "role_sessions": startup_connections["role_sessions"]}
+    identity = (ctx["tenant_id"], ctx["factory_id"], ctx["gateway_id"])
+    identity_key = "/".join(identity)
+    ack_secret = os.environ["ERPSON_MQTT_ACK_SECRET"]
+    ca_file = os.environ["MQTT_TLS_CA"]
+    host, port = os.environ["MQTT_HOST"], int(os.environ["MQTT_PORT"])
+    user, password = os.environ["MQTT_USERNAME"], os.environ["MQTT_PASSWORD"]
+    consumer_user = os.environ["ERPSON_MQTT_CONSUMER_USERNAME"]
+    consumer_password = os.environ["ERPSON_MQTT_CONSUMER_PASSWORD"]
+    control_lock = threading.Lock()
+    control = {"pause_persist": False, "pause_ack": False,
+        "persist_entered": threading.Event(), "persist_release": threading.Event(),
+        "ack_entered": threading.Event(), "ack_release": threading.Event(),
+        "persist_target": None, "persist_batch_target": None, "persist_hold_count": 0,
+        "ack_target": None, "ack_hold_count": 0}
+
+    def before_persist(message_id, batch_id):
+        _hold_control_fault(control, control_lock, "persist", message_id, batch_id)
+
+    def before_ack(message_id):
+        _hold_control_fault(control, control_lock, "ack", message_id)
+
+    current_stage = "mqtt_consumer_startup"
+    scenario_status["mqtt_consumer_startup"] = "started"
+    consumer = MqttIngestionConsumer(persist=ctx["main"].persist_sync,
+        persist_batch=ctx["main"].persist_batch_sync, telemetry_model=TelemetryIn,
+        allowed_gateways={identity_key: user}, ack_secrets={identity_key: ack_secret},
+        host=host, port=port, username=consumer_user, password=consumer_password,
+        tls_ca_file=ca_file, app_env="cloud_test", queue_size=32, max_inflight=16,
+        before_persist=before_persist, before_ack_publish=before_ack)
+    consumer.start()
+    scenario_status["mqtt_consumer_startup"] = "passed"
+    connection_checkpoint("after_mqtt_consumer_start")
+    sim = FactorySimulator(seed=251)
+    for machine, machine_id in zip(sim.machines, MACHINES): machine.machine_id = machine_id
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0)); opcua_port = int(sock.getsockname()[1])
+    endpoint = f"opc.tcp://127.0.0.1:{opcua_port}/freeopcua/server/"
+    sim_stop = threading.Event()
+    sim_loop_ready = threading.Event()
+    sim_error = []
+
+    def simulator_thread_main():
+        async def serve():
+            await sim.start(endpoint)
+            sim_loop_ready.set()
+            try:
+                while not sim_stop.is_set():
+                    await sim.step()
+                    await asyncio.sleep(.05)
+            finally:
+                await sim.stop()
+        try: asyncio.run(serve())
+        except Exception as exc: sim_error.append(type(exc).__name__)
+
+    sim_thread = threading.Thread(target=simulator_thread_main, name="phase251-opcua-simulator", daemon=True)
+    sim_thread.start()
+    assert sim_loop_ready.wait(15), "OPC UA simulator did not start"
+
+    sqlite_path = tmp_path / "phase251-gateway.sqlite3"
+    manifest_path = tmp_path / "independent-source-manifest.jsonl"
+    config_path = tmp_path / "gateway-mqtt.json"
+    status_path = tmp_path / "gateway-mqtt-shutdown.json"
+    log_path = tmp_path / "gateway-mqtt.log"
+    http_log_path = tmp_path / "gateway-http.log"
+    machines = [{"machine_id": mid, "tags": [
+        {"name": "temperature_actual", "node_id": f"ns=2;s={mid}.temperature_actual"},
+        {"name": "temperature_target", "node_id": f"ns=2;s={mid}.temperature_target"},
+        {"name": "burner_active", "node_id": f"ns=2;s={mid}.burner_active"},
+        {"name": "gas_total_nm3", "node_id": f"ns=2;s={mid}.gas_total_nm3"},
+        {"name": "energy_total_kwh", "node_id": f"ns=2;s={mid}.energy_total_kwh"},
+        {"name": "machine_state", "node_id": f"ns=2;s={mid}.machine_state"},
+        {"name": "alarm_active", "node_id": f"ns=2;s={mid}.alarm_active"},
+        {"name": "sensor_quality", "node_id": f"ns=2;s={mid}.sensor_quality"},
+    ]} for mid in MACHINES]
+    config = {"tenant_id": identity[0], "factory_id": identity[1], "gateway_id": identity[2],
+        "source": "simulation", "transport": "mqtt", "mqtt_host": host, "mqtt_port": port,
+        "mqtt_username": user, "mqtt_password": password, "mqtt_tls_ca_file": ca_file,
+        "ack_secret": ack_secret, "mqtt_max_inflight": 32, "mqtt_max_queued": 64,
+        "mqtt_puback_timeout_seconds": 1.0, "mqtt_application_ack_timeout_seconds": 2.0,
+        "mqtt_lease_seconds": 8.0, "mqtt_reconnect_min_seconds": .1,
+        "mqtt_reconnect_max_seconds": 2.0, "mqtt_session_expiry_seconds": 3600,
+        "mqtt_keepalive_seconds": 10, "endpoint": endpoint, "poll_interval_seconds": .2,
+        "timeout_seconds": 2, "reconnect_delay_seconds": .1, "reconnect_max_seconds": 2,
+        "sqlite_path": str(sqlite_path), "e2e_audit_enabled": True,
+        "e2e_live_manifest_path": str(manifest_path), "shutdown_status_path": str(status_path),
+        "shutdown_drain_timeout_seconds": 90, "shutdown_collector_timeout_seconds": 6,
+        "opcua_disconnect_timeout_seconds": 2, "flush_interval_seconds": .1,
+        "heartbeat_interval_seconds": 5, "metrics_interval_seconds": 10, "machines": machines}
+    config_path.write_text(json.dumps(config), encoding="utf-8"); config_path.chmod(0o600)
+    proc = None
+    peak_runtime_sessions = [0]
+    watcher_stop = threading.Event()
+
+    def watch_connections():
+        while not watcher_stop.is_set():
+            try:
+                with ctx["admin"].connect() as connection:
+                    count = int(connection.execute(text(
+                        "SELECT count(*) FROM pg_stat_activity WHERE usename=:role"),
+                        {"role": ctx["role"]}).scalar_one())
+                peak_runtime_sessions[0] = max(peak_runtime_sessions[0], count)
+            except Exception: pass
+            watcher_stop.wait(.1)
+
+    watcher = threading.Thread(target=watch_connections, daemon=True)
+    watcher.start()
+    inflight_samples = []
+    gateway_env = os.environ.copy()
+    gateway_env.update({"PYTHONPATH": str(ROOT), "APP_ENV": "cloud_test", "PYTHONUNBUFFERED": "1",
+        "GATEWAY_LOG_LEVEL": "INFO"})
+
+    def start_gateway(path=config_path, output_log=log_path):
+        return subprocess.Popen([sys.executable, str(ROOT / "gateway/core.py"), "--config", str(path)],
+            cwd=ROOT, env=gateway_env, stdin=subprocess.DEVNULL,
+            stdout=output_log.open("ab"), stderr=subprocess.STDOUT)
+
+    def query_db(ids):
+        from sqlalchemy import func
+        from backend.app.models import Telemetry, TelemetryIngestionReceipt
+        if not ids: return set(), set(), {}
+        with ctx["AdminSession"]() as db:
+            telemetry = set(db.scalars(select(Telemetry.message_id).where(Telemetry.message_id.in_(ids))).all())
+            receipts = set(db.scalars(select(TelemetryIngestionReceipt.message_id).where(
+                TelemetryIngestionReceipt.message_id.in_(ids))).all())
+            rows = db.execute(select(Telemetry.message_id, func.count()).where(
+                Telemetry.message_id.in_(ids)).group_by(Telemetry.message_id)).all()
+        return telemetry, receipts, {mid: int(count) for mid, count in rows}
+
+    def target_persistence_counts(message_id):
+        from sqlalchemy import func
+        from backend.app.models import Telemetry, TelemetryIngestionReceipt
+        with ctx["AdminSession"]() as db:
+            telemetry_count = db.scalar(select(func.count()).select_from(Telemetry).where(
+                Telemetry.message_id == message_id))
+            receipt_count = db.scalar(select(func.count()).select_from(TelemetryIngestionReceipt).where(
+                TelemetryIngestionReceipt.message_id == message_id))
+        return int(telemetry_count or 0), int(receipt_count or 0)
+
+    def read_source_ids():
+        if not manifest_path.is_file(): return set()
+        out = set()
+        for line in manifest_path.read_text().splitlines():
+            try: out.add(json.loads(line)["message_id"])
+            except (ValueError, KeyError, TypeError): continue
+        return out
+
+    def event_count(event, message_id=None):
+        return sum(1 for row in _mqtt_audit_rows(sqlite_path)
+                   if row[0] == event and (message_id is None or row[1] == message_id))
+
+    try:
+        current_stage = "mqtt_duplicate_idempotency_regression"
+        duplicate_idempotency_report = _assert_concurrent_duplicate_ingestion_is_idempotent(ctx)
+        scenario_status["mqtt_duplicate_idempotency_regression"] = "passed"
+        current_stage = "mqtt_consumer_subscribe"
+        assert consumer.connected.wait(10), (
+            "MQTT ingestion consumer failed to subscribe over verified TLS: "
+            f"network={consumer.network.last_error_category}, connect_reason={consumer._connect_reason_code}, "
+            f"subscribe_reasons={consumer._subscribe_reason_codes}, "
+            f"subscribe_error={consumer._subscribe_error_category}, metrics={consumer.metrics}"
+        )
+        scenario_status["mqtt_consumer_subscribe"] = "passed"
+        connection_checkpoint("before_mqtt_gateway_start")
+        current_stage = "mqtt_initial_delivery"
+        proc = start_gateway()
+        assert _wait_until(lambda: len(read_source_ids()) >= 18, 25), "actual Gateway did not collect OPC UA samples"
+        assert _wait_until(lambda: len(_mqtt_queue_state(sqlite_path)["audit"]["acknowledged_ids"]) >= 12, 25), \
+            "normal MQTT telemetry was not database-committed and application-ACKed"
+        scenario_status["mqtt_initial_delivery"] = "passed"
+        connection_checkpoint("after_initial_mqtt_delivery")
+
+        current_stage = "mqtt_steady_state"
+        mqtt_steady_start = time.monotonic()
+        mqtt_steady_rss, mqtt_steady_cpu, mqtt_steady_inflight = _window_resource_samples(
+            proc.pid, mqtt_steady_start, 20.0, sqlite_path)
+        mqtt_steady_end = time.monotonic()
+        inflight_samples.extend(mqtt_steady_inflight)
+        # Drain and restart the same Gateway file so the first post-restart message is
+        # deterministically held at the API pre-commit hook.
+        steady_drain_start = time.monotonic()
+        steady_deadline = steady_drain_start + 60.0
+        steady_queue_drained = False
+        while True:
+            try:
+                sample = _mqtt_readonly_diagnostic_snapshot(sqlite_path)
+                if sample is not None:
+                    audit = sample["audit"]
+                    queue_metrics = sample["metrics"]
+                    with consumer._metrics_lock:
+                        consumer_metrics = dict(consumer.metrics)
+                    mqtt_steady_state_progress.append({
+                        "elapsed_seconds": round(time.monotonic() - steady_drain_start, 3),
+                        "queue": {key: queue_metrics.get(key) for key in (
+                            "pending", "live_pending", "history_pending", "blocked_pending", "in_flight",
+                            "live_claimable", "all_claimable", "retry_deferred", "live_leased",
+                            "active_lease_owner_count", "max_remaining_lease_seconds", "error_queue")},
+                        "gateway_events": {name: audit.get(name, {}).get("events", 0) for name in (
+                            "mqtt_publish_started", "mqtt_broker_puback", "mqtt_application_ack_received",
+                            "sqlite_ack_commit_complete", "retry")},
+                        "gateway_event_unique_ids": {name: audit.get(name, {}).get("unique_ids", 0) for name in (
+                            "mqtt_publish_started", "mqtt_broker_puback", "mqtt_application_ack_received",
+                            "sqlite_ack_commit_complete", "retry")},
+                        "consumer": {key: int(consumer_metrics.get(key, 0)) for key in (
+                            "received", "accepted", "duplicates", "rejected", "queue_full", "ack_published",
+                            "ack_publish_error")},
+                        "consumer_connected": consumer.connected.is_set(),
+                        "consumer_queue_size": consumer._queue.qsize(),
+                        "consumer_unfinished_tasks": consumer._queue.unfinished_tasks})
+                    steady_queue_drained = (queue_metrics["pending"] == 0 and queue_metrics["in_flight"] == 0)
+            except Exception as progress_exc:
+                mqtt_steady_state_progress.append({"elapsed_seconds": round(
+                    time.monotonic() - steady_drain_start, 3),
+                    "observer_error_class": type(progress_exc).__name__})
+            if steady_queue_drained or time.monotonic() >= steady_deadline:
+                break
+            time.sleep(min(1.0, max(0.0, steady_deadline - time.monotonic())))
+        if not steady_queue_drained:
+            current_stage = "mqtt_steady_state_drain"
+            current_state = _mqtt_queue_state(sqlite_path)
+            audit_rows = _mqtt_audit_rows(sqlite_path)
+            watched_events = ("mqtt_publish_started", "mqtt_broker_puback",
+                "mqtt_application_ack_received", "sqlite_ack_commit_complete", "retry")
+            event_counts = {name: sum(1 for row in audit_rows if row[0] == name)
+                for name in watched_events}
+            raise AssertionError("MQTT steady-state outbox did not drain before fault injection within 60 seconds: "
+                f"queue={current_state['metrics']}, consumer={consumer.metrics}, "
+                f"acked={len(current_state['audit']['acknowledged_ids'])}, "
+                f"retries={current_state['audit']['retry_count']}, gateway_events={event_counts}, "
+                f"progress_samples={mqtt_steady_state_progress[-12:]}")
+        scenario_status["mqtt_steady_state"] = "passed"
+        connection_checkpoint("after_mqtt_steady_state_drain")
+        current_stage = "mqtt_graceful_first_shutdown"
+        proc.terminate()
+        try:
+            proc.wait(timeout=105)
+        except subprocess.TimeoutExpired as exc:
+            shutdown_state = json.loads(status_path.read_text()) if status_path.exists() else None
+            raise AssertionError(f"Gateway graceful shutdown exceeded its 90-second drain budget: {shutdown_state}") from exc
+        proc = None
+        _arm_control_fault(control, control_lock, "persist")
+        proc = start_gateway()
+        # D: broker PUBACK succeeds while the API consumer is deliberately paused before DB commit.
+        assert control["persist_entered"].wait(10), (
+            "MQTT message did not reach the real ingestion consumer: "
+            f"consumer_metrics={consumer.metrics}, queue={_mqtt_queue_state(sqlite_path)['metrics']}"
+        )
+        d_id = control["persist_target"]
+        assert _wait_until(lambda: event_count("mqtt_broker_puback", d_id) > 0, 5)
+        d_state = _mqtt_queue_state(sqlite_path)
+        inflight_samples.append(d_state["metrics"]["in_flight"])
+        d_puback_without_commit_pending = d_id in d_state["ids"]
+        assert d_puback_without_commit_pending
+        assert _wait_until(lambda: event_count("mqtt_publish_started", d_id) >= 2
+            and _control_fault_hold_count(control, control_lock, "persist") >= 2, 12), \
+            "pre-commit target did not remain held across same-ID retransmission"
+        d_rows, d_receipts, _ = query_db({d_id})
+        assert not d_rows and not d_receipts
+        assert d_id in _mqtt_queue_state(sqlite_path)["ids"]
+        assert event_count("valid_ack_received", d_id) == 0
+        from mqtt_protocol import make_application_ack
+        forged_ack = make_application_ack(secret="attacker-key-that-is-not-the-gateway-secret",
+            identity=identity, message_id=d_id, batch_id=control["persist_batch_target"], duplicate=False)
+        forged_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="phase251-forged-ack-probe",
+                                    protocol=mqtt.MQTTv5)
+        forged_client.username_pw_set(consumer_user, consumer_password)
+        forged_client.tls_set(ca_certs=ca_file); forged_client.tls_insecure_set(False)
+        forged_connected = threading.Event()
+        forged_client.on_connect = lambda _c, _u, _f, reason, _p: forged_connected.set() if reason == 0 else None
+        forged_client.connect(host, port, keepalive=10, clean_start=True); forged_client.loop_start()
+        assert forged_connected.wait(5)
+        forged_info = forged_client.publish(topic_for(*identity,"ingestion-ack"),
+            json.dumps(forged_ack), qos=1, retain=False)
+        forged_info.wait_for_publish(timeout=5)
+        forged_client.loop_stop(); forged_client.disconnect()
+        d_forged_ack_left_pending = d_id in _mqtt_queue_state(sqlite_path)["ids"]
+        assert d_forged_ack_left_pending
+        _release_control_fault(control, control_lock, "persist")
+        assert _wait_until(lambda: d_id not in _mqtt_queue_state(sqlite_path)["ids"], 12)
+        d_rows, d_receipts, d_counts = query_db({d_id})
+        assert d_rows == d_receipts == {d_id} and d_counts[d_id] == 1
+        assert target_persistence_counts(d_id) == (1, 1)
+        assert event_count("valid_ack_received", d_id) >= 1
+        assert event_count("sqlite_ack_commit_complete", d_id) >= 1
+
+        # E: DB commit succeeds, but its application ACK is withheld. Gateway must retry the same ID.
+        _arm_control_fault(control, control_lock, "ack")
+        assert control["ack_entered"].wait(10), "post-commit application ACK hold was not reached"
+        e_id = control["ack_target"]
+        e_rows, e_receipts, e_counts = query_db({e_id})
+        assert e_rows == e_receipts == {e_id} and e_counts[e_id] == 1
+        e_state = _mqtt_queue_state(sqlite_path)
+        inflight_samples.append(e_state["metrics"]["in_flight"])
+        e_commit_without_app_ack_pending = e_id in e_state["ids"]
+        assert e_commit_without_app_ack_pending
+        # The ACK hook intentionally blocks the single consumer worker. The retry is
+        # proven at the Gateway publish boundary; requiring the hook to run twice before
+        # release would deadlock behind that same held worker.
+        assert _wait_until(lambda: event_count("mqtt_publish_started", e_id) >= 2, 12), \
+            "Gateway did not republish the same target ID while its application ACK was withheld"
+        assert _control_fault_hold_count(control, control_lock, "ack") >= 1
+        assert e_id in _mqtt_queue_state(sqlite_path)["ids"]
+        assert event_count("valid_ack_received", e_id) == 0
+        assert event_count("sqlite_ack_commit_complete", e_id) == 0
+        e_rows, e_receipts, e_counts = query_db({e_id})
+        assert e_rows == e_receipts == {e_id} and e_counts[e_id] == 1
+        assert target_persistence_counts(e_id) == (1, 1)
+        _release_control_fault(control, control_lock, "ack")
+        assert _wait_until(lambda: e_id not in _mqtt_queue_state(sqlite_path)["ids"], 18)
+        e_rows, e_receipts, e_counts = query_db({e_id})
+        assert e_rows == e_receipts == {e_id} and e_counts[e_id] == 1
+        assert target_persistence_counts(e_id) == (1, 1)
+        assert event_count("valid_ack_received", e_id) >= 1
+        assert event_count("sqlite_ack_commit_complete", e_id) >= 1
+
+        scenario_status["mqtt_delayed_ack_contract"] = "passed"
+        current_stage = "mqtt_120s_outage"
+        # B/C/G: stop the actual TLS broker for 120s; sampling/SQLite continue; kill the Gateway,
+        # restore the broker, and restart a new Gateway process on the exact same SQLite file.
+        docker_name = os.environ["ERPSON_MQTT_TEST_CONTAINER"]
+        before_outage = read_source_ids()
+        subprocess.run(["docker", "stop", docker_name], check=True, capture_output=True, text=True)
+        outage_start = time.monotonic()
+        outage_deadline = outage_start + 120.0
+        proc_samples = []
+        cpu_samples = []
+        pending_samples = []
+        last_proc, last_at = _proc_resource_sample(proc.pid), time.monotonic()
+        if last_proc: proc_samples.append(last_proc["rss_bytes"])
+        while time.monotonic() < outage_deadline:
+            current = _proc_resource_sample(proc.pid)
+            now = time.monotonic()
+            if current:
+                proc_samples.append(current["rss_bytes"])
+                if last_proc:
+                    elapsed = max(.001, now-last_at)
+                    proc_samples_cpu = (current["cpu_seconds"]-last_proc["cpu_seconds"])/elapsed*100
+                    if proc_samples_cpu >= 0: cpu_samples.append(proc_samples_cpu)
+                last_proc, last_at = current, now
+            try:
+                outage_metrics = _mqtt_queue_state(sqlite_path)["metrics"]
+                inflight_samples.append(outage_metrics["in_flight"])
+                pending_samples.append(outage_metrics["pending"])
+            except Exception: pass
+            time.sleep(min(.75, max(.01, outage_deadline-time.monotonic())))
+        outage_seconds = time.monotonic()-outage_start
+        outage_end = outage_start + outage_seconds
+        offline_sources = read_source_ids()-before_outage
+        offline_state = _mqtt_queue_state(sqlite_path)
+        offline_ids = set(offline_state["ids"])
+        assert outage_seconds >= 119
+        assert len(offline_sources) >= 100, f"sampling stopped during broker outage: {len(offline_sources)}"
+        assert offline_ids and offline_sources.intersection(offline_ids)
+        assert offline_state["metrics"]["pending"] > 0
+        assert proc.poll() is None
+        scenario_status["mqtt_120s_outage"] = "passed"
+        connection_checkpoint("after_120s_broker_outage_before_gateway_kill")
+        proc.kill(); proc.wait(timeout=10); proc = None
+        # Abrupt process death must leave queued and formerly leased records intact in WAL/FULL SQLite.
+        crashed_state = _mqtt_queue_state(sqlite_path)
+        assert offline_ids <= crashed_state["ids"]
+        with closing(sqlite3.connect(sqlite_path)) as integrity_db:
+            integrity = integrity_db.execute("PRAGMA quick_check").fetchone()[0]
+        assert integrity == "ok"
+        # Erase only the disposable broker's persisted sessions while it is stopped. This proves
+        # SQLite, not broker session state, is the source of truth after restart.
+        broker_data = Path(os.environ["MQTT_DATA_DIR"])
+        for persistence_file in broker_data.glob("mosquitto.db*"):
+            persistence_file.unlink()
+        subprocess.run(["docker", "start", docker_name], check=True, capture_output=True, text=True)
+        assert _wait_until(lambda: consumer.connected.is_set(), 20), "consumer did not reconnect after broker restart"
+        current_stage = "mqtt_offline_backlog_recovery"
+        scenario_status["mqtt_broker_session_loss_reconnected"] = "passed"
+        connection_checkpoint("before_same_file_gateway_restart")
+        mqtt_restart_log_offset = log_path.stat().st_size if log_path.is_file() else 0
+        restart_started = time.monotonic()
+        proc = start_gateway()
+        # Read only the witness IDs at a low cadence; full queue/audit snapshots here repeatedly
+        # scan every SQLite row and can become an artificial bottleneck during recovery.
+        recovered = _wait_until(lambda: offline_ids <= _mqtt_acknowledged_ids(sqlite_path, offline_ids),
+                                180, interval=1.0)
+        if not recovered:
+            acked_offline = _mqtt_acknowledged_ids(sqlite_path, offline_ids)
+            current_state = _mqtt_queue_state(sqlite_path)
+            raise AssertionError("SQLite source-of-truth backlog was not recovered after broker and Gateway restart: "
+                f"offline={len(offline_ids)}, acked={len(acked_offline)}, "
+                f"queue={current_state['metrics']}, consumer={consumer.metrics}, "
+                f"connected={consumer.connected.is_set()}, gateway_exit={proc.poll()}")
+        mqtt_restart_summary = _gateway_log_summary(log_path, mqtt_restart_log_offset)
+        restart_metric_samples = mqtt_restart_summary["categories"].get("gateway_metrics", [])
+        sender_progress_samples = []
+        for metric_sample in restart_metric_samples:
+            scheduler_sample = metric_sample.get("mqtt_scheduler", {})
+            lifecycle_sample = scheduler_sample.get("sender_lifecycle", {})
+            tasks = scheduler_sample.get("sender_tasks", [])
+            if (lifecycle_sample.get("healthy") is True
+                    and any(task.get("name") == "mqtt-sender" and not task.get("done")
+                        for task in tasks)
+                    and int(scheduler_sample.get("send_calls") or 0) > 0):
+                sender_progress_samples.append({"send_calls": scheduler_sample["send_calls"],
+                    "successful_send_calls": lifecycle_sample.get("successful_send_calls"),
+                    "acknowledged_messages": scheduler_sample.get("acknowledged_messages"),
+                    "publish_errors": metric_sample.get("mqtt_delivery", {}).get("publish_error")})
+        if sender_progress_samples:
+            mqtt_sender_recovery_evidence = sender_progress_samples[-1]
+        else:
+            restart_log_text = log_path.read_bytes()[mqtt_restart_log_offset:].decode("utf-8", errors="replace")
+            ack_commit_counts = [int(value) for value in re.findall(
+                r"mqtt_application_ack_committed count=([0-9]+)", restart_log_text)]
+            assert ack_commit_counts and proc.poll() is None, {
+                "restart_gateway_log_summary": mqtt_restart_summary,
+                "gateway_exit": proc.poll(), "ack_commit_log_count": len(ack_commit_counts)}
+            mqtt_sender_recovery_evidence = {"source": "mqtt_application_ack_committed",
+                "committed_ack_messages": sum(ack_commit_counts), "gateway_process_alive": True,
+                "publish_errors": None}
+        backlog_recovery_seconds = time.monotonic()-restart_started
+        scenario_status["mqtt_offline_backlog_recovery"] = "passed"
+        connection_checkpoint("after_offline_backlog_recovery")
+        assert _wait_until(lambda: len(read_source_ids()) > len(before_outage)+len(offline_sources), 15), (
+            "OPC UA polling did not resume after Gateway restart")
+
+        # Stop the source before F so no new snapshot can overtake the deliberate ordering test.
+        # The post-outage outbox can be larger than the bounded recovery witness; allow the
+        # configured 90-second final drain rather than conflating recovery with shutdown timeout.
+        proc.terminate(); proc.wait(timeout=105); proc = None
+        graceful_status = json.loads(status_path.read_text())
+        assert graceful_status.get("drain_timed_out") is False, graceful_status
+        final_gateway_queue = _mqtt_queue_state(sqlite_path)
+        assert final_gateway_queue["metrics"]["pending"] == 0
+        scenario_status["mqtt_graceful_shutdown_and_zero_queue"] = "passed"
+        connection_checkpoint("after_mqtt_gateway_shutdown_before_http_comparator")
+        current_stage = "mqtt_consumer_settlement_before_http"
+        assert consumer._queue.unfinished_tasks == 0, {
+            "unfinished_consumer_tasks": consumer._queue.unfinished_tasks,
+            "consumer_metrics": consumer.metrics}
+        assert not control["pause_persist"] and not control["pause_ack"]
+        assert control["persist_release"].is_set() and control["ack_release"].is_set()
+        assert consumer.connected.is_set(), "MQTT ingestion consumer is disconnected before HTTP switch"
+        assert _wait_until(lambda: _mqtt_outgoing_qos1_count(consumer.client) == 0, 10), {
+            "consumer_outgoing_qos1_pending": _mqtt_outgoing_qos1_count(consumer.client),
+            "consumer_metrics": consumer.metrics}
+        pre_http_connections = connection_checkpoint("before_http_comparator")
+        assert pre_http_connections["pool_checked_out"] == 0
+        assert pre_http_connections["role_sessions"]["session_count"] <= 3, pre_http_connections
+        scenario_status["mqtt_consumer_settlement_before_http"] = "passed"
+        reset_fault_state(ctx["state"])
+        assert not control["pause_persist"] and not control["pause_ack"]
+        assert control["persist_release"].is_set() and control["ack_release"].is_set()
+        mqtt_final_state = _mqtt_queue_state(sqlite_path)
+        mqtt_gateway_summary = _gateway_log_summary(log_path)
+        mqtt_summary = _mqtt_summary_before_http(mqtt_final_state, mqtt_gateway_summary,
+            consumer_metrics=dict(consumer.metrics), consumer_queue_size=consumer._queue.qsize(),
+            consumer_unfinished_tasks=consumer._queue.unfinished_tasks,
+            consumer_connected=consumer.connected.is_set())
+        print("::notice title=Phase 2.5.1 MQTT summary before HTTP::" +
+            json.dumps(mqtt_summary, sort_keys=True, separators=(",", ":")))
+        try:
+            http_api_readiness = verify_fixture_readiness(ctx, timeout=1.0)
+        except ApiFixtureLifecycleError as readiness_exc:
+            scenario_status["http_api_readiness"] = "failed"
+            readiness_failure = {"schema_version": 1, "tested_commit": os.getenv("GITHUB_SHA"),
+                "scenario_reached": "http_api_readiness", "scenario_status": dict(scenario_status),
+                "primary_failure": "http_api_readiness_failed", "failure_stage": readiness_exc.stage,
+                "transport_exception_class": readiness_exc.transport_exception_class,
+                "http_response_status_counts": {}, "mqtt_summary": mqtt_summary,
+                "runtime_connection_ownership": pre_http_connections}
+            _try_write_phase251_diagnostics(readiness_failure)
+            raise AssertionError("HTTP API readiness failed before comparator startup; "
+                f"stage={readiness_exc.stage}, transport_exception_class="
+                f"{readiness_exc.transport_exception_class}") from None
+        scenario_status["http_api_readiness"] = "passed"
+        ctx["http_api_readiness"] = http_api_readiness
+        phase251_diagnostic = {"http_api_readiness": http_api_readiness, "mqtt_summary": mqtt_summary}
+
+        # Equivalent 20-second backlog-free HTTP comparator: same simulator, machines, sample rate,
+        # API/PostgreSQL role, Gateway binary, SQLite audit and stop/drain contract.
+        http_sqlite_path = tmp_path / "phase251-http-gateway.sqlite3"
+        http_manifest_path = tmp_path / "phase251-http-source-manifest.jsonl"
+        http_status_path = tmp_path / "phase251-http-shutdown.json"
+        http_config_path = tmp_path / "gateway-http.json"
+        http_config = dict(config)
+        http_config.update({"transport":"http", "backend_url":ctx["api_url"],
+            "sqlite_path":str(http_sqlite_path), "e2e_live_manifest_path":str(http_manifest_path),
+            "shutdown_status_path":str(http_status_path), "batch_size":100, "max_concurrency":2,
+            "live_flush_interval_seconds":.1})
+        http_config_path.write_text(json.dumps(http_config), encoding="utf-8")
+        http_config_path.chmod(0o600)
+        gateway_env["GATEWAY_TOKEN"] = ctx["token"]
+        connection_checkpoint("immediately_before_http_gateway_start")
+        current_stage = "http_comparator_startup"
+        scenario_status["http_comparator_startup"] = "started"
+        http_request_start_index = len(ctx["state"].request_starts)
+        http_response_start_index = len(ctx["state"].response_summaries)
+        http_comparator_started = time.monotonic()
+        proc = start_gateway(http_config_path, http_log_path)
+        def http_source_ids():
+            if not http_manifest_path.is_file(): return set()
+            result=set()
+            for line in http_manifest_path.read_text().splitlines():
+                try: result.add(json.loads(line)["message_id"])
+                except (ValueError, KeyError, TypeError): continue
+            return result
+        current_stage = "http_comparator_source_sampling"
+        http_sources_ready = _wait_until(lambda: len(http_source_ids()) >= 18, 25)
+        if not http_sources_ready:
+            phase251_diagnostic = _safe_http_comparator_diagnostic(ctx=ctx, sqlite_path=http_sqlite_path,
+                manifest_path=http_manifest_path, gateway_log_path=http_log_path, gateway_config=http_config,
+                gateway_env=gateway_env, process=proc, consumer=consumer, api_state=ctx["state"],
+                request_start_index=http_request_start_index, response_start_index=http_response_start_index,
+                started_at=http_comparator_started, scenario_status=scenario_status,
+                connection_checkpoint=connection_checkpoint, failure_stage=current_stage,
+                failure_reason="http_source_sampling_below_18_source_ids_within_25s")
+            _try_write_phase251_diagnostics(phase251_diagnostic)
+            raise AssertionError("HTTP comparator failed to sample at least 18 OPC UA source IDs")
+        scenario_status["http_comparator_source_sampling"] = "passed"
+        scenario_status["http_comparator_startup"] = "passed"
+        current_stage = "http_comparator_healthy_delivery"
+        http_initial_ack_count = _wait_until(
+            lambda: len(_mqtt_acknowledged_ids(http_sqlite_path, http_source_ids())) >= 12, 25)
+        if not http_initial_ack_count:
+            phase251_diagnostic = _safe_http_comparator_diagnostic(ctx=ctx, sqlite_path=http_sqlite_path,
+                manifest_path=http_manifest_path, gateway_log_path=http_log_path, gateway_config=http_config,
+                gateway_env=gateway_env, process=proc, consumer=consumer, api_state=ctx["state"],
+                request_start_index=http_request_start_index, response_start_index=http_response_start_index,
+                started_at=http_comparator_started, scenario_status=scenario_status,
+                connection_checkpoint=connection_checkpoint, failure_stage=current_stage,
+                failure_reason="http_acknowledgements_below_12_source_ids_within_25s")
+            _try_write_phase251_diagnostics(phase251_diagnostic)
+            raise AssertionError("HTTP comparator failed to reach healthy backlog-free commits")
+        scenario_status["http_comparator_healthy_delivery"] = "passed"
+        connection_checkpoint("after_http_comparator_initial_delivery")
+        http_steady_start=time.monotonic()
+        http_steady_rss,http_steady_cpu,http_steady_inflight=_window_resource_samples(
+            proc.pid,http_steady_start,20.0,http_sqlite_path)
+        http_steady_end=time.monotonic()
+        http_requests=sum(1 for path,stamp in ctx["state"].request_starts
+                          if path=="/api/telemetry/ingest/batch" and http_steady_start<=stamp<=http_steady_end)
+        proc.terminate(); proc.wait(timeout=30); proc=None
+        http_shutdown=json.loads(http_status_path.read_text())
+        http_final_queue=_mqtt_queue_state(http_sqlite_path)
+        assert http_final_queue["metrics"]["pending"] == http_final_queue["metrics"]["in_flight"] == 0
+        assert http_shutdown.get("drain_timed_out") is False
+        scenario_status["http_comparator_graceful_shutdown"] = "passed"
+        connection_checkpoint("after_http_comparator_shutdown")
+        http_ids=http_source_ids()
+        http_telemetry,http_receipts,http_counts=query_db(http_ids)
+        assert http_ids == http_telemetry == http_receipts and all(v==1 for v in http_counts.values())
+        http_event_rows=_mqtt_audit_rows(http_sqlite_path)
+        http_latency=_window_latency_summary(http_event_rows,http_steady_start,http_steady_end,{"acknowledged","duplicate_ack"})
+        assert http_latency["count"] > 0 and http_requests > 0
+
+        # F: replay the same ID twice, then publish newer and older timestamps for one machine.
+        current_stage = "mqtt_duplicate_latest_snapshot"
+        publisher = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="phase251-test-publisher", protocol=mqtt.MQTTv5)
+        publisher.username_pw_set(user, password)
+        publisher.tls_set(ca_certs=ca_file); publisher.tls_insecure_set(False)
+        connected = threading.Event(); connect_result = []; disconnect_result = []
+        publisher.on_connect = lambda _c, _u, _f, reason, _p: (connect_result.append(int(getattr(reason, "value", reason))), connected.set())
+        publisher.on_disconnect = lambda _c, _u, _flags, reason, _p: disconnect_result.append(
+            int(getattr(reason, "value", reason)))
+        publisher.connect(host, port, keepalive=10, clean_start=True)
+        publisher.loop_start()
+        assert connected.wait(5) and connect_result[-1] == 0
+        duplicate_id = str(uuid4()); batch_a, batch_b = str(uuid4()), str(uuid4())
+        now_utc = datetime.now(timezone.utc)
+        def envelope(mid, batch_id, timestamp, value):
+            payload = {"schema_version":1,"message_id":mid,"tenant_id":identity[0],"factory_id":identity[1],
+                "gateway_id":identity[2],"machine_id":MACHINES[0],"timestamp":timestamp.isoformat(),
+                "source":"simulation","quality":"GOOD","values":{"temperature_actual":value}}
+            return {"schema_version":1,"batch_id":batch_id,"message_id":mid,"telemetry":payload}
+        def publish_envelope(body):
+            for attempt in range(2):
+                if not _wait_until(publisher.is_connected, 5):
+                    raise AssertionError("MQTT acceptance publisher disconnected; "
+                        f"connect_reason={connect_result[-1] if connect_result else None}, "
+                        f"disconnect_reason_codes={disconnect_result[-5:]}")
+                try:
+                    info=publisher.publish(topic_for(*identity,"telemetry"),json.dumps(body),qos=1,retain=False)
+                    info.wait_for_publish(timeout=5)
+                    if info.is_published():
+                        return
+                except RuntimeError:
+                    # Retry only the same stable message identity after the client reconnects;
+                    # final DB and ACK reconciliation remains mandatory and unchanged.
+                    if attempt == 0 and _wait_until(publisher.is_connected, 5):
+                        continue
+                    raise AssertionError("MQTT acceptance publisher lost connection during publish; "
+                        f"connect_reason={connect_result[-1] if connect_result else None}, "
+                        f"disconnect_reason_codes={disconnect_result[-5:]}") from None
+            raise AssertionError("MQTT acceptance publisher did not complete QoS-1 delivery")
+        rejects_before=consumer.metrics["rejected"]
+        wrong_identity=envelope(str(uuid4()),str(uuid4()),now_utc,702.0)
+        wrong_identity["telemetry"]["tenant_id"]="other-tenant"
+        publish_envelope(wrong_identity)
+        payload_identity_mismatch_rejected=_wait_until(
+            lambda: consumer.metrics["rejected"] > rejects_before, 5)
+        assert payload_identity_mismatch_rejected
+        duplicate_body=envelope(duplicate_id,batch_a,now_utc,711.0)
+        publish_envelope(duplicate_body)
+        publish_envelope({**duplicate_body,"batch_id":batch_b})
+        older_id,newer_id=str(uuid4()),str(uuid4())
+        publish_envelope(envelope(newer_id,str(uuid4()),now_utc+timedelta(seconds=10),733.0))
+        publish_envelope(envelope(older_id,str(uuid4()),now_utc-timedelta(seconds=10),699.0))
+        publisher.loop_stop(); publisher.disconnect()
+        assert _wait_until(lambda: len(query_db({duplicate_id,older_id,newer_id})[0]) == 3, 10)
+        dup_rows, dup_receipts, dup_counts=query_db({duplicate_id,older_id,newer_id})
+        assert dup_rows == dup_receipts == {duplicate_id,older_id,newer_id}
+        assert dup_counts[duplicate_id] == dup_counts[older_id] == dup_counts[newer_id] == 1
+        with ctx["AdminSession"]() as db:
+            snapshot=db.get(MachineLatestValue,(identity[0],MACHINES[0]))
+        assert snapshot and str(snapshot.message_id) == newer_id
+
+        # H: real Mosquitto ACLs reject cross-scope writes and retained telemetry; certificate and
+        # password failures are tested against this same broker, not an in-memory fake.
+        current_stage = "mqtt_security_acl_probes"
+        acl_results = _mqtt_acl_security_probe(host, port, ca_file, user, password,
+        consumer_user, consumer_password, tmp_path)
+        acl_acceptance_keys = ("cross_tenant_publish_denied", "cross_tenant_subscribe_denied",
+            "retained_publish_denied", "retained_ack_publish_denied", "invalid_credentials_rejected",
+            "invalid_tls_ca_rejected", "gateway_ack_publish_denied")
+        security_acl_passed = all(acl_results.get(key) is True for key in acl_acceptance_keys)
+        def retained_probe_evidence(prefix, reason_prefix=None):
+            reason_prefix = reason_prefix or prefix
+            puback = acl_results.get(f"{reason_prefix}_reason_codes", [])
+            disconnect = acl_results.get(f"{reason_prefix}_disconnect_reason_codes", [])
+            suback = acl_results.get(f"{prefix}_verification_suback_codes", [])
+            deliveries = acl_results.get(f"{prefix}_retained_deliveries", [])
+            return {
+                "client_accepted": acl_results.get(f"{prefix}_client_accepted"),
+                "puback_codes": puback[:3],
+                "disconnect_codes": sorted(set(disconnect)),
+                "verification_suback_codes": suback[:3],
+                "retained_delivery_count": len(deliveries),
+                "no_retained_copy": acl_results.get(f"{prefix}_no_retained_copy"),
+            }
+        if not security_acl_passed:
+            print("::notice title=Phase 2.5.1 retained telemetry ACL evidence::" + json.dumps(
+                {"accepted": acl_results.get("retained_publish_client_accepted"),
+                 "denied": acl_results.get("retained_publish_denied"),
+                 "puback": acl_results.get("retained_publish_reason_codes"),
+                 "disconnect": sorted(set(acl_results.get("retained_publish_disconnect_reason_codes", []))),
+                 "suback": acl_results.get("retained_publish_verification_suback_codes"),
+                 "retained_delivery_count": len(acl_results.get("retained_publish_retained_deliveries", [])),
+                 "no_retained_copy": acl_results.get("retained_publish_no_retained_copy")}, sort_keys=True))
+            print("::notice title=Phase 2.5.1 retained ACK ACL evidence::" + json.dumps(
+                {"accepted": acl_results.get("retained_ack_client_accepted"),
+                 "denied": acl_results.get("retained_ack_publish_denied"),
+                 "puback": acl_results.get("retained_ack_publish_reason_codes"),
+                 "disconnect": sorted(set(acl_results.get("retained_ack_publish_disconnect_reason_codes", []))),
+                 "suback": acl_results.get("retained_ack_verification_suback_codes"),
+                 "retained_delivery_count": len(acl_results.get("retained_ack_retained_deliveries", [])),
+                 "no_retained_copy": acl_results.get("retained_ack_no_retained_copy")}, sort_keys=True))
+        assert security_acl_passed, {
+            "failed_acl_checks": [key for key in acl_acceptance_keys
+                if acl_results.get(key) is not True],
+            "acl_reason_evidence": {
+                "cross_tenant_subscribe_reason_codes": acl_results.get("cross_tenant_subscribe_reason_codes"),
+                "cross_tenant_authorized_publish_acked": acl_results.get("cross_tenant_authorized_publish_acked"),
+                "retained_telemetry": retained_probe_evidence("retained_publish"),
+                "retained_ack": retained_probe_evidence("retained_ack", "retained_ack_publish"),
+            },
+        }
+        assert acl_results["cross_tenant_publish_denied"] is True
+        assert acl_results["cross_tenant_subscribe_denied"] is True
+        assert acl_results["retained_publish_denied"] is True
+        assert acl_results["retained_ack_publish_denied"] is True
+        assert acl_results["invalid_credentials_rejected"] is True
+        assert acl_results["invalid_tls_ca_rejected"] is True
+        assert acl_results["gateway_ack_publish_denied"] is True
+        assert consumer.metrics["rejected"] >= 1
+
+        # Final reconciliation uses the actual OPC UA manifest, SQLite audit/outbox, app ACKs and PG rows.
+        current_stage = "mqtt_final_reconciliation"
+        gateway_ids=set(final_gateway_queue["audit"]["generated_ids"])
+        source_ids=read_source_ids()
+        acked_ids=set(final_gateway_queue["audit"]["acknowledged_ids"])
+        telemetry_rows,receipt_rows,counts=query_db(gateway_ids)
+        event_rows=_mqtt_audit_rows(sqlite_path)
+        event_ids={row[0] for row in event_rows}
+        def valid_ack_preceded_deletion(message_id):
+            events=[row[0] for row in event_rows if row[1] == message_id]
+            return ("mqtt_application_ack_received" in events and "sqlite_ack_commit_complete" in events
+                    and events.index("mqtt_application_ack_received") < events.index("sqlite_ack_commit_complete"))
+        assert source_ids <= gateway_ids
+        assert gateway_ids <= acked_ids and gateway_ids == telemetry_rows == receipt_rows
+        source_times={}; ack_times={}; transport_ms=[]; app_ack_ms=[]
+        for event,mid,_recorded,mono,duration,_remote in event_rows:
+            if event=="source_read": source_times.setdefault(mid,mono)
+            if event=="mqtt_application_ack_received": ack_times.setdefault(mid,mono)
+            if event=="mqtt_broker_puback" and isinstance(duration,(int,float)): transport_ms.append(float(duration))
+            if event=="mqtt_application_ack_received":
+                # Source-to-application-ACK uses the Gateway's monotonic clock and avoids host clock assumptions.
+                pass
+        source_to_ack=[(ack_times[mid]-source_times[mid])/1_000_000 for mid in source_ids
+                       if mid in ack_times and mid in source_times and ack_times[mid]>=source_times[mid]]
+        latency_populations={"backlog_free_source_to_application_ack_ms":[],
+            "recovery_period_new_source_to_application_ack_ms":[],
+            "offline_origin_recovery_to_application_ack_ms":[],
+            "pre_outage_origin_recovery_to_application_ack_ms":[]}
+        for mid in source_ids:
+            if mid not in source_times or mid not in ack_times or ack_times[mid] < source_times[mid]: continue
+            source_seconds=source_times[mid]/1_000_000_000
+            ack_seconds=ack_times[mid]/1_000_000_000
+            value=(ack_times[mid]-source_times[mid])/1_000_000
+            if source_seconds < outage_start and ack_seconds < outage_start:
+                latency_populations["backlog_free_source_to_application_ack_ms"].append(value)
+            elif source_seconds < outage_start and ack_seconds >= outage_end:
+                latency_populations["pre_outage_origin_recovery_to_application_ack_ms"].append(value)
+            elif outage_start <= source_seconds <= outage_end:
+                latency_populations["offline_origin_recovery_to_application_ack_ms"].append(value)
+            elif source_seconds > outage_end:
+                latency_populations["recovery_period_new_source_to_application_ack_ms"].append(value)
+        latency_population_summaries={name:{"count":len(values),"p50":_percentile(values,.5),
+            "p95":_percentile(values,.95),"max":max(values,default=None)}
+            for name,values in latency_populations.items()}
+        source_machines={}
+        for line in manifest_path.read_text().splitlines():
+            try:
+                item=json.loads(line); source_machines[item["message_id"]]=item["machine_id"]
+            except (ValueError,KeyError,TypeError): continue
+        machine_samples={}
+        for mid,mono in source_times.items():
+            machine=source_machines.get(mid)
+            if machine: machine_samples.setdefault(machine,[]).append(mono)
+        sample_intervals_ms=[]
+        for observations in machine_samples.values():
+            ordered=sorted(observations)
+            sample_intervals_ms.extend((right-left)/1_000_000 for left,right in zip(ordered,ordered[1:]) if right>=left)
+        sampling_cadence={"configured_poll_interval_seconds":.2,"machine_count":len(machine_samples),
+            "sample_count":len(sample_intervals_ms)+len(machine_samples),
+            "inter_sample_interval_ms":_summary(sample_intervals_ms)}
+        proc_samples_final=[]
+        if proc_samples: proc_samples_final=proc_samples
+        cpu_values=cpu_samples
+        publish_events=sum(1 for row in event_rows if row[0]=="mqtt_publish_started")
+        elapsed_total=max(1.0,time.monotonic()-outage_start)
+        retry_count=sum(1 for row in event_rows if row[0]=="retry")
+        peak_sessions=peak_runtime_sessions[0]
+        mqtt_steady_latency=_window_latency_summary(event_rows,mqtt_steady_start,mqtt_steady_end,
+            {"mqtt_application_ack_received"})
+        mqtt_steady_duration=max(.001,mqtt_steady_end-mqtt_steady_start)
+        mqtt_steady_publishes=sum(1 for event,mid,_r,mono,_d,_remote in event_rows
+            if event=="mqtt_publish_started" and mqtt_steady_start*1e9<=mono<=mqtt_steady_end*1e9)
+        mqtt_steady_retries=sum(1 for event,mid,_r,mono,_d,_remote in event_rows
+            if event=="retry" and mqtt_steady_start*1e9<=mono<=mqtt_steady_end*1e9)
+        assert mqtt_steady_latency["count"] > 0 and mqtt_steady_publishes > 0
+        http_steady_duration=max(.001,http_steady_end-http_steady_start)
+        http_steady_retries=sum(1 for event,mid,_r,mono,_d,_remote in http_event_rows
+            if event=="retry" and http_steady_start*1e9<=mono<=http_steady_end*1e9)
+        comparison={"equivalent_workload":{"machine_count":len(MACHINES),"poll_interval_seconds":.2,
+            "steady_state_window_seconds":{"mqtt":round(mqtt_steady_duration,3),"http":round(http_steady_duration,3)},
+            "same_opcua_simulator":True,"same_api_postgresql_pool":True,
+            "same_gateway_build_and_sqlite_audit":True},
+            "mqtt":{"source_to_application_ack_ms":mqtt_steady_latency,
+                "publish_messages_per_second":round(mqtt_steady_publishes/mqtt_steady_duration,3),
+                "publish_message_count":mqtt_steady_publishes,"retry_events":mqtt_steady_retries,
+                "cpu_percent":_summary(mqtt_steady_cpu),"rss_bytes":_summary(mqtt_steady_rss),
+                "max_sqlite_inflight":max(mqtt_steady_inflight,default=None)},
+            "http":{"source_to_http_ack_ms":http_latency,
+                "http_requests_per_second":round(http_requests/http_steady_duration,3),
+                "http_request_count":http_requests,"retry_events":http_steady_retries,
+                "cpu_percent":_summary(http_steady_cpu),"rss_bytes":_summary(http_steady_rss),
+                "max_sqlite_inflight":max(http_steady_inflight,default=None)},
+            "conclusion":"descriptive equivalent steady-state measurements only; no transport speed winner asserted"}
+        report={"independent_source_count":len(source_ids),"durable_enqueue_count":len(gateway_ids),
+            "attempted_count":len({row[1] for row in event_rows if row[0]=="mqtt_publish_started"}),
+            "application_ack_count":len(acked_ids),"telemetry_count":len(telemetry_rows),
+            "receipt_count":len(receipt_rows),"missing_ids":len(gateway_ids-telemetry_rows),
+            "unknown_ids":len(telemetry_rows-gateway_ids),
+            "duplicate_telemetry_rows":sum(1 for count in counts.values() if count != 1),
+            "queue_pending_end":final_gateway_queue["metrics"]["pending"],
+            "queue_inflight_end":final_gateway_queue["metrics"]["in_flight"],
+            "sqlite_integrity":integrity,"outage_sampling_continued":len(offline_sources)>=100,
+            "broker_restart_reconnected":consumer.connected.is_set(),
+            "sender_operational_after_recoverable_failure":bool(mqtt_sender_recovery_evidence),
+            "sender_recovery_evidence":mqtt_sender_recovery_evidence,
+            "broker_session_loss_recovered":offline_ids <= acked_ids,
+            "same_file_gateway_restart_recovered":offline_ids <= acked_ids,
+            "puback_without_commit_kept_sqlite_pending":d_puback_without_commit_pending,
+            "commit_without_application_ack_kept_sqlite_pending":e_commit_without_app_ack_pending,
+            "same_id_retry_after_withheld_ack":event_count("mqtt_publish_started",e_id)>=2,
+            "delete_only_after_valid_application_ack":(d_puback_without_commit_pending
+                and e_commit_without_app_ack_pending and valid_ack_preceded_deletion(d_id)
+                and valid_ack_preceded_deletion(e_id)),
+            "duplicate_delivery_idempotent":dup_counts.get(duplicate_id)==1,
+            "out_of_order_kept_latest_snapshot":str(snapshot.message_id)==newer_id,
+            "security_acl_passed":security_acl_passed,
+            "payload_identity_mismatch_rejected":payload_identity_mismatch_rejected,
+            "invalid_credentials_rejected":acl_results["invalid_credentials_rejected"],
+            "invalid_tls_ca_rejected":acl_results["invalid_tls_ca_rejected"],
+            "retained_ack_publish_denied":acl_results["retained_ack_publish_denied"],
+            "concurrent_duplicate_ingestion_idempotency":duplicate_idempotency_report,
+            "forged_ack_rejected":d_forged_ack_left_pending,"graceful_shutdown":graceful_status.get("drain_timed_out") is False,
+            "connection_budget":{"role_limit":4,"api_pool_size":3,"max_overflow":0,
+                "reserved_connections":1,"planned_total_with_reserve":4,
+                "peak_runtime_sessions":peak_sessions,
+                "ownership_checkpoints":connection_checkpoints},
+            "outage_seconds":round(outage_seconds,3),
+            "offline_source_count":len(offline_sources),"offline_queue_peak":max(pending_samples,default=0),
+            "backlog_recovery_seconds":round(backlog_recovery_seconds,3),
+            "latency_populations_ms":latency_population_summaries,
+            "sampling_cadence":sampling_cadence,
+            "equivalent_steady_state_comparison":comparison,
+            "consumer_metrics":consumer.metrics,"acl_results":acl_results,
+            "measurements":{"source_to_application_ack_ms":{"count":len(source_to_ack),
+                "p50":_percentile(source_to_ack,.5),"p95":_percentile(source_to_ack,.95),
+                "max":max(source_to_ack,default=None)},
+                "mqtt_transport_latency_ms":{"count":len(transport_ms),"p50":_percentile(transport_ms,.5),
+                    "p95":_percentile(transport_ms,.95),"max":max(transport_ms,default=None)},
+                "gateway_cpu_percent":{"count":len(cpu_values),"p50":_percentile(cpu_values,.5),
+                    "p95":_percentile(cpu_values,.95),"max":max(cpu_values,default=None)},
+                "gateway_rss_bytes":{"count":len(proc_samples_final),"p50":_percentile(proc_samples_final,.5),
+                    "p95":_percentile(proc_samples_final,.95),"max":max(proc_samples_final,default=None)},
+                "publish_frequency_per_second":{"count":1,"p50":round(publish_events/elapsed_total,3),
+                    "p95":round(publish_events/elapsed_total,3),"max":round(publish_events/elapsed_total,3)},
+                "retry_count":{"count":1,"p50":retry_count,"p95":retry_count,"max":retry_count},
+                "max_inflight":{"count":len(inflight_samples),"p50":_percentile(inflight_samples,.5),
+                    "p95":_percentile(inflight_samples,.95),"max":max(inflight_samples,default=None)}}}
+        failures=evaluate_mqtt_acceptance(report)
+        phase251_report = report
+        scenario_status["mqtt_security_ordering_and_acceptance"] = "passed" if not failures else "failed_closed"
+        assert failures == [], {"failures":failures,"report":report}
+        print("::notice title=Phase 2.5.1 MQTT PostgreSQL E2E::"+json.dumps(report,sort_keys=True,separators=(",",":")))
+    except Exception as exc:
+        try:
+            if phase251_diagnostic is None:
+                if ("http_config" in locals() and "http_request_start_index" in locals()
+                        and http_sqlite_path.is_file()):
+                    phase251_diagnostic = _safe_http_comparator_diagnostic(ctx=ctx,
+                        sqlite_path=http_sqlite_path, manifest_path=http_manifest_path,
+                        gateway_log_path=http_log_path, gateway_config=http_config, gateway_env=gateway_env,
+                        process=proc, consumer=consumer, api_state=ctx["state"],
+                        request_start_index=http_request_start_index, response_start_index=http_response_start_index,
+                        started_at=http_comparator_started, scenario_status=scenario_status,
+                        connection_checkpoint=connection_checkpoint, failure_stage=current_stage,
+                        failure_reason=f"{current_stage}_{type(exc).__name__}")
+                else:
+                    queue_path = sqlite_path if sqlite_path.is_file() else None
+                    queue_state = _mqtt_readonly_diagnostic_snapshot(queue_path) if queue_path else None
+                    audit_counts = (queue_state or {}).get("audit", {})
+                    source_ids = read_source_ids() if "read_source_ids" in locals() else set()
+                    persisted_counts = _targeted_persisted_source_counts(ctx, source_ids)
+                    connection_snapshot = connection_checkpoint("test_failure")
+                    phase251_diagnostic = {"schema_version": 1, "tested_commit": os.getenv("GITHUB_SHA"),
+                        "scenario_reached": current_stage, "scenario_status": dict(scenario_status),
+                        "primary_failure": f"{current_stage}_{type(exc).__name__}",
+                        "cleanup_status": "pending_pre_teardown",
+                        "queue": queue_state["metrics"] if queue_state else None,
+                        "workload_counts": {"durable_generated_ids": audit_counts.get("generated", {}).get("unique_ids"),
+                            "attempted_ids": audit_counts.get("mqtt_publish_started", {}).get("unique_ids"),
+                            "acknowledged_ids": audit_counts.get("acknowledged", {}).get("unique_ids"),
+                            "persisted_telemetry_ids": persisted_counts["telemetry_ids"],
+                            "persisted_receipt_ids": persisted_counts["receipt_ids"]},
+                        "consumer": {"connected": consumer.connected.is_set(),
+                            "queue_size": consumer._queue.qsize(),
+                            "unfinished_tasks": consumer._queue.unfinished_tasks,
+                            "metrics": dict(consumer.metrics)},
+                        "runtime_connection_ownership": connection_snapshot,
+                        "gateway_process": {"pid": proc.pid if proc else None,
+                            "exit_status": proc.poll() if proc else None},
+                        "gateway_log_summary": _gateway_log_summary(log_path),
+                        "gateway_shutdown_status": _gateway_shutdown_snapshot(status_path),
+                        "cleanup": {"gateway_terminated": False, "consumer_closed": False,
+                            "opcua_simulator_stopped": False}}
+            _try_write_phase251_diagnostics(phase251_diagnostic)
+        except Exception as diagnostic_exc:
+            print(f"Phase 2.5.1 diagnostic capture failed: {type(diagnostic_exc).__name__}", file=sys.stderr)
+        if phase251_diagnostic is None:
+            phase251_diagnostic = {"schema_version": 1, "tested_commit": os.getenv("GITHUB_SHA"),
+                "scenario_reached": current_stage, "scenario_status": dict(scenario_status),
+                "primary_failure": f"{current_stage}_{type(exc).__name__}",
+                "primary_exception_class": type(exc).__name__,
+                "primary_assertion": str(exc) if isinstance(exc, AssertionError) else None,
+                "cleanup_status": "pending_pre_teardown", "http_response_status_counts": None,
+                "consumer": None, "runtime_connection_ownership": None,
+                "source_count": None, "durable_count": None, "attempted_count": None,
+                "acknowledged_count": None, "persisted_count": None,
+                "final_queue": None, "retry_state": None, "gateway_shutdown_status": None}
+        else:
+            phase251_diagnostic["primary_exception_class"] = type(exc).__name__
+            phase251_diagnostic["primary_assertion"] = str(exc) if isinstance(exc, AssertionError) else None
+        phase251_diagnostic["mqtt_steady_state_progress"] = mqtt_steady_state_progress[-60:]
+        phase251_diagnostic["control_fault_status"] = _control_fault_snapshot(control, control_lock)
+        _try_write_phase251_diagnostics(phase251_diagnostic)
+        raise
+    finally:
+        cleanup = {"gateway_terminated": False, "consumer_closed": False,
+            "opcua_simulator_stopped": False, "watcher_joined": False}
+        watcher_stop.set(); watcher.join(timeout=5)
+        cleanup["watcher_joined"] = not watcher.is_alive()
+        if proc is not None and proc.poll() is None:
+            proc.kill(); proc.wait(timeout=10)
+        cleanup["gateway_terminated"] = proc is None or proc.poll() is not None
+        _release_control_fault(control, control_lock, "persist")
+        _release_control_fault(control, control_lock, "ack")
+        consumer.close(drain_timeout=5)
+        cleanup["consumer_closed"] = not any(worker.is_alive() for worker in consumer._workers)
+        sim_stop.set(); sim_thread.join(timeout=10)
+        cleanup["opcua_simulator_stopped"] = not sim_thread.is_alive()
+        try:
+            connection_checkpoint("after_test_cleanup")
+        except Exception:
+            pass
+        if phase251_diagnostic is None:
+            phase251_diagnostic = {"schema_version": 1, "tested_commit": os.getenv("GITHUB_SHA"),
+                "scenario_reached": "complete", "scenario_status": dict(scenario_status),
+                "primary_failure": None, "cleanup_status": "completed",
+                "acceptance_report": phase251_report}
+        phase251_diagnostic["scenario_status"] = dict(scenario_status)
+        phase251_diagnostic["connection_checkpoints"] = connection_checkpoints
+        phase251_diagnostic["mqtt_steady_state_progress"] = mqtt_steady_state_progress[-60:]
+        phase251_diagnostic["control_fault_status_after_cleanup"] = _control_fault_snapshot(control, control_lock)
+        phase251_diagnostic["cleanup_status"] = "completed" if all(cleanup.values()) else "incomplete"
+        phase251_diagnostic["cleanup"] = cleanup
+        _try_write_phase251_diagnostics(phase251_diagnostic)
+        if sim_error: raise AssertionError("OPC UA simulator failed during the acceptance test")
