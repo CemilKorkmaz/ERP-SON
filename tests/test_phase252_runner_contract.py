@@ -208,3 +208,67 @@ def test_sanitized_report_writer_accepts_its_safe_secret_free_boolean(tmp_path):
     assert "preflight_blocked" in rendered
     assert "password" not in rendered.lower()
     assert path.with_suffix(".md").is_file()
+
+
+def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
+    path = tmp_path / "mqtt-failure-report.json"
+    clean = write_report({
+        "schema_version": 2,
+        "test": "phase252_gateway_mqtt",
+        "profile": "phase252_gateway_mqtt",
+        "status": "failed",
+        "passed": False,
+        "failure_category": "TimeoutError",
+        "failure_code": "api_mqtt_readiness_timeout",
+        "failure_stage": "api_startup",
+        "api_process_alive_at_failure": False,
+        "api_process_returncode_at_failure": 2,
+        "api_startup_diagnostic": {
+            "category": "disposable_database_preflight_failed",
+            "stage": "postgresql_connection",
+            "error": "SUPPRESSED_PRIVATE_DATABASE_DETAIL",
+        },
+        "api_readiness": {
+            "health_http_status": None,
+            "mqtt_health_http_status": None,
+            "mqtt_enabled": None,
+            "mqtt_connected": None,
+            "worker_count": None,
+            "workers_alive": None,
+            "network_loop_alive": None,
+            "shared_api_mqtt_engine": None,
+            "runtime_sessions_available": None,
+            "connect_reason_code": None,
+            "subscribe_reason_codes": [],
+            "last_exception_class": "ProcessExitWithPrivateData",
+        },
+        "secret_free": True,
+        "real_supabase_validation_status": "unverified_pending_owner_run",
+        "failed_conditions": ["workload_or_evidence_incomplete"],
+    }, path)
+    rendered = path.read_text(encoding="utf-8")
+    assert clean["failure_code"] == "api_mqtt_readiness_timeout"
+    assert clean["failure_stage"] == "api_startup"
+    assert clean["api_process_returncode_at_failure"] == 2
+    assert clean["api_startup_diagnostic"] == {
+        "category": "disposable_database_preflight_failed",
+        "stage": "postgresql_connection",
+    }
+    assert clean["api_readiness"]["last_exception_class"] is None
+    assert "SUPPRESSED_PRIVATE_DATABASE_DETAIL" not in rendered
+    assert "ProcessExitWithPrivateData" not in rendered
+
+    blocked = write_report({
+        "status": "failed", "passed": False,
+        "failure_code": "postgresql://user:private-password@host/db",
+        "failure_stage": "api_startup_private-value",
+        "api_startup_diagnostic": {"category": "private-password", "stage": "private-path"},
+        "api_readiness": {"health_http_status": 9001, "subscribe_reason_codes": [0, "private"]},
+        "secret_free": True,
+        "real_supabase_validation_status": "unverified_pending_owner_run",
+    }, tmp_path / "mqtt-failure-report-untrusted.json")
+    assert blocked["failure_code"] is None
+    assert blocked["failure_stage"] is None
+    assert blocked["api_startup_diagnostic"] == {"category": None, "stage": None}
+    assert blocked["api_readiness"]["health_http_status"] is None
+    assert blocked["api_readiness"]["subscribe_reason_codes"] == [0]

@@ -48,7 +48,12 @@ from mqtt_acceptance import (  # noqa: E402
     PHASE252_SCENARIOS,
     evaluate_mqtt_acceptance,
 )
-from cloud_integration_report import sanitize_gateway_mqtt  # noqa: E402
+from cloud_integration_report import (  # noqa: E402
+    PHASE252_MQTT_API_STARTUP_CATEGORIES,
+    PHASE252_MQTT_API_STARTUP_STAGES,
+    PHASE252_MQTT_FAILURE_CODES,
+    sanitize_gateway_mqtt,
+)
 from mqtt_security_helpers import probe as security_probe  # noqa: E402
 
 TENANT_ID = "phase22-int-tenant-a"
@@ -559,6 +564,15 @@ class _ApiClient:
         self._peak_runtime_role_sessions = 0
         self._runtime_session_sample_count = 0
         self._runtime_session_monitor_errors = 0
+        self._readiness_evidence: dict[str, Any] = {
+            "health_http_status": None, "mqtt_health_http_status": None,
+            "mqtt_enabled": None, "mqtt_connected": None,
+            "worker_count": None, "workers_alive": None,
+            "network_loop_alive": None, "shared_api_mqtt_engine": None,
+            "runtime_sessions_available": None, "runtime_role_session_count": None,
+            "connect_reason_code": None, "subscribe_reason_codes": [],
+            "last_exception_class": None,
+        }
         self._session_monitor_stop: threading.Event | None = None
         self._session_monitor_thread: threading.Thread | None = None
 
@@ -580,6 +594,11 @@ class _ApiClient:
                 "runtime_session_sample_count": self._runtime_session_sample_count,
                 "runtime_session_monitor_error_count": self._runtime_session_monitor_errors,
             }
+
+    def readiness_evidence(self) -> dict[str, Any]:
+        with self._session_lock:
+            return {**self._readiness_evidence,
+                "subscribe_reason_codes": list(self._readiness_evidence.get("subscribe_reason_codes", []))}
 
     def start_session_monitor(self, interval_seconds: float = 0.5) -> None:
         if self._session_monitor_thread is not None:
@@ -615,11 +634,41 @@ class _ApiClient:
 
     def get_health(self) -> dict[str, Any]:
         response = self.client.get(self.base_url + "/health/mqtt-ingestion", headers=self.headers)
+        with self._session_lock:
+            self._readiness_evidence["mqtt_health_http_status"] = response.status_code
         if response.status_code != 200:
             raise RuntimeError("api_mqtt_health_unavailable")
         value = response.json()
         if not isinstance(value, dict):
             raise RuntimeError("api_mqtt_health_invalid")
+        summary = {
+            "mqtt_enabled": value.get("enabled"),
+            "mqtt_connected": value.get("connected"),
+            "worker_count": value.get("worker_count"),
+            "workers_alive": value.get("workers_alive"),
+            "network_loop_alive": value.get("network_loop_alive"),
+            "shared_api_mqtt_engine": value.get("shared_api_mqtt_engine"),
+        }
+        sessions = value.get("current_runtime_role_sessions")
+        summary["runtime_sessions_available"] = type(sessions) is int and sessions >= 1
+        summary["runtime_role_session_count"] = sessions if type(sessions) is int and sessions >= 0 else None
+        connect_code = value.get("connect_reason_code")
+        summary["connect_reason_code"] = connect_code if type(connect_code) is int else None
+        subscribe_codes = value.get("subscribe_reason_codes")
+        summary["subscribe_reason_codes"] = ([code for code in subscribe_codes[:8]
+            if type(code) is int and 0 <= code <= 255] if isinstance(subscribe_codes, list) else [])
+        with self._session_lock:
+            for key, item in summary.items():
+                if key in {"mqtt_enabled", "mqtt_connected", "network_loop_alive", "shared_api_mqtt_engine"}:
+                    self._readiness_evidence[key] = item if isinstance(item, bool) else None
+                elif key in {"worker_count", "workers_alive", "runtime_role_session_count"}:
+                    self._readiness_evidence[key] = item if type(item) is int and item >= 0 else None
+                elif key == "runtime_sessions_available":
+                    self._readiness_evidence[key] = item
+                elif key == "connect_reason_code":
+                    self._readiness_evidence[key] = item if type(item) is int and 0 <= item <= 255 else None
+                elif key == "subscribe_reason_codes":
+                    self._readiness_evidence[key] = item
         pid = value.get("api_process_id")
         if type(pid) is not int:
             raise RuntimeError("api_process_identity_unavailable")
@@ -628,15 +677,19 @@ class _ApiClient:
                 self.process_id = pid
             elif self.process_id != pid:
                 raise RuntimeError("api_process_changed_during_run")
-        self._record_runtime_session_sample(value.get("current_runtime_role_sessions"))
+        self._record_runtime_session_sample(sessions)
         return value
 
     def wait_ready(self, timeout: float = 45.0) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
-        last_error = None
+        safe_exception_classes = {"ConnectError", "ConnectTimeout", "PoolTimeout", "ReadTimeout",
+            "RemoteProtocolError", "RuntimeError", "TimeoutError", "ValueError"}
         while time.monotonic() < deadline:
             try:
                 ready = self.client.get(self.base_url + "/health", timeout=2)
+                with self._session_lock:
+                    self._readiness_evidence["health_http_status"] = ready.status_code
+                    self._readiness_evidence["last_exception_class"] = None
                 if ready.status_code == 200:
                     state = self.get_health()
                     if (state.get("enabled") is True and state.get("connected") is True
@@ -644,8 +697,11 @@ class _ApiClient:
                             and state.get("network_loop_alive") is True
                             and state.get("shared_api_mqtt_engine") is True):
                         return state
-            except Exception as exc:  # no exception string may leave runner-temp
-                last_error = type(exc).__name__
+            except Exception as exc:  # only the exception class is retained; messages may contain private data
+                name = type(exc).__name__
+                safe_name = name if name in safe_exception_classes else "other"
+                with self._session_lock:
+                    self._readiness_evidence["last_exception_class"] = safe_name
             time.sleep(0.25)
         raise TimeoutError("api_mqtt_readiness_timeout") from None
 
@@ -1276,6 +1332,30 @@ def _start_api(api_env: dict[str, str], api_port: int, log_path: Path,
     return process
 
 
+def _api_startup_diagnostic(log_path: Path) -> dict[str, str] | None:
+    """Extract only fixed disposable-preflight stage/category codes from the private API log."""
+    try:
+        if not log_path.is_file() or log_path.stat().st_size > 1024 * 1024:
+            return None
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-500:]
+    except OSError:
+        return None
+    for line in reversed(lines):
+        if len(line) > 8192:
+            continue
+        try:
+            value = json.loads(line)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(value, dict):
+            continue
+        category, stage = value.get("category"), value.get("stage")
+        if (isinstance(category, str) and category in PHASE252_MQTT_API_STARTUP_CATEGORIES
+                and isinstance(stage, str) and stage in PHASE252_MQTT_API_STARTUP_STAGES):
+            return {"category": category, "stage": stage}
+    return None
+
+
 def _stop_api(process: subprocess.Popen | None, pid_file: Path) -> int | None:
     if process is None:
         return None
@@ -1657,6 +1737,7 @@ def run(args) -> dict[str, Any]:
     simulator_stopped = False
     cleanup_succeeded = False
     run_error: BaseException | None = None
+    stage = "environment_validation"
     test_start_utc: datetime | None = None
     mqtt_sqlite = work / "gateway-mqtt.sqlite3"
     mqtt_manifest = work / "mqtt-live-source-manifest.jsonl"
@@ -1734,6 +1815,7 @@ def run(args) -> dict[str, Any]:
             cleanup_guard = FixtureCleanup(fixture_config, gateway_token, "phase231_ci")
         test_start_utc = datetime.now(timezone.utc)
 
+        stage = "opcua_simulator_startup"
         loop = asyncio.new_event_loop()
         def loop_main():
             asyncio.set_event_loop(loop)
@@ -1745,6 +1827,7 @@ def run(args) -> dict[str, Any]:
         simulator_stop = simulator_stop
         simulator_task = simulator_task
 
+        stage = "api_startup"
         api_env = _api_environment(mqtt_values, control_dir, runner_temp, work,
             api_port, api_evidence_token, app_identity_token)
         api_process = _start_api(api_env, api_port, api_log, runner_temp)
@@ -1772,6 +1855,7 @@ def run(args) -> dict[str, Any]:
         if not _gateway_database_isolation_proven(gateway_config, gateway_env):
             raise RuntimeError("mqtt_gateway_database_client_isolation_unverified")
         gateway_direct_database_clients = 0
+        stage = "mqtt_gateway_startup"
         mqtt_gateway_startup_offset = mqtt_gateway_log.stat().st_size if mqtt_gateway_log.exists() else 0
         gateway = MqttGatewayProcess(config_path=gateway_config, log_path=mqtt_gateway_log,
             workdir=work, env=gateway_env)
@@ -1785,6 +1869,7 @@ def run(args) -> dict[str, Any]:
         # The initial sample from each machine is delivered with no history backlog and is
         # retained as the distinct backlog-free latency population.
         initial_rows: list[dict[str, Any]] = []
+        stage = "initial_source_read"
         def have_initial_sources() -> bool:
             _ids, rows = _read_manifest(mqtt_manifest)
             chosen = {}
@@ -1797,11 +1882,14 @@ def run(args) -> dict[str, Any]:
         if not _wait_for(have_initial_sources, 45, 0.25):
             raise TimeoutError("mqtt_initial_source_read_timeout")
         initial_live_ids = {row["message_id"] for row in initial_rows}
+        stage = "initial_application_ack"
         if not _wait_for(lambda: initial_live_ids <= sqlite_mqtt_snapshot(mqtt_sqlite)["acknowledged_ids"], 45, 0.5):
             raise TimeoutError("mqtt_backlog_free_initial_ack_timeout")
+        stage = "initial_queue_drain"
         if not _wait_queue_empty(mqtt_sqlite, 20):
             raise TimeoutError("mqtt_initial_queue_not_empty_before_history")
 
+        stage = "historical_seed"
         history_messages = _history_rows()
         _write_history_manifest(history_manifest, history_messages)
         history_ids, history_manifest_rows = _read_history_manifest(history_manifest, history_messages)
@@ -1829,6 +1917,7 @@ def run(args) -> dict[str, Any]:
 
         # The pre-commit hold keeps all deliveries of one ID in the API worker until released.
         # Broker PUBACK must be visible while the DB remains empty and the Gateway outbox row lives.
+        stage = "precommit_probe"
         hold_path = control_dir / "persist-hold-entered.json"
         if not _wait_for(lambda: hold_path.is_file(), 35, 0.1):
             raise TimeoutError("mqtt_precommit_hold_not_observed")
@@ -1857,6 +1946,7 @@ def run(args) -> dict[str, Any]:
             raise RuntimeError("mqtt_forged_ack_removed_pending_outbox")
         report["puback_without_commit_kept_sqlite_pending"] = True
         report["forged_ack_rejected"] = True
+        stage = "precommit_ack_release"
         (control_dir / "release-persist-hold").touch(mode=0o600)
         if not _wait_for(lambda: not sqlite_mqtt_message_evidence(
                 mqtt_sqlite, precommit_id).get("outbound"), 75, 0.25):
@@ -1874,6 +1964,7 @@ def run(args) -> dict[str, Any]:
             raise RuntimeError("mqtt_valid_ack_database_commit_order_unverified")
 
         # One post-commit ACK omission is measured before the same stable ID is retried.
+        stage = "lost_ack_retry"
         dropped_path = control_dir / "application-ack-dropped.json"
         if not _wait_for(lambda: dropped_path.is_file(), 75, 0.1):
             raise TimeoutError("mqtt_postcommit_ack_drop_not_observed")
@@ -1916,6 +2007,7 @@ def run(args) -> dict[str, Any]:
             and _count_event(lost_events, "duplicate_ack") >= 1)
 
         # Required healthy MQTT window: source polling continues for at least 120 seconds.
+        stage = "steady_workload_window"
         healthy_started = time.monotonic()
         healthy_start_utc = datetime.now(timezone.utc)
         deadline = healthy_started + duration
@@ -1936,10 +2028,12 @@ def run(args) -> dict[str, Any]:
                 and history_enqueue_started <= _parse_time(row.get("source_read_at")) <= healthy_end_utc)}
         if not during_history:
             raise RuntimeError("mqtt_live_sampling_did_not_overlap_history")
+        stage = "historical_backlog_drain"
         if not _wait_queue_empty(mqtt_sqlite, 180):
             raise TimeoutError("mqtt_history_backlog_drain_timeout")
         history_drain_finished_mono = time.monotonic()
         # The distinct steady-state comparison is measured only after historical backlog drains.
+        stage = "mqtt_comparison_window"
         mqtt_compare_start_utc = datetime.now(timezone.utc)
         mqtt_compare_started = time.monotonic()
         mqtt_compare_deadline = mqtt_compare_started + duration
@@ -1957,6 +2051,7 @@ def run(args) -> dict[str, Any]:
             raise RuntimeError("mqtt_equivalent_steady_window_unreconciled")
 
         # Broker outage is a planned transport failure; live OPC UA sampling continues locally.
+        stage = "broker_interruption"
         container = mqtt_values["ERPSON_MQTT_TEST_CONTAINER"]
         outage_started_utc = datetime.now(timezone.utc)
         outage_started_mono = time.monotonic()
@@ -1995,6 +2090,7 @@ def run(args) -> dict[str, Any]:
             raise RuntimeError("mqtt_same_sqlite_restart_evidence_mismatch")
         subprocess.run(["docker", "start", container], check=True,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        stage = "broker_restart_recovery"
         broker_stopped = False
         outage_finished_utc = datetime.now(timezone.utc)
         outage_finished_mono = time.monotonic()
@@ -2023,6 +2119,7 @@ def run(args) -> dict[str, Any]:
                 else "failed",
             "duration_seconds": round(healthy_finished - history_enqueue_started_mono, 3),
         }
+        stage = "gateway_shutdown"
         _stop_sampler(current_sampler)
         current_sampler = None
         mqtt_stop_result = gateway.stop(timeout=55)
@@ -2039,6 +2136,7 @@ def run(args) -> dict[str, Any]:
 
         # Duplicate, out-of-order, and topic/payload identity probes are isolated from the
         # workload reconciliation set and all generated IDs are included in scoped cleanup.
+        stage = "security_probes"
         probe = _AckProbe(mqtt_values)
         duplicate_result = _source_payload_probe(probe, history_messages[2], duplicate=True)
         if not duplicate_result["published"] or not duplicate_result["duplicate_matches"]:
@@ -2135,6 +2233,7 @@ def run(args) -> dict[str, Any]:
 
         # Same simulator, API process/pool, poll cadence, machine set and Gateway build:
         # collect one independent HTTP control window after the MQTT population has drained.
+        stage = "http_control_workload"
         http_gateway_build_fingerprint = hashlib.sha256((ROOT / "gateway/core.py").read_bytes()).hexdigest()
         http_config = _gateway_config(work, http_sqlite, http_manifest, transport="http",
             endpoint=endpoint, base_url=base_url, mqtt=mqtt_values, gateway_token=gateway_token)
@@ -2176,6 +2275,7 @@ def run(args) -> dict[str, Any]:
             raise RuntimeError("http_gateway_sqlite_evidence_missing")
 
         # Reconcile exact MQTT workload IDs against queue audit plus per-ID DB/receipt counts.
+        stage = "final_evidence_collection"
         mqtt_evidence = api_client.query_evidence(mqtt_source_ids, include_snapshots=True,
             since_utc=test_start_utc.isoformat(), include_recent_identity_rows=True)
         http_evidence = api_client.query_evidence(set(_all_http_ids))
@@ -2388,6 +2488,18 @@ def run(args) -> dict[str, Any]:
         run_error = exc
         report["failure_category"] = type(exc).__name__ if type(exc).__name__ in {
             "RuntimeError", "TimeoutError", "OSError", "ValueError", "AssertionError"} else "workload_failed"
+        message = str(exc)
+        report["failure_code"] = message if message in PHASE252_MQTT_FAILURE_CODES else None
+        report["failure_stage"] = stage
+        if api_client is not None:
+            report["api_readiness"] = api_client.readiness_evidence()
+        if stage == "api_startup":
+            report["api_startup_diagnostic"] = _api_startup_diagnostic(api_log)
+            if api_process is not None:
+                api_returncode = api_process.poll()
+                report["api_process_alive_at_failure"] = api_returncode is None
+                if api_returncode is not None:
+                    report["api_process_returncode_at_failure"] = int(api_returncode)
         report["failed_conditions"] = ["workload_or_evidence_incomplete"]
         for name, item in list(report.get("scenario_results", {}).items()):
             if isinstance(item, dict) and item.get("status") == "running":

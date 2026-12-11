@@ -3280,31 +3280,41 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
             "failure_category": "disposable_test_setup_failed",
             "failed_conditions": ["disposable_test_setup_failed"]})
         clean_failed = write_report(failed, report_path)
-        print("::error title=Phase 2.5.2 disposable setup::" + json.dumps({
-            "stage": setup_stage,
-            "exception_class": safe_exception_class,
-            "failure_category": clean_failed.get("failure_category"),
-            "failed_conditions": clean_failed.get("failed_conditions"),
-        }, sort_keys=True, separators=(",", ":")), flush=True)
+        setup_evidence = {"stage": setup_stage, "exception_class": safe_exception_class,
+            "failure_category": clean_failed.get("failure_category")}
+        print("::error title=Phase 2.5.2 disposable setup::"
+            + json.dumps(setup_evidence, sort_keys=True, separators=(",", ":")), flush=True)
         raise AssertionError("Phase 2.5.2 disposable test setup failed; sanitized report was retained") from None
 
     clean = write_report(raw_report, report_path)
     evidence = {"status": clean.get("status"), "passed": clean.get("passed"),
         "tested_commit": clean.get("tested_commit"), "github_run_id": clean.get("github_run_id"),
-        "run_id": clean.get("run_id"), "scenario_results": clean.get("scenario_results"),
+        "run_id": clean.get("run_id"), "failure_stage": clean.get("failure_stage"),
+        "failure_code": clean.get("failure_code"),
+        "api_process_alive_at_failure": clean.get("api_process_alive_at_failure"),
+        "api_process_returncode_at_failure": clean.get("api_process_returncode_at_failure"),
+        "api_startup_diagnostic": clean.get("api_startup_diagnostic"),
+        "api_readiness": clean.get("api_readiness"),
+        "scenario_results": clean.get("scenario_results"),
         "source_count": clean.get("independent_source_count"),
         "historical_count": clean.get("seeded_historical_count"),
         "ack_count": clean.get("application_ack_count"),
         "telemetry_count": clean.get("telemetry_count"), "receipt_count": clean.get("receipt_count"),
         "connection_budget": clean.get("connection_budget"),
         "final_queue": clean.get("final_queue_measurements"),
-        "failed_conditions": clean.get("failed_conditions")}
+        "failed_condition_count": len(clean.get("failed_conditions", []))}
     print("PHASE252_DISPOSABLE_ACCEPTANCE " + json.dumps(evidence, sort_keys=True, separators=(",", ":")))
     if clean.get("passed") is not True:
         failure_evidence = {
-            "status": clean.get("status"), "failure_category": clean.get("failure_category"),
-            "failed_conditions": clean.get("failed_conditions"),
-            "scenario_results": clean.get("scenario_results"),
+            "failure_category": clean.get("failure_category"),
+            "failure_stage": clean.get("failure_stage"),
+            "failure_code": clean.get("failure_code"),
+            "workload_started": clean.get("workload_started"),
+            "seeded_historical_count": clean.get("seeded_historical_count"),
+            "api_process_alive_at_failure": clean.get("api_process_alive_at_failure"),
+            "api_process_returncode_at_failure": clean.get("api_process_returncode_at_failure"),
+            "api_startup_diagnostic": clean.get("api_startup_diagnostic"),
+            "api_readiness": clean.get("api_readiness"),
             "cleanup_succeeded": clean.get("cleanup_succeeded"),
         }
         print("::error title=Phase 2.5.2 disposable acceptance::"

@@ -927,6 +927,37 @@ PHASE252_MQTT_MEASUREMENTS = (
     "gateway_rss_bytes", "publish_frequency_per_second", "retry_count", "max_inflight",
     "source_cadence_seconds", "throughput_messages_per_second",
 )
+PHASE252_MQTT_FAILURE_CODES = frozenset({
+    "api_mqtt_readiness_timeout",
+    "mqtt_initial_source_read_timeout",
+    "mqtt_backlog_free_initial_ack_timeout",
+    "mqtt_initial_queue_not_empty_before_history",
+    "mqtt_precommit_hold_not_observed",
+    "mqtt_precommit_release_ack_timeout",
+    "mqtt_postcommit_ack_drop_not_observed",
+    "mqtt_lost_ack_same_id_retry_timeout",
+    "mqtt_history_backlog_drain_timeout",
+    "mqtt_broker_restart_reconnect_timeout",
+    "mqtt_outage_backlog_drain_timeout",
+    "http_control_queue_drain_timeout",
+})
+PHASE252_MQTT_FAILURE_STAGES = frozenset({
+    "environment_validation", "opcua_simulator_startup", "api_startup",
+    "mqtt_gateway_startup", "initial_source_read", "initial_application_ack",
+    "initial_queue_drain", "historical_seed", "precommit_probe",
+    "precommit_ack_release", "lost_ack_retry", "steady_workload_window",
+    "historical_backlog_drain", "mqtt_comparison_window", "broker_interruption",
+    "broker_restart_recovery", "gateway_shutdown", "security_probes",
+    "http_control_workload", "final_evidence_collection",
+})
+PHASE252_MQTT_API_STARTUP_CATEGORIES = frozenset({
+    "disposable_profile_invalid", "connection_budget_invalid",
+    "disposable_database_runtime_scope_invalid", "disposable_database_preflight_failed",
+    "connection_budget_exceeded", "budget_report_write_failed",
+})
+PHASE252_MQTT_API_STARTUP_STAGES = frozenset({
+    "configuration", "connection_budget_preflight", "postgresql_connection",
+})
 
 
 def _sanitize_mqtt_metric(value):
@@ -1131,6 +1162,56 @@ def sanitize_gateway_mqtt(raw, requested=False):
     clean["resource_measurements"] = _sanitize_numeric_tree(raw.get("resource_measurements"))
     clean["broker_recovery"] = _sanitize_numeric_tree(raw.get("broker_recovery"))
     clean["protocol_probe_reconciliation"] = _sanitize_numeric_tree(raw.get("protocol_probe_reconciliation"))
+    failure_code = raw.get("failure_code")
+    clean["failure_code"] = (failure_code if isinstance(failure_code, str)
+        and failure_code in PHASE252_MQTT_FAILURE_CODES else None)
+    failure_stage = raw.get("failure_stage")
+    clean["failure_stage"] = (failure_stage if isinstance(failure_stage, str)
+        and failure_stage in PHASE252_MQTT_FAILURE_STAGES else None)
+    clean["api_process_alive_at_failure"] = (
+        raw.get("api_process_alive_at_failure")
+        if isinstance(raw.get("api_process_alive_at_failure"), bool) else None)
+    process_returncode = raw.get("api_process_returncode_at_failure")
+    clean["api_process_returncode_at_failure"] = (
+        process_returncode if type(process_returncode) is int and -255 <= process_returncode <= 255 else None)
+    startup = raw.get("api_startup_diagnostic")
+    if isinstance(startup, dict):
+        category = startup.get("category")
+        stage = startup.get("stage")
+        clean["api_startup_diagnostic"] = {
+            "category": category if isinstance(category, str)
+                and category in PHASE252_MQTT_API_STARTUP_CATEGORIES else None,
+            "stage": stage if isinstance(stage, str)
+                and stage in PHASE252_MQTT_API_STARTUP_STAGES else None,
+        }
+    else:
+        clean["api_startup_diagnostic"] = None
+    readiness = raw.get("api_readiness")
+    readiness = readiness if isinstance(readiness, dict) else {}
+    status_keys = ("health_http_status", "mqtt_health_http_status")
+    bool_keys = ("mqtt_enabled", "mqtt_connected", "network_loop_alive",
+        "shared_api_mqtt_engine", "runtime_sessions_available")
+    count_keys = ("worker_count", "workers_alive", "runtime_role_session_count")
+    clean["api_readiness"] = {
+        **{key: readiness.get(key) if type(readiness.get(key)) is int
+            and 100 <= readiness[key] <= 599 else None for key in status_keys},
+        **{key: readiness.get(key) if isinstance(readiness.get(key), bool) else None
+            for key in bool_keys},
+        **{key: readiness.get(key) if type(readiness.get(key)) is int
+            and 0 <= readiness[key] <= 100000 else None for key in count_keys},
+        "connect_reason_code": readiness.get("connect_reason_code")
+            if type(readiness.get("connect_reason_code")) is int
+            and 0 <= readiness["connect_reason_code"] <= 255 else None,
+        "subscribe_reason_codes": [code for code in
+            (readiness.get("subscribe_reason_codes")[:8]
+                if isinstance(readiness.get("subscribe_reason_codes"), list) else [])
+            if type(code) is int and 0 <= code <= 255],
+        "last_exception_class": readiness.get("last_exception_class")
+            if isinstance(readiness.get("last_exception_class"), str)
+            and readiness.get("last_exception_class") in {
+                "ConnectError", "ConnectTimeout", "PoolTimeout", "ReadTimeout", "RemoteProtocolError",
+                "RuntimeError", "TimeoutError", "ValueError", "other"} else None,
+    }
     return clean
 
 
