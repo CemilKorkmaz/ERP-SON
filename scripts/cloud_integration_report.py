@@ -1181,6 +1181,13 @@ def sanitize_gateway_mqtt(raw, requested=False):
         stage = startup.get("stage")
         exception_class = startup.get("exception_class")
         line_count = startup.get("line_count")
+        frames = startup.get("traceback_frames")
+        safe_frames = [{"function": frame.get("function"), "line": frame.get("line")}
+            for frame in (frames[:8] if isinstance(frames, list) else [])
+            if isinstance(frame, dict)
+            and isinstance(frame.get("function"), str)
+            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", frame["function"])
+            and type(frame.get("line")) is int and 0 <= frame["line"] <= 100000]
         clean["api_startup_diagnostic"] = {
             "category": category if isinstance(category, str)
                 and category in PHASE252_MQTT_API_STARTUP_CATEGORIES else None,
@@ -1193,6 +1200,7 @@ def sanitize_gateway_mqtt(raw, requested=False):
             "error_line_seen": startup.get("error_line_seen")
                 if isinstance(startup.get("error_line_seen"), bool) else None,
             "line_count": line_count if type(line_count) is int and 0 <= line_count <= 100000 else None,
+            "traceback_frames": safe_frames,
         }
     else:
         clean["api_startup_diagnostic"] = None

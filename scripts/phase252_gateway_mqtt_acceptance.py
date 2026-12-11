@@ -1345,12 +1345,16 @@ def _api_startup_diagnostic(log_path: Path) -> dict[str, Any] | None:
         return None
     result: dict[str, Any] = {"category": None, "stage": None,
         "exception_class": None, "traceback_seen": False,
-        "error_line_seen": False, "line_count": len(lines)}
+        "error_line_seen": False, "line_count": len(lines), "traceback_frames": []}
     for line in lines:
         bounded_line = line[:8192]
         stripped = bounded_line.strip()
-        if stripped.startswith("Traceback (most recent call last):"):
+        if "Traceback (most recent call last):" in stripped:
             result["traceback_seen"] = True
+        frame = re.search(r"""\bFile\s+['\"]([^'\"]+)['\"],\s+line\s+(\d+),\s+in\s+([A-Za-z_][A-Za-z0-9_]*)""", stripped)
+        if frame and len(result["traceback_frames"]) < 8:
+            result["traceback_frames"].append({
+                "function": frame.group(3), "line": int(frame.group(2))})
         if "ERROR" in stripped[:32].upper():
             result["error_line_seen"] = True
         try:

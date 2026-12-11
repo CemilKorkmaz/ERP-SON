@@ -111,6 +111,7 @@ def test_api_startup_log_summary_exports_only_safe_failure_classes(tmp_path):
         "traceback_seen": True,
         "error_line_seen": True,
         "line_count": 5,
+        "traceback_frames": [{"function": "startup", "line": 10}],
     }
     assert "PRIVATE" not in json.dumps(result)
 
@@ -253,6 +254,8 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
             "traceback_seen": True,
             "error_line_seen": True,
             "line_count": 7,
+            "traceback_frames": [{"function": "startup", "line": 10,
+                "path": "/private/worktree/file.py"}],
             "error": "SUPPRESSED_PRIVATE_DATABASE_DETAIL",
         },
         "api_readiness": {
@@ -284,6 +287,7 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
         "traceback_seen": True,
         "error_line_seen": True,
         "line_count": 7,
+        "traceback_frames": [{"function": "startup", "line": 10}],
     }
     assert clean["api_readiness"]["last_exception_class"] is None
     assert "SUPPRESSED_PRIVATE_DATABASE_DETAIL" not in rendered
@@ -303,6 +307,7 @@ def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
     assert blocked["api_startup_diagnostic"] == {
         "category": None, "stage": None, "exception_class": None,
         "traceback_seen": None, "error_line_seen": None, "line_count": None,
+        "traceback_frames": [],
     }
     assert blocked["api_readiness"]["health_http_status"] is None
     assert blocked["api_readiness"]["subscribe_reason_codes"] == [0]
