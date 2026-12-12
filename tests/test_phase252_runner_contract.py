@@ -17,6 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from cloud_integration_report import PHASE252_MQTT_FAILURE_CODES  # noqa: E402
 from mqtt_acceptance import _initial_delivery_readiness_failures  # noqa: E402
 from phase252_gateway_mqtt_acceptance import (  # noqa: E402
     PHASE252_BROKER_CONTAINER,
@@ -1323,6 +1324,23 @@ def test_sanitized_report_writer_accepts_its_safe_secret_free_boolean(tmp_path):
     assert "preflight_blocked" in rendered
     assert "password" not in rendered.lower()
     assert path.with_suffix(".md").is_file()
+
+
+def test_static_runner_failure_codes_are_safely_allowlisted():
+    source = (ROOT / "scripts" / "phase252_gateway_mqtt_acceptance.py").read_text(encoding="utf-8")
+    failure_codes = {
+        node.args[0].value
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"RuntimeError", "TimeoutError", "AssertionError"}
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+    }
+    assert failure_codes <= PHASE252_MQTT_FAILURE_CODES
+    assert all(code.isascii() and code.islower() and code.replace("_", "").isalnum()
+        for code in failure_codes)
 
 
 def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):
