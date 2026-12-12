@@ -212,6 +212,52 @@ def test_transient_global_zero_does_not_complete_live_source_phase_cohort(tmp_pa
     assert calls == {"snapshot": 2, "api": 1}
 
 
+def test_http_phase_cohort_uses_http_receipts_and_tolerates_unrelated_live_queue(tmp_path, monkeypatch):
+    import phase252_gateway_mqtt_acceptance as runner
+
+    message_id = "00000000-0000-4000-8000-000000000254"
+    events = [
+        ("generated", message_id),
+        ("source_read", message_id),
+        ("http_request_started", message_id),
+        ("http_response_received", message_id),
+        ("acknowledged", message_id),
+    ]
+    monkeypatch.setattr(runner, "sqlite_mqtt_snapshot", lambda _path: {
+        "available": True,
+        "generated_ids": {message_id}, "source_read_ids": {message_id},
+        "attempted_ids": set(), "application_ack_ids": set(),
+        "acknowledged_ids": {message_id}, "outbound_ids": set(), "error_ids": set(),
+        "event_rows": events, "queue": {"pending": 7},
+    })
+
+    class _ApiClient:
+        calls = 0
+
+        def query_evidence(self, ids):
+            self.calls += 1
+            assert ids == {message_id}
+            return {"records": {runner._sha256(message_id): {
+                "telemetry_rows": 1, "receipt_rows": 1}}}
+
+    api = _ApiClient()
+    result = _wait_id_cohort_reconciled(tmp_path / "unused-http.sqlite3", api,
+        {message_id}, timeout=0.5, require_source_read=True, poll_interval=0.001,
+        transport="http")
+
+    assert result["passed"] is True
+    assert result["transport"] == "http"
+    assert result["generated_count"] == 1
+    assert result["source_read_count"] == 1
+    assert result["attempted_count"] == 1
+    assert result["gateway_application_ack_count"] == 1
+    assert result["gateway_acknowledged_count"] == 1
+    assert result["persisted_telemetry_count"] == result["receipt_count"] == 1
+    assert result["cohort_pending_count"] == result["cohort_error_count"] == 0
+    assert result["queue_pending_count"] == 7
+    assert api.calls == 1
+
+
 def test_phase_cohort_reconciliation_cannot_pass_after_its_deadline(tmp_path, monkeypatch):
     import phase252_gateway_mqtt_acceptance as runner
 

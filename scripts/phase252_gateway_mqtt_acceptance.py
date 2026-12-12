@@ -2190,7 +2190,7 @@ def _capture_initial_delivery_readiness(sqlite_path: Path, *, timeout: float,
 
 def _wait_id_cohort_reconciled(sqlite_path: Path, api_client: _ApiClient,
         message_ids: set[str], *, timeout: float, require_source_read: bool,
-        poll_interval: float = 5.0) -> dict[str, Any]:
+        poll_interval: float = 5.0, transport: str = "mqtt") -> dict[str, Any]:
     """Reconcile one closed phase cohort while unrelated live source generation continues.
 
     A point-in-time global zero queue is not a completion watermark while OPC UA polling
@@ -2215,6 +2215,17 @@ def _wait_id_cohort_reconciled(sqlite_path: Path, api_client: _ApiClient,
         source_ids = snapshot.get("source_read_ids") if isinstance(snapshot.get("source_read_ids"), set) else set()
         attempted_ids = snapshot.get("attempted_ids") if isinstance(snapshot.get("attempted_ids"), set) else set()
         app_ack_ids = snapshot.get("application_ack_ids") if isinstance(snapshot.get("application_ack_ids"), set) else set()
+        if transport == "http":
+            # HTTP control traffic has its own request/response audit events; MQTT publish and
+            # application-ACK events are intentionally absent from this independent transport.
+            event_rows = snapshot.get("event_rows")
+            if isinstance(event_rows, list):
+                attempted_ids = {row[1] for row in event_rows
+                    if isinstance(row, (tuple, list)) and len(row) >= 2
+                    and row[0] == "http_request_started" and isinstance(row[1], str)}
+                app_ack_ids = {row[1] for row in event_rows
+                    if isinstance(row, (tuple, list)) and len(row) >= 2
+                    and row[0] == "http_response_received" and isinstance(row[1], str)}
         acknowledged_ids = snapshot.get("acknowledged_ids") if isinstance(snapshot.get("acknowledged_ids"), set) else set()
         outbound_ids = snapshot.get("outbound_ids") if isinstance(snapshot.get("outbound_ids"), set) else set()
         error_ids = snapshot.get("error_ids") if isinstance(snapshot.get("error_ids"), set) else set()
@@ -2229,6 +2240,7 @@ def _wait_id_cohort_reconciled(sqlite_path: Path, api_client: _ApiClient,
         queue = snapshot.get("queue") if isinstance(snapshot.get("queue"), dict) else {}
         queue_pending = queue.get("pending")
         result = {
+            "transport": transport,
             "cohort_id_set_sha256": fingerprint,
             "cohort_count": len(cohort),
             "require_source_read": require_source_read,
@@ -3819,7 +3831,7 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
         http_reconciliation = _wait_id_cohort_reconciled(
             http_sqlite, api_client, http_compare_ids,
             timeout=HTTP_COMPARISON_DRAIN_TIMEOUT_SECONDS,
-            require_source_read=True)
+            require_source_read=True, transport="http")
         report["phase_cohort_reconciliation"]["http_comparison"] = http_reconciliation
         if http_reconciliation.get("passed") is not True:
             raise TimeoutError("http_control_queue_drain_timeout")
