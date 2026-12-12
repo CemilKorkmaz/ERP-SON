@@ -933,6 +933,8 @@ PHASE252_MQTT_FAILURE_CODES = frozenset({
     "mqtt_initial_source_read_timeout",
     "mqtt_backlog_free_initial_ack_timeout",
     "mqtt_initial_queue_not_empty_before_history",
+    "mqtt_initial_drain_delay_not_observed",
+    "mqtt_initial_witness_persistence_incomplete",
     "mqtt_precommit_hold_not_observed",
     "mqtt_precommit_release_ack_timeout",
     "mqtt_postcommit_ack_drop_not_observed",
@@ -1005,8 +1007,302 @@ def _sanitize_mqtt_metric(value):
         return None
     clean = {"count": value.get("count") if type(value.get("count")) is int and value["count"] >= 0 else None}
     for key in ("p50", "p95", "max"):
-        clean[key] = _safe_number(value.get(key))
+        number = _safe_number(value.get(key))
+        clean[key] = number if number is not None and number >= 0 else None
     return clean
+
+
+PHASE252_MQTT_QUEUE_DIAGNOSTIC_COUNT_KEYS = (
+    *PHASE252_MQTT_QUEUE_KEYS, "eligible_pending", "eligible_live", "eligible_history",
+    "lease_owned", "active_leases", "expired_leases", "source_read_count", "application_ack_count")
+PHASE252_MQTT_SAFE_RETRY_CATEGORIES = {
+    "application_ack_timeout", "connectionerror", "connectionreseterror", "mqttpublishfailure",
+    "mqttrecoveryfailure", "operationalerror", "oserror", "sqliteerror", "timeout",
+    "timeouterror", "other",
+} | {f"mqtt_publish_{symbol.lower()}" for symbol in (
+    "ACL_DENIED", "AGAIN", "AUTH", "CONN_LOST", "CONN_REFUSED", "ERRNO", "INVAL",
+    "KEEPALIVE", "NOMEM", "NOT_FOUND", "NOT_SUPPORTED", "NO_CONN", "PAYLOAD_SIZE",
+    "PROTOCOL", "QUEUE_SIZE", "SUCCESS", "TLS", "UNKNOWN")}
+
+
+def _mqtt_nonnegative_int(value, maximum=1_000_000_000):
+    return value if type(value) is int and 0 <= value <= maximum else None
+
+
+def _mqtt_nonnegative_number(value):
+    number = _safe_number(value)
+    return number if number is not None and number >= 0 else None
+
+
+def _sanitize_mqtt_queue_diagnostic(value):
+    if not isinstance(value, dict):
+        return None
+    result = {key: _mqtt_nonnegative_int(value.get(key))
+        for key in PHASE252_MQTT_QUEUE_DIAGNOSTIC_COUNT_KEYS}
+    result["oldest_pending_age_seconds"] = _mqtt_nonnegative_number(
+        value.get("oldest_pending_age_seconds"))
+    for key in ("retry_categories", "blocked_categories"):
+        categories = value.get(key)
+        result[key] = ({name: _mqtt_nonnegative_int(count)
+            for name, count in list(categories.items())[:16]
+            if isinstance(name, str) and name in PHASE252_MQTT_SAFE_RETRY_CATEGORIES
+                and _mqtt_nonnegative_int(count) is not None}
+            if isinstance(categories, dict) else None)
+    return result
+
+
+def _sanitize_mqtt_transport_diagnostic(value):
+    if not isinstance(value, dict):
+        return None
+    counters = ("published", "broker_puback", "application_ack", "application_ack_duplicate",
+        "application_ack_timeout", "publish_error", "inflight_max_observed", "send_calls",
+        "busy_skips", "disconnected_skips", "empty_claims", "claimed_batches",
+        "claimed_messages", "active_messages", "max_inflight_configured")
+    result = {key: _mqtt_nonnegative_int(value.get(key)) for key in counters}
+    result.update({key: value.get(key) if isinstance(value.get(key), bool) else None
+        for key in ("transport_ready", "network_loop_alive", "send_lock_busy")})
+    for key in ("transport_latency_ms", "application_ack_latency_ms"):
+        summary = value.get(key) if isinstance(value.get(key), dict) else {}
+        result[key] = {"count": _mqtt_nonnegative_int(summary.get("count")),
+            **{field: _mqtt_nonnegative_number(summary.get(field)) for field in ("p50", "p95", "max")}}
+    return result
+
+
+def _sanitize_mqtt_sender_progress(value):
+    if not isinstance(value, dict):
+        return None
+    result = {"metric_sample_count": _mqtt_nonnegative_int(value.get("metric_sample_count")),
+        "healthy": value.get("healthy") if isinstance(value.get("healthy"), bool) else None,
+        "network_loop_alive": value.get("network_loop_alive")
+            if isinstance(value.get("network_loop_alive"), bool) else None,
+        "transport_ready": value.get("transport_ready")
+            if isinstance(value.get("transport_ready"), bool) else None,
+        "sender_task_alive": value.get("sender_task_alive")
+            if isinstance(value.get("sender_task_alive"), bool) else None,
+        "in_send_call": value.get("in_send_call") if isinstance(value.get("in_send_call"), bool) else None,
+        "send_calls": _mqtt_nonnegative_int(value.get("send_calls")),
+        "loop_iterations": _mqtt_nonnegative_int(value.get("loop_iterations")),
+        "zero_ack_returns": _mqtt_nonnegative_int(value.get("zero_ack_returns")),
+        "acknowledged_messages": _mqtt_nonnegative_int(value.get("acknowledged_messages")),
+        "successful_send_calls": _mqtt_nonnegative_int(value.get("successful_send_calls")),
+        "last_ack_count": _mqtt_nonnegative_int(value.get("last_ack_count")),
+        "consecutive_recoverable_failures": _mqtt_nonnegative_int(value.get("consecutive_recoverable_failures")),
+        "seconds_since_last_success": _mqtt_nonnegative_number(value.get("seconds_since_last_success")),
+        "last_send_duration_ms": _mqtt_nonnegative_number(value.get("last_send_duration_ms")),
+        "last_exception_class": value.get("last_exception_class")
+            if isinstance(value.get("last_exception_class"), str)
+                and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", value["last_exception_class"]) else None,
+        "mqtt_transport_metrics": _sanitize_mqtt_transport_diagnostic(value.get("mqtt_transport_metrics"))}
+    return result
+
+
+def _sanitize_mqtt_paho_summary(value):
+    if not isinstance(value, dict):
+        return None
+    safe_paho_symbols = {"ACL_DENIED", "AGAIN", "AUTH", "CONN_LOST", "CONN_REFUSED",
+        "ERRNO", "INVAL", "KEEPALIVE", "NOMEM", "NOT_FOUND", "NOT_SUPPORTED",
+        "NO_CONN", "PAYLOAD_SIZE", "PROTOCOL", "QUEUE_SIZE", "SUCCESS", "TLS", "UNKNOWN"}
+    codes = value.get("paho_return_codes")
+    exceptions = value.get("exception_classes")
+    return {"failure_event_count": _mqtt_nonnegative_int(value.get("failure_event_count")),
+        "recoverable_event_count": _mqtt_nonnegative_int(value.get("recoverable_event_count")),
+        "paho_return_codes": [{"code": item.get("code"), "symbol": item.get("symbol"),
+            "count": item.get("count")} for item in (codes[:32] if isinstance(codes, list) else [])
+            if isinstance(item, dict) and type(item.get("code")) is int and 0 <= item["code"] <= 255
+                and _mqtt_nonnegative_int(item.get("count")) is not None
+                and (item.get("symbol") is None or isinstance(item.get("symbol"), str)
+                    and item["symbol"] in safe_paho_symbols)],
+        "exception_classes": [item for item in (exceptions[:32] if isinstance(exceptions, list) else [])
+            if isinstance(item, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", item)]}
+
+
+def _sanitize_mqtt_consumer_diagnostic(value):
+    if not isinstance(value, dict):
+        return None
+    metrics = value.get("metrics") if isinstance(value.get("metrics"), dict) else {}
+    metric_keys = ("received", "accepted", "duplicates", "rejected", "queue_full",
+        "ack_published", "ack_publish_error", "connect_rejected", "subscribe_rejected",
+        "worker_count", "worker_active", "worker_batches_started", "worker_batches_completed",
+        "persist_batch_count", "persist_message_count", "persist_failure_count")
+    activity = value.get("worker_activity") if isinstance(value.get("worker_activity"), dict) else {}
+    activity_result = {key: _mqtt_nonnegative_int(activity.get(key))
+        for key in ("batches_started", "batches_completed", "active_workers")}
+    for key in ("seconds_since_last_batch_started", "seconds_since_last_batch_completed"):
+        activity_result[key] = _mqtt_nonnegative_number(activity.get(key))
+    timing = value.get("persistence_timing")
+    timing_result = {}
+    if isinstance(timing, dict):
+        for metric_name in ("batch_wall_ms", "db_transaction_ms", "transaction_execution_ms",
+                            "commit_ms", "pool_acquisition_ms"):
+            item = timing.get(metric_name) if isinstance(timing.get(metric_name), dict) else {}
+            timing_result[metric_name] = {"count": _mqtt_nonnegative_int(item.get("count")),
+                **{key: _mqtt_nonnegative_number(item.get(key)) for key in ("total", "p50", "p95", "max")}}
+    return {"sample_age_seconds": _mqtt_nonnegative_number(value.get("sample_age_seconds")),
+        "sample_count": _mqtt_nonnegative_int(value.get("sample_count")),
+        "enabled": value.get("enabled") if isinstance(value.get("enabled"), bool) else None,
+        "connected": value.get("connected") if isinstance(value.get("connected"), bool) else None,
+        "network_loop_alive": value.get("network_loop_alive")
+            if isinstance(value.get("network_loop_alive"), bool) else None,
+        "queue_size": _mqtt_nonnegative_int(value.get("queue_size")),
+        "unfinished_tasks": _mqtt_nonnegative_int(value.get("unfinished_tasks")),
+        "worker_count": _mqtt_nonnegative_int(value.get("worker_count")),
+        "workers_alive": _mqtt_nonnegative_int(value.get("workers_alive")),
+        "metrics": {key: _mqtt_nonnegative_int(metrics.get(key)) for key in metric_keys},
+        "worker_activity": activity_result,
+        "active_workers": _mqtt_nonnegative_int(value.get("active_workers")),
+        "persistence_timing": timing_result if timing_result else None,
+        "persistence_timing_window_batches": _mqtt_nonnegative_int(
+            value.get("persistence_timing_window_batches"))}
+
+
+def _sanitize_mqtt_sender_lifecycle(value):
+    if not isinstance(value, dict):
+        return None
+    result = {"healthy": value.get("healthy") if isinstance(value.get("healthy"), bool) else None}
+    for key in ("successful_send_calls", "last_ack_count", "consecutive_recoverable_failures"):
+        result[key] = _mqtt_nonnegative_int(value.get(key))
+    result["seconds_since_last_success"] = _mqtt_nonnegative_number(
+        value.get("seconds_since_last_success"))
+    for key in ("last_exception_class", "fatal_exception_class"):
+        candidate = value.get(key)
+        result[key] = candidate if isinstance(candidate, str) and re.fullmatch(
+            r"[A-Za-z][A-Za-z0-9_]{0,63}", candidate) else None
+    return result
+
+
+def _sanitize_mqtt_shutdown_sender(value):
+    if not isinstance(value, dict):
+        return None
+    fatal_class = value.get("mqtt_sender_fatal_exception_class")
+    return {"mqtt_transport_metrics": _sanitize_mqtt_transport_diagnostic(
+                value.get("mqtt_transport_metrics")),
+        "mqtt_sender_lifecycle": _sanitize_mqtt_sender_lifecycle(
+            value.get("mqtt_sender_lifecycle")),
+        "mqtt_sender_healthy": value.get("mqtt_sender_healthy")
+            if isinstance(value.get("mqtt_sender_healthy"), bool) else None,
+        "mqtt_sender_fatal_exception_class": fatal_class if isinstance(fatal_class, str)
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", fatal_class) else None}
+
+
+def _sanitize_mqtt_initial_drain_delay_probe(value):
+    if not isinstance(value, dict):
+        return None
+    return {
+        "enabled": value.get("enabled") if isinstance(value.get("enabled"), bool) else None,
+        "requested_delay_ms": _mqtt_nonnegative_int(value.get("requested_delay_ms")),
+        "fault_entered": value.get("fault_entered") if isinstance(value.get("fault_entered"), bool) else None,
+        "fault_applied": value.get("fault_applied") if isinstance(value.get("fault_applied"), bool) else None,
+        "fingerprint_match": value.get("fingerprint_match")
+            if isinstance(value.get("fingerprint_match"), bool) else None,
+        "fault_delay_matches": value.get("fault_delay_matches")
+            if isinstance(value.get("fault_delay_matches"), bool) else None,
+        "observed_delay_ms": _mqtt_nonnegative_number(value.get("observed_delay_ms")),
+        "passed": value.get("passed") if isinstance(value.get("passed"), bool) else None,
+        "sample_count_during_delay": _mqtt_nonnegative_int(value.get("sample_count_during_delay")),
+        "queue_peak_pending_during_delay": _mqtt_nonnegative_int(
+            value.get("queue_peak_pending_during_delay")),
+        "oldest_pending_age_peak_seconds_during_delay": _mqtt_nonnegative_number(
+            value.get("oldest_pending_age_peak_seconds_during_delay")),
+        "active_worker_sample_count": _mqtt_nonnegative_int(value.get("active_worker_sample_count")),
+        "source_generation_rate_per_second": _mqtt_nonnegative_number(
+            value.get("source_generation_rate_per_second")),
+        "application_ack_rate_per_second": _mqtt_nonnegative_number(
+            value.get("application_ack_rate_per_second")),
+        "application_ack_delta": _mqtt_nonnegative_int(value.get("application_ack_delta")),
+    }
+
+
+def _sanitize_mqtt_drain_evidence(value):
+    if not isinstance(value, dict):
+        return None
+    classification = value.get("classification")
+    classification = classification if isinstance(classification, dict) else {}
+    allowed_classes = {"queue_drained", "sender_no_progress", "application_ack_delay_or_loss",
+        "growing_backlog", "bounded_live_traffic", "insufficient_evidence"}
+    samples = value.get("samples")
+    safe_samples = []
+    for item in samples[:48] if isinstance(samples, list) else []:
+        if not isinstance(item, dict):
+            continue
+        stage = item.get("sample_stage")
+        consumer = item.get("consumer")
+        if isinstance(consumer, dict):
+            consumer = _sanitize_mqtt_consumer_diagnostic({
+                "sample_age_seconds": consumer.get("sample_age_seconds"),
+                "queue_size": consumer.get("queue_size"),
+                "unfinished_tasks": consumer.get("unfinished_tasks"),
+                "worker_count": consumer.get("worker_count"),
+                "workers_alive": consumer.get("workers_alive"),
+                "enabled": consumer.get("enabled"), "connected": consumer.get("connected"),
+                "network_loop_alive": consumer.get("network_loop_alive"),
+                "metrics": {key: consumer.get(key) for key in (
+                    "worker_active", "worker_batches_started", "worker_batches_completed",
+                    "persist_batch_count", "persist_message_count", "persist_failure_count",
+                    "received", "accepted", "ack_published", "queue_full")},
+                "worker_activity": {key: consumer.get(key) for key in (
+                    "active_workers", "batches_started", "batches_completed",
+                    "seconds_since_last_batch_started", "seconds_since_last_batch_completed")},
+                "sample_count": consumer.get("sample_count"),
+                "persistence_timing": consumer.get("persistence_timing"),
+                "persistence_timing_window_batches": consumer.get("persistence_timing_window_batches"),
+            })
+        safe_samples.append({
+            "sample_stage": stage if isinstance(stage, str)
+                and stage in {"drain_start", "periodic", "timeout", "drain_complete"} else None,
+            "elapsed_seconds": _mqtt_nonnegative_number(item.get("elapsed_seconds")),
+            "sampled_unix_seconds": _mqtt_nonnegative_number(item.get("sampled_unix_seconds")),
+            "observation_duration_ms": _mqtt_nonnegative_number(item.get("observation_duration_ms")),
+            "queue": _sanitize_mqtt_queue_diagnostic(item.get("queue")),
+            "sender": _sanitize_mqtt_sender_progress(item.get("sender")),
+            "consumer": consumer,
+            "source_rate_per_second": _mqtt_nonnegative_number(item.get("source_rate_per_second")),
+            "application_ack_rate_per_second": _mqtt_nonnegative_number(
+                item.get("application_ack_rate_per_second")),
+        })
+    error_class = value.get("diagnostic_collection_error_class")
+    return {"drain_timeout_seconds": _mqtt_nonnegative_number(value.get("drain_timeout_seconds")),
+        "sampling_interval_seconds": _mqtt_nonnegative_number(value.get("sampling_interval_seconds")),
+        "initial_source_count": _mqtt_nonnegative_int(value.get("initial_source_count")),
+        "initial_application_ack_count": _mqtt_nonnegative_int(value.get("initial_application_ack_count")),
+        "drained": value.get("drained") if isinstance(value.get("drained"), bool) else None,
+        "timed_out": value.get("timed_out") if isinstance(value.get("timed_out"), bool) else None,
+        "waited_seconds": _mqtt_nonnegative_number(value.get("waited_seconds")),
+        "sample_count": _mqtt_nonnegative_int(value.get("sample_count")),
+        "queue_samples_unavailable": _mqtt_nonnegative_int(value.get("queue_samples_unavailable")),
+        "queue_at_drain_start": _sanitize_mqtt_queue_diagnostic(value.get("queue_at_drain_start")),
+        "queue_at_timeout": _sanitize_mqtt_queue_diagnostic(value.get("queue_at_timeout")),
+        "samples": safe_samples,
+        "classification": {"classification": classification.get("classification")
+                if isinstance(classification.get("classification"), str)
+                    and classification["classification"] in allowed_classes else "insufficient_evidence",
+            "observed_classifications": [item for item in classification.get("observed_classifications", [])[:5]
+                if isinstance(item, str) and item in allowed_classes]
+                if isinstance(classification.get("observed_classifications"), list) else [],
+            **{key: _mqtt_nonnegative_int(classification.get(key)) for key in (
+                "pending_delta", "peak_pending", "small_queue_limit", "growing_backlog_windows",
+                "published_delta", "broker_puback_delta", "application_ack_delta")},
+            "sender_healthy": classification.get("sender_healthy")
+                if isinstance(classification.get("sender_healthy"), bool) else None,
+            "source_rate_per_second": _mqtt_nonnegative_number(classification.get("source_rate_per_second")),
+            "application_ack_rate_per_second": _mqtt_nonnegative_number(
+                classification.get("application_ack_rate_per_second"))},
+        "delay_probe": _sanitize_mqtt_initial_drain_delay_probe(value.get("delay_probe")),
+        "paho_failure_summary": _sanitize_mqtt_paho_summary(value.get("paho_failure_summary")),
+        "failure_time_sender_progress": _sanitize_mqtt_sender_progress(
+            value.get("failure_time_sender_progress")),
+        "failure_time_consumer_state": _sanitize_mqtt_consumer_diagnostic(
+            value.get("failure_time_consumer_state")),
+        "failure_time_paho_summary": _sanitize_mqtt_paho_summary(value.get("failure_time_paho_summary")),
+        "failure_time_retry_categories": _sanitize_mqtt_queue_diagnostic({
+            "retry_categories": value.get("failure_time_retry_categories")}).get("retry_categories")
+                if isinstance(value.get("failure_time_retry_categories"), dict) else None,
+        "source_rate_per_second": _mqtt_nonnegative_number(value.get("source_rate_per_second")),
+        "application_ack_rate_per_second": _mqtt_nonnegative_number(
+            value.get("application_ack_rate_per_second")),
+        "diagnostic_collection_complete": value.get("diagnostic_collection_complete")
+            if isinstance(value.get("diagnostic_collection_complete"), bool) else None,
+        "diagnostic_collection_error_class": error_class if isinstance(error_class, str)
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", error_class) else None}
 
 
 def _sanitize_mqtt_startup_diagnostic(startup, *, include_preflight_codes=False):
@@ -1148,6 +1444,62 @@ def sanitize_gateway_mqtt(raw, requested=False):
     queue = raw.get("final_queue_measurements")
     clean["final_queue_measurements"] = {key: (queue.get(key) if type(queue.get(key)) is int and queue[key] >= 0 else None)
         for key in PHASE252_MQTT_QUEUE_KEYS} if isinstance(queue, dict) else {key: None for key in PHASE252_MQTT_QUEUE_KEYS}
+    witness = raw.get("initial_witness_evidence")
+    witness = witness if isinstance(witness, dict) else {}
+    witness_fingerprint = witness.get("witness_id_set_sha256")
+    clean["initial_witness_evidence"] = {
+        **{key: _mqtt_nonnegative_int(witness.get(key)) for key in (
+            "witness_count", "gateway_application_ack_count", "sqlite_acknowledged_count",
+            "persisted_telemetry_count", "persisted_receipt_count", "outbound_pending_count",
+            "duplicate_telemetry_rows", "duplicate_receipt_rows")},
+        **{key: witness.get(key) if isinstance(witness.get(key), bool) else None for key in (
+            "all_gateway_application_acked", "all_sqlite_acknowledged", "all_persisted",
+            "all_receipts_present")},
+        "witness_id_set_sha256": witness_fingerprint if isinstance(witness_fingerprint, str)
+            and re.fullmatch(r"[0-9a-f]{64}", witness_fingerprint) else None,
+    }
+    clean["initial_queue_drain_evidence"] = _sanitize_mqtt_drain_evidence(
+        raw.get("initial_queue_drain_evidence"))
+    clean["failure_time_queue_measurements"] = _sanitize_mqtt_queue_diagnostic(
+        raw.get("failure_time_queue_measurements"))
+    clean["failure_time_sender_health"] = _sanitize_mqtt_sender_progress(
+        raw.get("failure_time_sender_health"))
+    clean["failure_time_consumer_state"] = _sanitize_mqtt_consumer_diagnostic(
+        raw.get("failure_time_consumer_state"))
+    clean["failure_time_paho_summary"] = _sanitize_mqtt_paho_summary(
+        raw.get("failure_time_paho_summary"))
+    retry_categories = raw.get("failure_time_retry_categories")
+    clean["failure_time_retry_categories"] = ({key: _mqtt_nonnegative_int(value)
+        for key, value in list(retry_categories.items())[:16]
+        if isinstance(key, str) and key in PHASE252_MQTT_SAFE_RETRY_CATEGORIES
+            and _mqtt_nonnegative_int(value) is not None}
+        if isinstance(retry_categories, dict) else None)
+    clean["queue_after_source_stop"] = _sanitize_mqtt_queue_diagnostic(
+        raw.get("queue_after_source_stop"))
+    clean["queue_after_drain"] = _sanitize_mqtt_queue_diagnostic(raw.get("queue_after_drain"))
+    clean["queue_after_graceful_shutdown"] = _sanitize_mqtt_queue_diagnostic(
+        raw.get("queue_after_graceful_shutdown"))
+    clean["sender_after_source_stop"] = _sanitize_mqtt_shutdown_sender(
+        raw.get("sender_after_source_stop"))
+    clean["sender_after_graceful_shutdown"] = _sanitize_mqtt_shutdown_sender(
+        raw.get("sender_after_graceful_shutdown"))
+    progress = raw.get("gateway_shutdown_progress")
+    progress = progress if isinstance(progress, dict) else {}
+    shutdown_reason = progress.get("shutdown_reason")
+    safe_shutdown_reasons = {"normal_exit", "mqtt_sender_fatal", "signal_sigint", "signal_sigterm"}
+    clean["gateway_shutdown_progress"] = {
+        "shutdown_reason": shutdown_reason if isinstance(shutdown_reason, str)
+            and (shutdown_reason in safe_shutdown_reasons or re.fullmatch(r"signal_[a-z]{2,16}", shutdown_reason)) else None,
+        "queue_after_source_stop": _sanitize_mqtt_queue_diagnostic(progress.get("queue_after_source_stop")),
+        "queue_after_drain": _sanitize_mqtt_queue_diagnostic(progress.get("queue_after_drain")),
+        "sender_after_source_stop": _sanitize_mqtt_shutdown_sender(progress.get("sender_after_source_stop")),
+        "mqtt_transport_metrics": _sanitize_mqtt_transport_diagnostic(progress.get("mqtt_transport_metrics")),
+        "mqtt_sender_lifecycle": _sanitize_mqtt_sender_lifecycle(progress.get("mqtt_sender_lifecycle")),
+        "mqtt_sender_healthy": progress.get("mqtt_sender_healthy")
+            if isinstance(progress.get("mqtt_sender_healthy"), bool) else None,
+        "drain_timed_out": progress.get("drain_timed_out")
+            if isinstance(progress.get("drain_timed_out"), bool) else None,
+    }
     checks = raw.get("id_set_reconciliation")
     allowed_checks = ("source_equals_durable_enqueue", "durable_enqueue_equals_attempted",
         "attempted_equals_application_ack", "application_ack_equals_persisted_telemetry",
@@ -1232,6 +1584,9 @@ def sanitize_gateway_mqtt(raw, requested=False):
         "send_calls": sender.get("send_calls") if type(sender.get("send_calls")) is int and sender["send_calls"] >= 0 else None,
         "successful_send_calls": sender.get("successful_send_calls")
             if type(sender.get("successful_send_calls")) is int and sender["successful_send_calls"] >= 0 else None,
+        "application_ack_progress": sender.get("application_ack_progress")
+            if type(sender.get("application_ack_progress")) is int
+                and 0 <= sender["application_ack_progress"] <= 1_000_000_000 else None,
         "acknowledged_messages": sender.get("acknowledged_messages")
             if type(sender.get("acknowledged_messages")) is int and sender["acknowledged_messages"] >= 0 else None,
         "network_loop_alive": sender.get("network_loop_alive") if isinstance(sender.get("network_loop_alive"), bool) else None,
@@ -1915,6 +2270,44 @@ def main():
         r = sanitized_gateway_mqtt
         queue = r.get("final_queue_measurements") or {}
         scenarios = r.get("scenario_results") or {}
+        drain = r.get("initial_queue_drain_evidence") or {}
+        drain_classification = drain.get("classification") or {}
+        failure_queue = r.get("failure_time_queue_measurements") or {}
+        failure_sender = r.get("failure_time_sender_health") or {}
+        failure_sender_metrics = failure_sender.get("mqtt_transport_metrics") or {}
+        failure_consumer = r.get("failure_time_consumer_state") or {}
+        failure_consumer_metrics = failure_consumer.get("metrics") or {}
+        witness = r.get("initial_witness_evidence") or {}
+        delay_probe = drain.get("delay_probe") or {}
+        drain_samples = drain.get("samples") or []
+        drain_queue_samples = [item.get("queue") for item in drain_samples
+            if isinstance(item, dict) and isinstance(item.get("queue"), dict)]
+        oldest_pending_ages = [item.get("oldest_pending_age_seconds") for item in drain_queue_samples
+            if isinstance(item.get("oldest_pending_age_seconds"), (int, float))
+            and not isinstance(item.get("oldest_pending_age_seconds"), bool)]
+        oldest_pending_age_peak = max(oldest_pending_ages) if oldest_pending_ages else None
+        drain_peak_pending = max((item.get("pending") for item in drain_queue_samples
+            if type(item.get("pending")) is int), default=None)
+        drain_senders = [item.get("sender") for item in drain_samples
+            if isinstance(item, dict) and isinstance(item.get("sender"), dict)]
+        drain_sender = drain_senders[-1] if drain_senders else {}
+        drain_sender_metrics = drain_sender.get("mqtt_transport_metrics") or {}
+        drain_consumers = [item.get("consumer") for item in drain_samples
+            if isinstance(item, dict) and isinstance(item.get("consumer"), dict)]
+        active_worker_peak = max((item.get("metrics", {}).get("worker_active")
+            for item in drain_consumers if isinstance(item.get("metrics"), dict)
+            and type(item["metrics"].get("worker_active")) is int), default=None)
+        transaction_maxes = [((item.get("persistence_timing") or {}).get("db_transaction_ms") or {}).get("max")
+            for item in drain_consumers if isinstance(item.get("persistence_timing"), dict)
+            and isinstance((item["persistence_timing"].get("db_transaction_ms")), dict)]
+        transaction_maxes = [value for value in transaction_maxes
+            if isinstance(value, (int, float)) and not isinstance(value, bool)]
+        database_transaction_max = max(transaction_maxes) if transaction_maxes else None
+        last_drain_queue = drain_queue_samples[-1] if drain_queue_samples else {}
+        drain_retry_categories = (drain.get("failure_time_retry_categories")
+            or last_drain_queue.get("retry_categories"))
+        queue_after_source_stop = r.get("queue_after_source_stop") or {}
+        queue_after_drain = r.get("queue_after_drain") or {}
         rows += ["", "## Phase 2.5.2 protected Gateway MQTT transport",
             f"- Selected / status / passed / duration: {r.get('profile_selected')} / **{r.get('status')}** / {r.get('passed')} / {r.get('duration_seconds')} s",
             f"- Tested commit / report secret-free / final SQLite integrity: {r.get('tested_commit')} / {r.get('secret_free')} / {r.get('sqlite_integrity')}",
@@ -1923,6 +2316,16 @@ def main():
             f"- Missing / unknown / unexpected receipt / duplicate telemetry / duplicate receipt / unresolved IDs: {r.get('missing_ids')} / {r.get('unknown_ids')} / {r.get('unexpected_receipt_ids')} / {r.get('duplicate_telemetry_rows')} / {r.get('duplicate_receipt_rows')} / {r.get('unresolved_ids')}",
             f"- ID-set reconciliation and SHA-256 set fingerprints: {json.dumps(r.get('id_set_reconciliation'), sort_keys=True)} / {json.dumps(r.get('id_set_fingerprints'), sort_keys=True)}",
             f"- Final strict queue categories: {json.dumps(queue, sort_keys=True)}; SQLite integrity: {r.get('sqlite_integrity')}",
+            f"- Initial witness count / Gateway application ACK / persisted telemetry / receipts / pending / ID-set SHA-256: {witness.get('witness_count')} / {witness.get('gateway_application_ack_count')} / {witness.get('persisted_telemetry_count')} / {witness.get('persisted_receipt_count')} / {witness.get('outbound_pending_count')} / {witness.get('witness_id_set_sha256')}",
+            f"- Initial drain / observed classifications / waited / samples / peak pending / peak oldest age: {drain_classification.get('classification')} / {json.dumps(drain_classification.get('observed_classifications'), sort_keys=True)} / {drain.get('waited_seconds')} s / {drain.get('sample_count')} / {drain_peak_pending} / {oldest_pending_age_peak} s",
+            f"- Initial drain source-generation / application-ACK rate: {drain_classification.get('source_rate_per_second')} / {drain_classification.get('application_ack_rate_per_second')} per second; application-ACK delta: {drain_classification.get('application_ack_delta')}",
+            f"- Drain sender healthy / network loop / sender task / published / broker PUBACK / application ACK: {drain_sender.get('healthy')} / {drain_sender.get('network_loop_alive')} / {drain_sender.get('sender_task_alive')} / {drain_sender_metrics.get('published')} / {drain_sender_metrics.get('broker_puback')} / {drain_sender_metrics.get('application_ack')}",
+            f"- Consumer peak active workers / maximum observed DB transaction duration: {active_worker_peak} / {database_transaction_max} ms",
+            f"- Controlled persistence-delay probe enabled / passed / requested / observed / samples / active-worker samples: {delay_probe.get('enabled')} / {delay_probe.get('passed')} / {delay_probe.get('requested_delay_ms')} ms / {delay_probe.get('observed_delay_ms')} ms / {delay_probe.get('sample_count_during_delay')} / {delay_probe.get('active_worker_sample_count')}",
+            f"- Delay-window peak queue / oldest age / source rate / application-ACK rate: {delay_probe.get('queue_peak_pending_during_delay')} / {delay_probe.get('oldest_pending_age_peak_seconds_during_delay')} s / {delay_probe.get('source_generation_rate_per_second')} / {delay_probe.get('application_ack_rate_per_second')} per second",
+            f"- Initial-drain Paho errors / retry categories: {json.dumps(drain.get('paho_failure_summary'), sort_keys=True)} / {json.dumps(drain_retry_categories, sort_keys=True)}",
+            f"- Failure-time pending / in-flight / application-ACK progress / active consumer workers: {failure_queue.get('pending')} / {failure_queue.get('in_flight')} / {failure_sender_metrics.get('application_ack')} / {failure_consumer_metrics.get('worker_active')}",
+            f"- Queue pending after source stop / after drain / after graceful shutdown: {queue_after_source_stop.get('pending')} / {queue_after_drain.get('pending')} / {(r.get('queue_after_graceful_shutdown') or {}).get('pending')}",
             f"- Required scenario states: {json.dumps({key: value.get('status') for key, value in scenarios.items()}, sort_keys=True)}",
             f"- Security: tenant isolation {r.get('tenant_isolation_proven')}; unauthorized publish {r.get('unauthorized_publication_rejected')}; forged ACK {r.get('forged_ack_rejected')}; retained {r.get('retained_message_rejected')}; bad credentials {r.get('invalid_credentials_rejected')}; untrusted TLS {r.get('untrusted_tls_rejected')}",
             f"- Connection budget: {json.dumps(r.get('connection_budget'), sort_keys=True)}; runtime ownership: {json.dumps(r.get('runtime_connection_ownership'), sort_keys=True)}",

@@ -130,6 +130,8 @@ def test_focused_workflow_keeps_cloud_mqtt_opt_in_and_adds_secret_free_disposabl
     push_trigger = workflow.split("  workflow_dispatch:", 1)[0]
     assert "- 'arena/85998ca4-erp-son'" in push_trigger
     assert "tests/test_phase252_runner_contract.py" in workflow
+    assert "tests/test_mqtt_worker.py" in workflow
+    assert "PHASE252_INITIAL_DRAIN_DELAY_TEST: '1'" in workflow
     assert "tests/test_cloud_ci_setup.py" in workflow
     assert "postgres:17-alpine" in workflow
     assert "scripts/start_phase252_tls_mosquitto.sh" in workflow
@@ -147,6 +149,8 @@ def test_focused_workflow_keeps_cloud_mqtt_opt_in_and_adds_secret_free_disposabl
     assert "ERPSON_CLOUD_RUNTIME_DATABASE_URL" not in workflow
     assert "ERPSON_CLOUD_CLEANUP_DATABASE_URL" not in workflow
     assert "tests/test_phase252_api_routes.py" in workflow
+    integration_source = (ROOT / "tests/integration/test_gateway_cloud_backlog.py").read_text(encoding="utf-8")
+    assert "PHASE252_INITIAL_DRAIN_DELAY_TEST" in integration_source
     assert "tests/test_disposable_pg_preflight.py" in workflow
     assert "scripts/cloud_integration_report.py" in workflow
     assert "tests/integration/api_fixture_lifecycle.py" in workflow

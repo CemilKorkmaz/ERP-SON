@@ -37,6 +37,7 @@ class MqttIngestionConsumer:
                  before_persist: Callable[[str, str], None] | None = None,
                  before_ack_publish: Callable[[str], None] | None = None,
                  persist_batch: Callable[[list[Any]], list[dict[str, Any]]] | None = None,
+                 persist_metrics_context: Callable[[], Any] | None = None,
                  batch_size: int = 32):
         import paho.mqtt.client as mqtt
         if not 1 <= queue_size <= 128:
@@ -53,6 +54,11 @@ class MqttIngestionConsumer:
         if not 1 <= batch_size <= 50:
             raise ValueError("MQTT ingestion batch size must be bounded to 1..50 messages")
         self.persist, self.persist_batch, self.batch_size = persist, persist_batch, batch_size
+        self.persist_metrics_context = persist_metrics_context
+        self._persistence_timings: list[dict[str, float | None]] = []
+        self._worker_activity = {"batches_started": 0, "batches_completed": 0,
+            "active_workers": 0, "last_batch_started_monotonic": None,
+            "last_batch_completed_monotonic": None}
         self.telemetry_model = telemetry_model
         self.allowed_gateways = allowed_gateways
         self.telemetry_topics = []
@@ -76,7 +82,10 @@ class MqttIngestionConsumer:
         self.metrics = {"received": 0, "accepted": 0, "duplicates": 0, "rejected": 0,
                         "queue_full": 0, "ack_published": 0, "ack_publish_error": 0,
                         "connect_rejected": 0, "subscribe_rejected": 0,
-                        "worker_count": worker_count}
+                        "worker_count": worker_count, "worker_active": 0,
+                        "worker_batches_started": 0, "worker_batches_completed": 0,
+                        "persist_batch_count": 0, "persist_message_count": 0,
+                        "persist_failure_count": 0}
         self._metrics_lock = threading.Lock()
         self._workers = [threading.Thread(target=self._consume,
             name=f"mqtt-ingestion-db-worker-{index + 1}", daemon=True)
@@ -98,6 +107,91 @@ class MqttIngestionConsumer:
     def _increment_metric(self, name: str, amount: int = 1) -> None:
         with self._metrics_lock:
             self.metrics[name] += amount
+
+    def _worker_batch_started(self) -> None:
+        now = time.monotonic()
+        with self._metrics_lock:
+            self.metrics["worker_active"] += 1
+            self.metrics["worker_batches_started"] += 1
+            self._worker_activity["active_workers"] = self.metrics["worker_active"]
+            self._worker_activity["batches_started"] += 1
+            self._worker_activity["last_batch_started_monotonic"] = now
+
+    def _worker_batch_completed(self) -> None:
+        now = time.monotonic()
+        with self._metrics_lock:
+            self.metrics["worker_active"] = max(0, self.metrics["worker_active"] - 1)
+            self.metrics["worker_batches_completed"] += 1
+            self._worker_activity["active_workers"] = self.metrics["worker_active"]
+            self._worker_activity["batches_completed"] += 1
+            self._worker_activity["last_batch_completed_monotonic"] = now
+
+    def _record_persistence_timing(self, metrics: dict[str, Any] | None,
+                                   wall_ms: float, message_count: int,
+                                   succeeded: bool) -> None:
+        def finite(value: Any) -> float | None:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            value = float(value)
+            return round(value, 3) if 0 <= value < 3_600_000 else None
+
+        measured_transaction = bool(metrics and metrics.get("transaction_started") is True)
+        row = {
+            "batch_wall_ms": finite(wall_ms),
+            "db_transaction_ms": finite(metrics.get("db_transaction_ms"))
+                if measured_transaction else None,
+            "transaction_execution_ms": finite(metrics.get("transaction_execution_ms"))
+                if measured_transaction else None,
+            "commit_ms": finite(metrics.get("commit_ms"))
+                if measured_transaction and metrics.get("commit_observed") is True else None,
+            "pool_acquisition_ms": finite(metrics.get("pool_acquisition_ms"))
+                if measured_transaction else None,
+        }
+        with self._metrics_lock:
+            self.metrics["persist_batch_count"] += 1
+            self.metrics["persist_message_count"] += max(0, int(message_count))
+            if not succeeded:
+                self.metrics["persist_failure_count"] += 1
+            self._persistence_timings.append(row)
+            if len(self._persistence_timings) > 512:
+                del self._persistence_timings[:len(self._persistence_timings) - 512]
+
+    @staticmethod
+    def _timing_summary(values: list[float]) -> dict[str, float | int | None]:
+        ordered = sorted(values)
+        if not ordered:
+            return {"count": 0, "total": None, "p50": None, "p95": None, "max": None}
+        return {"count": len(ordered), "total": round(sum(ordered), 3),
+            "p50": round(ordered[int((len(ordered) - 1) * .5)], 3),
+            "p95": round(ordered[int((len(ordered) - 1) * .95)], 3),
+            "max": round(ordered[-1], 3)}
+
+    def diagnostic_snapshot(self) -> dict[str, Any]:
+        """Return bounded worker/depth/transaction evidence for the protected cloud-test route."""
+        now = time.monotonic()
+        with self._metrics_lock:
+            activity = dict(self._worker_activity)
+            metrics = {key: value for key, value in self.metrics.items()
+                if isinstance(value, int) and not isinstance(value, bool)}
+            rows = list(self._persistence_timings)
+        worker_activity = {
+            "batches_started": int(activity["batches_started"]),
+            "batches_completed": int(activity["batches_completed"]),
+            "active_workers": int(activity["active_workers"]),
+            "seconds_since_last_batch_started": (round(max(0.0,
+                now - activity["last_batch_started_monotonic"]), 3)
+                if isinstance(activity.get("last_batch_started_monotonic"), (int, float)) else None),
+            "seconds_since_last_batch_completed": (round(max(0.0,
+                now - activity["last_batch_completed_monotonic"]), 3)
+                if isinstance(activity.get("last_batch_completed_monotonic"), (int, float)) else None),
+        }
+        timing = {}
+        for key in ("batch_wall_ms", "db_transaction_ms", "transaction_execution_ms",
+                    "commit_ms", "pool_acquisition_ms"):
+            timing[key] = self._timing_summary([float(row[key]) for row in rows
+                if isinstance(row.get(key), (int, float)) and not isinstance(row.get(key), bool)])
+        return {"metrics": metrics, "worker_activity": worker_activity,
+            "persistence_timing": timing, "persistence_timing_window_batches": len(rows)}
 
     @staticmethod
     def _identity_key(identity: tuple[str, str, str]) -> str:
@@ -160,12 +254,32 @@ class MqttIngestionConsumer:
             # The Gateway retains and retries the stable SQLite message ID.
             self._increment_metric("queue_full")
 
+    def _persist_batch_observed(self, payloads: list[Any]) -> list[dict[str, Any]]:
+        started = time.perf_counter()
+        metrics: dict[str, Any] | None = None
+        succeeded = False
+        try:
+            if self.persist_metrics_context is None:
+                result = self.persist_batch(payloads)
+            else:
+                with self.persist_metrics_context() as context_metrics:
+                    metrics = context_metrics if isinstance(context_metrics, dict) else None
+                    result = self.persist_batch(payloads)
+            if not isinstance(result, list) or len(result) != len(payloads):
+                raise RuntimeError("MQTT batch persistence returned an invalid outcome set")
+            succeeded = True
+            return result
+        finally:
+            self._record_persistence_timing(metrics,
+                (time.perf_counter() - started) * 1000, len(payloads), succeeded)
+
     def _consume(self) -> None:
         while not self._stopping.is_set() or (self._drain_after_stop and not self._queue.empty()):
             try:
                 first = self._queue.get(timeout=.2)
             except queue.Empty:
                 continue
+            self._worker_batch_started()
             items = [first]
             if self.persist_batch:
                 collect_until = time.monotonic() + .01
@@ -192,9 +306,8 @@ class MqttIngestionConsumer:
                         grouped.setdefault(item.identity, []).append(index)
                     for indexes in grouped.values():
                         try:
-                            result = self.persist_batch([items[index].payload for index in indexes])
-                            if not isinstance(result, list) or len(result) != len(indexes):
-                                raise RuntimeError("MQTT batch persistence returned an invalid outcome set")
+                            result = self._persist_batch_observed(
+                                [items[index].payload for index in indexes])
                             for index, outcome in zip(indexes, result):
                                 outcomes[index] = outcome
                         except Exception:
@@ -239,6 +352,7 @@ class MqttIngestionConsumer:
             finally:
                 for _item in items:
                     self._queue.task_done()
+                self._worker_batch_completed()
 
     def close(self, drain_timeout: float = 5.0) -> None:
         self._accepting.clear()

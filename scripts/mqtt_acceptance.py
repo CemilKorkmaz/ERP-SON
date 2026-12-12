@@ -146,6 +146,34 @@ def _valid_metric_summary(value: Any, *, name: str, failures: list[str]) -> None
 def _phase252_acceptance(report: dict[str, Any]) -> list[str]:
     failures: list[str] = []
 
+    witness = report.get("initial_witness_evidence")
+    witness_counts = ("witness_count", "gateway_application_ack_count",
+        "sqlite_acknowledged_count", "persisted_telemetry_count", "persisted_receipt_count")
+    if (not isinstance(witness, dict)
+            or any(type(witness.get(key)) is not int or witness[key] < 0 for key in witness_counts)
+            or witness.get("witness_count", 0) <= 0
+            or any(witness.get(key) != witness.get("witness_count") for key in witness_counts[1:])
+            or not isinstance(witness.get("witness_id_set_sha256"), str)
+            or len(witness["witness_id_set_sha256"]) != 64
+            or any(char not in "0123456789abcdef" for char in witness["witness_id_set_sha256"])
+            or any(witness.get(key) is not True for key in (
+                "all_gateway_application_acked", "all_sqlite_acknowledged",
+                "all_persisted", "all_receipts_present"))
+            or witness.get("outbound_pending_count") != 0
+            or witness.get("duplicate_telemetry_rows") != 0
+            or witness.get("duplicate_receipt_rows") != 0):
+        failures.append("initial_witness_ack_and_persistence_unverified")
+    drain = report.get("initial_queue_drain_evidence")
+    if (not isinstance(drain, dict) or drain.get("drained") is not True
+            or drain.get("timed_out") is not False
+            or type(drain.get("sample_count")) is not int or drain["sample_count"] <= 0
+            or not isinstance(drain.get("queue_at_drain_start"), dict)):
+        failures.append("initial_queue_drain_diagnostic_unavailable")
+    elif (isinstance(drain.get("delay_probe"), dict)
+            and drain["delay_probe"].get("enabled") is True
+            and drain["delay_probe"].get("passed") is not True):
+        failures.append("initial_drain_delay_probe_failed")
+
     count_fields = (
         "independent_source_count", "durable_enqueue_count", "attempted_count",
         "application_ack_count", "telemetry_count", "receipt_count",
@@ -207,8 +235,8 @@ def _phase252_acceptance(report: dict[str, Any]) -> list[str]:
     sender = report.get("sender_health_evidence")
     if (not isinstance(sender, dict) or sender.get("healthy") is not True
             or type(sender.get("metric_sample_count")) is not int or sender["metric_sample_count"] <= 0
-            or type(sender.get("send_calls")) is not int or sender["send_calls"] <= 0
-            or type(sender.get("successful_send_calls")) is not int or sender["successful_send_calls"] <= 0
+            or type(sender.get("application_ack_progress")) is not int
+                or sender["application_ack_progress"] <= 0
             or sender.get("network_loop_alive") is not True
             or sender.get("sender_task_alive") is not True):
         failures.append("mqtt_sender_health_evidence_unavailable")

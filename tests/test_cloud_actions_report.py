@@ -324,7 +324,8 @@ def test_phase252_mqtt_cloud_report_sanitizes_runtime_pool_evidence_and_raw_ids(
             "sqlstate_counts": {"53300": 1, "NOT_A_CODE": 5},
             "error_category_counts": {"postgres_connection_limit": 1, "private": 3}},
         "sender_health_evidence": {"metric_sample_count": 19, "healthy": True,
-            "send_calls": 12, "successful_send_calls": 11, "acknowledged_messages": 30,
+            "send_calls": 12, "successful_send_calls": 11, "application_ack_progress": 30,
+            "acknowledged_messages": 30,
             "network_loop_alive": True, "sender_task_alive": True,
             "last_exception_class": "MqttPublishFailure", "url": "mqtts://private"},
         "paho_failure_summary": {"failure_event_count": 2, "recoverable_event_count": 2,
@@ -332,6 +333,109 @@ def test_phase252_mqtt_cloud_report_sanitizes_runtime_pool_evidence_and_raw_ids(
                 {"code": 5, "symbol": "PRIVATE_SECRET", "count": 9},
                 {"code": 6, "symbol": ["PRIVATE_SECRET"], "count": 1}],
             "exception_classes": ["MqttPublishFailure", "mqtts://private"]},
+        "initial_witness_evidence": {"witness_count": 3,
+            "gateway_application_ack_count": 3, "sqlite_acknowledged_count": 3,
+            "persisted_telemetry_count": 3, "persisted_receipt_count": 3,
+            "outbound_pending_count": 0, "duplicate_telemetry_rows": 0,
+            "duplicate_receipt_rows": 0, "all_gateway_application_acked": True,
+            "all_sqlite_acknowledged": True, "all_persisted": True,
+            "all_receipts_present": True, "witness_id_set_sha256": "a" * 64,
+            "private_message_id": "PRIVATE_INITIAL_WITNESS_ID"},
+        "initial_queue_drain_evidence": {
+            "drain_timeout_seconds": 20, "sampling_interval_seconds": .5,
+            "initial_source_count": 3, "initial_application_ack_count": 3,
+            "drained": False, "timed_out": True, "waited_seconds": 20,
+            "sample_count": 2, "queue_samples_unavailable": 0,
+            "queue_at_drain_start": {"pending": 1, "live_pending": 1,
+                "history_pending": 0, "in_flight": 1, "blocked_pending": 0,
+                "failed": 0, "error_queue": 0, "retry_deferred": 0,
+                "oldest_pending_age_seconds": 2.5,
+                "retry_categories": {"mqtt_publish_conn_lost": 1,
+                    "private diagnostic details": 9}, "message_id": "PRIVATE_INITIAL_DRAIN_ID"},
+            "queue_at_timeout": {"pending": 1, "live_pending": 1,
+                "history_pending": 0, "in_flight": 1, "blocked_pending": 0,
+                "failed": 0, "error_queue": 0, "retry_deferred": 0,
+                "source_read_count": 5, "application_ack_count": 3},
+            "samples": [{"sample_stage": "timeout", "elapsed_seconds": 20,
+                "sampled_unix_seconds": 1760000000.5,
+                "observation_duration_ms": 1.2,
+                "queue": {"pending": 1, "live_pending": 1, "history_pending": 0,
+                    "in_flight": 1, "blocked_pending": 0, "failed": 0,
+                    "error_queue": 0, "retry_deferred": 0},
+                "sender": {"successful_send_calls": 9, "send_calls": 11,
+                    "acknowledged_messages": 3, "mqtt_transport_metrics": {
+                        "published": 8, "broker_puback": 8, "application_ack": 0,
+                        "application_ack_latency_ms": {"count": 0, "p50": None,
+                            "p95": None, "max": None}, "private": "DROP_ME"}},
+                "consumer": {"sample_age_seconds": .1, "sample_count": 8,
+                    "queue_size": 1, "unfinished_tasks": 1, "worker_count": 2,
+                    "workers_alive": 2, "worker_active": 1,
+                    "worker_batches_started": 8, "worker_batches_completed": 7,
+                    "persist_batch_count": 7, "persist_message_count": 8,
+                    "persist_failure_count": 0, "accepted": 0, "ack_published": 3,
+                    "active_workers": 1, "batches_started": 8, "batches_completed": 7,
+                    "seconds_since_last_batch_started": .1,
+                    "seconds_since_last_batch_completed": .2,
+                    "persistence_timing": {"db_transaction_ms": {"count": 7,
+                        "total": 14, "p50": 2, "p95": 3, "max": 4}},
+                    "persistence_timing_window_batches": 7,
+                    "password": "REPORT_SECRET"},
+                "source_rate_per_second": 1, "application_ack_rate_per_second": 0}],
+            "classification": {"classification": "application_ack_delay_or_loss",
+                "observed_classifications": ["application_ack_delay_or_loss", "private-class"],
+                "pending_delta": 1, "peak_pending": 2, "small_queue_limit": 3,
+                "growing_backlog_windows": 0, "published_delta": 5,
+                "broker_puback_delta": 5, "application_ack_delta": 0,
+                "sender_healthy": True,
+                "source_rate_per_second": 1, "application_ack_rate_per_second": 0,
+                "message_id": "PRIVATE_INITIAL_DRAIN_ID"},
+            "delay_probe": {"enabled": True, "requested_delay_ms": 4500,
+                "fault_entered": True, "fault_applied": True,
+                "fingerprint_match": True, "fault_delay_matches": True,
+                "observed_delay_ms": 4510, "sample_count_during_delay": 8,
+                "queue_peak_pending_during_delay": 1,
+                "oldest_pending_age_peak_seconds_during_delay": 4.5,
+                "active_worker_sample_count": 8,
+                "source_generation_rate_per_second": 1.5,
+                "application_ack_rate_per_second": .5,
+                "application_ack_delta": 2, "passed": True,
+                "private_message_id": "PRIVATE_INITIAL_DRAIN_ID"},
+            "paho_failure_summary": {"failure_event_count": 1,
+                "recoverable_event_count": 1,
+                "paho_return_codes": [{"code": 7, "symbol": "CONN_LOST", "count": 1}],
+                "exception_classes": ["ConnectionError"]},
+            "failure_time_sender_progress": {"successful_send_calls": 9,
+                "send_calls": 11, "acknowledged_messages": 3,
+                "mqtt_transport_metrics": {"application_ack": 0, "published": 8,
+                    "broker_puback": 8}},
+            "failure_time_consumer_state": {"sample_age_seconds": .1,
+                "metrics": {"worker_active": 1, "accepted": 0, "ack_published": 3},
+                "worker_activity": {"active_workers": 1, "batches_started": 8,
+                    "batches_completed": 7}},
+            "failure_time_paho_summary": {"failure_event_count": 0,
+                "recoverable_event_count": 0, "paho_return_codes": [],
+                "exception_classes": []},
+            "failure_time_retry_categories": {"mqtt_publish_conn_lost": 1,
+                "raw secret": 7},
+            "diagnostic_collection_complete": True,
+        },
+        "failure_time_queue_measurements": {"pending": 1, "live_pending": 1,
+            "in_flight": 1, "private": "DROP_ME"},
+        "queue_after_source_stop": {"pending": 1, "live_pending": 1,
+            "in_flight": 1, "application_ack_count": 3},
+        "queue_after_drain": {"pending": 0, "in_flight": 0},
+        "queue_after_graceful_shutdown": None,
+        "sender_after_source_stop": {"mqtt_transport_metrics": {
+            "published": 10, "broker_puback": 9, "application_ack": 8,
+            "private": "DROP_ME"}, "mqtt_sender_lifecycle": {
+                "healthy": True, "successful_send_calls": 8, "last_ack_count": 1}},
+        "gateway_shutdown_progress": {"shutdown_reason": "normal_exit",
+            "queue_after_source_stop": {"pending": 1},
+            "queue_after_drain": {"pending": 0},
+            "sender_after_source_stop": {"mqtt_transport_metrics": {
+                "application_ack": 8}},
+            "mqtt_sender_lifecycle": {"healthy": True, "successful_send_calls": 8},
+            "mqtt_sender_healthy": True, "drain_timed_out": False},
         "connection_budget": {
             "role_limit": 4, "api_pool_size": 3, "max_overflow": 0,
             "reserved_connections": 1, "planned_total_with_reserve": 4,
@@ -352,7 +456,9 @@ def test_phase252_mqtt_cloud_report_sanitizes_runtime_pool_evidence_and_raw_ids(
     assert result.returncode != 0
     rendered = (output / "cloud-integration-report.json").read_text()
     markdown = (output / "cloud-integration-report.md").read_text()
-    for forbidden in ("REPORT_SECRET", "JWT", "RAW_PHASE252_ID", "postgresql://"):
+    for forbidden in ("REPORT_SECRET", "JWT", "RAW_PHASE252_ID", "PRIVATE_INITIAL_DRAIN_ID",
+                      "PRIVATE_INITIAL_WITNESS_ID", "postgresql://",
+                      "private diagnostic details", "raw secret"):
         assert forbidden not in rendered + markdown
     report = json.loads(rendered)
     budget = report["gateway_mqtt_phase252"]["connection_budget"]
@@ -367,6 +473,43 @@ def test_phase252_mqtt_cloud_report_sanitizes_runtime_pool_evidence_and_raw_ids(
     assert clean_mqtt["database_sqlstate_summary"]["sqlstate_counts"] == {"53300": 1}
     assert clean_mqtt["database_sqlstate_summary"]["error_category_counts"] == {"postgres_connection_limit": 1}
     assert clean_mqtt["sender_health_evidence"]["healthy"] is True
+    assert clean_mqtt["sender_health_evidence"]["application_ack_progress"] == 30
+    witness = clean_mqtt["initial_witness_evidence"]
+    assert witness["witness_count"] == witness["gateway_application_ack_count"] == 3
+    assert witness["persisted_telemetry_count"] == witness["persisted_receipt_count"] == 3
+    assert witness["all_gateway_application_acked"] is True
+    assert witness["all_persisted"] is witness["all_receipts_present"] is True
+    drain = clean_mqtt["initial_queue_drain_evidence"]
+    assert drain["timed_out"] is True
+    assert drain["queue_at_drain_start"]["pending"] == 1
+    assert drain["queue_at_timeout"]["application_ack_count"] == 3
+    assert drain["classification"]["classification"] == "application_ack_delay_or_loss"
+    assert drain["classification"]["application_ack_delta"] == 0
+    assert drain["samples"][0]["sender"]["mqtt_transport_metrics"]["application_ack"] == 0
+    assert drain["samples"][0]["sender"]["mqtt_transport_metrics"][
+        "application_ack_latency_ms"]["p50"] is None
+    assert drain["samples"][0]["consumer"]["metrics"]["worker_active"] == 1
+    assert drain["samples"][0]["consumer"]["metrics"]["persist_batch_count"] == 7
+    assert drain["samples"][0]["consumer"]["persistence_timing"][
+        "db_transaction_ms"]["p95"] == 3
+    assert drain["samples"][0]["sampled_unix_seconds"] == 1760000000.5
+    assert drain["queue_at_timeout"]["oldest_pending_age_seconds"] is None
+    assert drain["classification"]["observed_classifications"] == [
+        "application_ack_delay_or_loss"]
+    assert drain["delay_probe"]["passed"] is True
+    assert drain["delay_probe"]["observed_delay_ms"] == 4510
+    assert drain["paho_failure_summary"]["paho_return_codes"] == [
+        {"code": 7, "symbol": "CONN_LOST", "count": 1}]
+    assert drain["queue_at_drain_start"]["retry_categories"] == {"mqtt_publish_conn_lost": 1}
+    assert clean_mqtt["failure_time_queue_measurements"]["pending"] == 1
+    assert clean_mqtt["queue_after_source_stop"]["pending"] == 1
+    assert clean_mqtt["queue_after_drain"]["pending"] == 0
+    assert clean_mqtt["gateway_shutdown_progress"]["shutdown_reason"] == "normal_exit"
+    assert clean_mqtt["sender_after_source_stop"]["mqtt_transport_metrics"]["application_ack"] == 8
+    assert "application_ack_delay_or_loss" in markdown
+    assert "Initial witness count / Gateway application ACK / persisted telemetry" in markdown
+    assert "Controlled persistence-delay probe" in markdown
+    assert "Failure-time pending / in-flight / application-ACK progress" in markdown
     assert clean_mqtt["paho_failure_summary"]["paho_return_codes"] == [
         {"code": 4, "symbol": "CONN_REFUSED", "count": 2}]
     assert "mqtts://private" not in rendered + markdown

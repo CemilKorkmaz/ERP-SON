@@ -160,6 +160,79 @@ def test_consumer_batches_database_commit_before_per_message_application_acks():
     consumer.close()
 
 
+def test_delayed_cloud_test_persistence_stays_visible_as_active_worker_until_application_ack(tmp_path):
+    import hashlib
+    from backend.app.main import TelemetryIn
+    from backend.app.mqtt_test_faults import MqttTestFaults
+
+    body = make_payload()
+    message_id = body["message_id"]
+    fingerprint = hashlib.sha256(message_id.encode()).hexdigest()
+    (tmp_path / "fault-plan.json").write_text(json.dumps({
+        "delay_before_persist_sha256": fingerprint,
+        "delay_before_persist_ms": 2000,
+    }), encoding="utf-8")
+    faults = MqttTestFaults(tmp_path)
+    persistence_started = threading.Event()
+
+    def persist_batch(payloads):
+        persistence_started.set()
+        return [{"accepted": True, "duplicate": False} for _payload in payloads]
+
+    consumer, client = make_consumer(lambda _payload: True, telemetry_model=TelemetryIn,
+        persist_batch=persist_batch, before_persist=faults.before_persist, worker_count=1)
+    send(consumer, body)
+    entered_path = tmp_path / "persist-delay-entered.json"
+    deadline = time.monotonic() + 2
+    while not entered_path.is_file() and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert entered_path.is_file()
+    entered = json.loads(entered_path.read_text(encoding="utf-8"))
+    assert entered["message_id_sha256"] == fingerprint
+    assert entered["requested_delay_ms"] == 2000
+    assert message_id not in json.dumps(entered)
+
+    # A two-second pre-persistence delay spans several 500 ms health-sampler ticks.
+    samples = []
+    while not persistence_started.is_set():
+        sample = consumer.diagnostic_snapshot()
+        samples.append(sample)
+        if persistence_started.wait(.4):
+            break
+    active_samples = [sample for sample in samples
+        if sample["metrics"]["worker_active"] == 1
+        and sample["worker_activity"]["active_workers"] == 1]
+    assert len(active_samples) >= 3
+    assert all(sample["metrics"]["persist_batch_count"] == 0
+        and sample["metrics"]["accepted"] == 0
+        and sample["metrics"]["ack_published"] == 0
+        and sample["worker_activity"]["batches_completed"] == 0
+        for sample in active_samples)
+
+    applied_path = tmp_path / "persist-delay-applied.json"
+    deadline = time.monotonic() + 2
+    while not applied_path.is_file() and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert applied_path.is_file()
+    applied = json.loads(applied_path.read_text(encoding="utf-8"))
+    assert applied["message_id_sha256"] == fingerprint
+    assert applied["requested_delay_ms"] == 2000
+    assert applied["observed_delay_ms"] >= 1900
+    assert message_id not in json.dumps(applied)
+
+    consumer._queue.join()
+    final = consumer.diagnostic_snapshot()
+    assert len(client.published) == 1
+    assert client.published[0][1]["accepted"] is True
+    assert final["metrics"]["accepted"] == final["metrics"]["ack_published"] == 1
+    assert final["metrics"]["persist_batch_count"] == 1
+    assert final["worker_activity"]["active_workers"] == 0
+    assert final["persistence_timing"]["batch_wall_ms"]["count"] == 1
+    assert final["persistence_timing"]["db_transaction_ms"]["count"] == 0
+    assert final["persistence_timing"]["db_transaction_ms"]["p50"] is None
+    consumer.close()
+
+
 def test_consumer_keeps_batched_persistence_scoped_to_one_gateway():
     from backend.app.main import TelemetryIn
     second_identity = ("demo-tenant", "other-factory", "other-gateway")

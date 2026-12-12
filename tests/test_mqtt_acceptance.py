@@ -53,11 +53,26 @@ def valid_report():
         "historical_seed_count": 3500,
         "live_source_ids_during_history": 3,
         "sender_lifecycle_healthy": True,
+        "initial_witness_evidence": {
+            "witness_count": 3, "gateway_application_ack_count": 3,
+            "sqlite_acknowledged_count": 3, "persisted_telemetry_count": 3,
+            "persisted_receipt_count": 3, "outbound_pending_count": 0,
+            "duplicate_telemetry_rows": 0, "duplicate_receipt_rows": 0,
+            "all_gateway_application_acked": True, "all_sqlite_acknowledged": True,
+            "all_persisted": True, "all_receipts_present": True,
+            "witness_id_set_sha256": "a" * 64,
+        },
+        "initial_queue_drain_evidence": {
+            "drained": True, "timed_out": False, "sample_count": 1,
+            "queue_at_drain_start": {key: 0 for key in FINAL_QUEUE_KEYS},
+            "delay_probe": {"enabled": False, "passed": None},
+        },
         "unexplained_sqlstate_error_count": 0,
         "database_sqlstate_summary": {"failure_event_count": 0,
             "sqlstate_counts": {}, "error_category_counts": {}},
         "sender_health_evidence": {"metric_sample_count": 1, "healthy": True,
-            "send_calls": 1, "successful_send_calls": 1, "acknowledged_messages": 1,
+            "send_calls": 1, "successful_send_calls": 0, "application_ack_progress": 1,
+            "acknowledged_messages": 1,
             "network_loop_alive": True, "sender_task_alive": True},
         "paho_failure_summary": {"failure_event_count": 0, "recoverable_event_count": 0,
             "paho_return_codes": [], "exception_classes": []},
@@ -236,3 +251,25 @@ def test_acceptance_requires_sender_health_paho_and_sqlstate_summaries():
     assert "mqtt_sender_health_evidence_unavailable" in failures
     assert "mqtt_paho_diagnostic_summary_unavailable" in failures
     assert "database_sqlstate_summary_unavailable" in failures
+
+
+def test_send_call_success_without_application_ack_progress_is_not_delivery_evidence():
+    report = valid_report()
+    report["sender_health_evidence"].update({
+        "successful_send_calls": 100, "application_ack_progress": 0,
+    })
+    failures = evaluate_mqtt_acceptance(report)
+    assert "mqtt_sender_health_evidence_unavailable" in failures
+
+
+def test_acceptance_requires_persisted_initial_witness_and_enabled_delay_probe():
+    report = valid_report()
+    report["initial_witness_evidence"]["persisted_receipt_count"] = 2
+    report["initial_queue_drain_evidence"]["delay_probe"] = {
+        "enabled": True, "passed": False,
+    }
+
+    failures = evaluate_mqtt_acceptance(report)
+
+    assert "initial_witness_ack_and_persistence_unverified" in failures
+    assert "initial_drain_delay_probe_failed" in failures
