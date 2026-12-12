@@ -140,7 +140,10 @@ def test_focused_workflow_keeps_cloud_mqtt_opt_in_and_adds_secret_free_disposabl
     )
     assert delay_step and "if: always()" in delay_step["step"]
     assert "Publish sanitized Phase 2.5.2 execution evidence" in workflow
-    assert "::notice title=Phase 2.5.2 sanitized execution evidence::" in workflow
+    assert "::notice title={title}::" in workflow
+    assert 'emit_notice("Phase 2.5.2 sanitized outcome"' in workflow
+    assert 'emit_notice("Phase 2.5.2 sanitized delivery metrics"' in workflow
+    assert 'emit_notice("Phase 2.5.2 sanitized persistence delay"' in workflow
     assert "source_ack_measurements" in workflow
     assert "sender_health_evidence" in workflow
     assert "phase252-sustained-delay.json" in workflow

@@ -2673,7 +2673,10 @@ def _startup_log_diagnostic(log_path: Path) -> dict[str, Any] | None:
         stripped = bounded_line.strip()
         if "Traceback (most recent call last):" in stripped:
             result["traceback_seen"] = True
-        frame = re.search(r"""\bFile\s+['\"]([^'\"]+)['\"],\s+line\s+(\d+),\s+in\s+([A-Za-z_][A-Za-z0-9_]*)""", stripped)
+        if re.search(r"Fatal Python error: Segmentation fault", stripped, re.IGNORECASE):
+            result["traceback_seen"] = True
+            result["exception_class"] = "SegmentationFault"
+        frame = re.search(r"""\bFile\s+['\"]([^'\"]+)['\"],\s+line\s+(\d+),?\s+in\s+([A-Za-z_][A-Za-z0-9_]*)""", stripped)
         if frame and len(result["traceback_frames"]) < 8:
             result["traceback_frames"].append({
                 "function": frame.group(3), "line": int(frame.group(2))})

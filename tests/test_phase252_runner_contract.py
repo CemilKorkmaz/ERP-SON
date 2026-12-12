@@ -1253,6 +1253,26 @@ def test_api_startup_log_summary_exports_only_safe_failure_classes(tmp_path):
     assert "PRIVATE" not in json.dumps(result)
 
 
+def test_gateway_faulthandler_diagnostic_keeps_native_crash_frames_path_free(tmp_path):
+    log = tmp_path / "gateway-native-crash.log"
+    log.write_text(
+        "Fatal Python error: Segmentation fault\n"
+        "Current thread 0x000000000000 (most recent call first):\n"
+        '  File "/private/worktree/gateway/core.py", line 612 in _send_batch_once\n',
+        encoding="utf-8")
+    result = _startup_log_diagnostic(log)
+    assert result == {
+        "category": None,
+        "stage": None,
+        "exception_class": "SegmentationFault",
+        "traceback_seen": True,
+        "error_line_seen": True,
+        "line_count": 3,
+        "traceback_frames": [{"function": "_send_batch_once", "line": 612}],
+    }
+    assert "/private" not in json.dumps(result)
+
+
 def test_runner_rejects_timezone_naive_timestamps():
     assert _parse_time("2026-12-11T12:00:00") is None
     parsed = _parse_time("2026-12-11T12:00:00+03:00")

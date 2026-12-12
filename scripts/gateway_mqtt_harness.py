@@ -407,7 +407,7 @@ class MqttGatewayProcess:
         self.startup_offset = self.log_path.stat().st_size
         stream = self.log_path.open("ab")
         self.process = subprocess.Popen(
-            [sys.executable, str(ROOT / "gateway/core.py"), "--config", str(self.config_path)],
+            [sys.executable, "-X", "faulthandler", str(ROOT / "gateway/core.py"), "--config", str(self.config_path)],
             cwd=ROOT, env=self.env, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
             close_fds=True, start_new_session=True,
         )
