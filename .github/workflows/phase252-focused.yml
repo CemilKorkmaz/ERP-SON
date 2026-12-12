@@ -56,6 +56,7 @@ jobs:
       ERPSON_CI_ROLE_SETUP_E2E: '1'
       ERPSON_DISPOSABLE_PG_E2E: '1'
       PHASE252_INITIAL_DRAIN_DELAY_TEST: '1'
+      ERPSON_PHASE252_SUSTAINED_DELAY_TEST: '1'
       ERPSON_CI_ROLE_TEST_URL: postgresql+psycopg://postgres:postgres@localhost:5432/erp_phase252_focused
       ERPSON_MQTT_TEST_ENABLE: '1'
     services:
@@ -108,6 +109,13 @@ jobs:
           source "$RUNNER_TEMP/cloud-mqtt-env.sh"
           pytest -q -s --tb=short \
             tests/integration/test_gateway_cloud_backlog.py::test_phase252_disposable_postgres_mqtt_acceptance
+      - name: Verify sustained MQTT persistence delay over TLS and disposable PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/cloud-mqtt-env.sh"
+          pytest -q -s --tb=short \
+            tests/integration/test_gateway_cloud_backlog.py::test_phase252_sustained_mqtt_persistence_delay_exposes_backlog_and_preserves_commit_ack_order
       - name: Ensure a bounded sanitized Phase 2.5.2 report exists
         if: always()
         shell: bash

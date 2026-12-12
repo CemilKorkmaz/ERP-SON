@@ -132,6 +132,8 @@ def test_focused_workflow_keeps_cloud_mqtt_opt_in_and_adds_secret_free_disposabl
     assert "tests/test_phase252_runner_contract.py" in workflow
     assert "tests/test_mqtt_worker.py" in workflow
     assert "PHASE252_INITIAL_DRAIN_DELAY_TEST: '1'" in workflow
+    assert "ERPSON_PHASE252_SUSTAINED_DELAY_TEST: '1'" in workflow
+    assert "test_phase252_sustained_mqtt_persistence_delay_exposes_backlog_and_preserves_commit_ack_order" in workflow
     assert "tests/test_cloud_ci_setup.py" in workflow
     assert "postgres:17-alpine" in workflow
     assert "scripts/start_phase252_tls_mosquitto.sh" in workflow

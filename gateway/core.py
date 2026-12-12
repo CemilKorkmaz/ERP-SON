@@ -1350,6 +1350,7 @@ def run_http_gateway(config_path: str) -> None:
                                     error_class=type(exc).__name__
                             task_health.append({"name":task.get_name(),"done":task.done(),
                                 "cancelled":task.cancelled(),"exception_class":error_class})
+                        snapshot["sampled_unix_seconds"]=round(time.time(),3)
                         snapshot["mqtt_delivery"]=delivery.metrics_snapshot()
                         snapshot["mqtt_scheduler"]={**mqtt_scheduler,
                             "sender_tasks":task_health,
