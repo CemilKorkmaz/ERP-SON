@@ -155,7 +155,42 @@ jobs:
           text = "# Phase 2.5.2 sanitized CI evidence\n\n```json\n" + \
               json.dumps(safe, sort_keys=True, separators=(",", ":")) + "\n```\n"
           summary_path.open("a", encoding="utf-8").write(text)
-          print(json.dumps(safe, sort_keys=True, separators=(",", ":")))
+          measurements = report.get("measurements")
+          measurements = measurements if isinstance(measurements, dict) else {}
+          notice = {
+              "tested_commit": report.get("tested_commit"),
+              "status": report.get("status"),
+              "failure_stage": report.get("failure_stage"),
+              "failure_code": report.get("failure_code"),
+              "scenario_results": report.get("scenario_results"),
+              "readiness": {key: readiness.get(key) for key in (
+                  "readiness_passed", "timed_out", "classification", "waited_seconds",
+                  "timeout_seconds", "sample_count", "progress_window_count", "source_delta",
+                  "application_ack_delta", "source_rate_per_second",
+                  "application_ack_rate_per_second", "peak_pending",
+                  "peak_oldest_live_pending_age_seconds", "sender_observation_count",
+                  "gateway_process_alive_sample_count", "sender_healthy_sample_count",
+                  "consumer_healthy_sample_count", "reason_codes")},
+              "delay_probe": readiness.get("delay_probe"),
+              "source_ack_measurements": {key: measurements.get(key) for key in (
+                  "source_to_application_ack_ms", "publish_frequency_per_second",
+                  "throughput_messages_per_second", "source_cadence_seconds",
+                  "retry_count", "max_inflight")},
+              "latency_populations_ms": report.get("latency_populations_ms"),
+              "sender_health_evidence": report.get("sender_health_evidence"),
+              "sender_after_graceful_shutdown": report.get("sender_after_graceful_shutdown"),
+              "phase_cohort_reconciliation": report.get("phase_cohort_reconciliation"),
+              "equivalent_steady_state_comparison": report.get("equivalent_steady_state_comparison"),
+              "sustained_delay": delay,
+              "queue_after_source_stop": report.get("queue_after_source_stop"),
+              "queue_after_drain": report.get("queue_after_drain"),
+              "final_queue_after_graceful_shutdown": queue,
+              "connection_budget": report.get("connection_budget"),
+              "cleanup_succeeded": report.get("cleanup_succeeded"),
+          }
+          payload = json.dumps(notice, sort_keys=True, separators=(",", ":"))
+          payload = payload.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::notice title=Phase 2.5.2 sanitized execution evidence::{payload}")
           PY
       - name: Ensure a bounded sanitized Phase 2.5.2 report exists
         if: always()

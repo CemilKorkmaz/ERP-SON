@@ -3449,13 +3449,22 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
         hold_events = _ordered_mqtt_events(hold_sqlite)
         hold_db = api_client.query_evidence({precommit_id})
         hold_record_db = _api_evidence_record(hold_db, precommit_id)
-        if (not hold_sqlite.get("outbound")
-                or not _ordered_events(hold_events, ("mqtt_publish_started", "mqtt_broker_puback"))
-                or _count_event(hold_events, "mqtt_application_ack_received") != 0
-                or _count_event(hold_events, "valid_ack_received") != 0
-                or _count_event(hold_events, "sqlite_ack_commit_complete") != 0
-                or hold_record_db["telemetry_rows"] != 0 or hold_record_db["receipt_rows"] != 0):
-            raise RuntimeError("mqtt_puback_precedes_database_commit_not_proven")
+        # Keep each sanitized assertion reason distinct: when a pre-commit invariant fails,
+        # an operator can identify the broken edge without access to raw IDs or hosted logs.
+        if not hold_sqlite.get("outbound"):
+            raise RuntimeError("mqtt_precommit_outbox_pending_not_preserved")
+        if not _ordered_events(hold_events, ("mqtt_publish_started", "mqtt_broker_puback")):
+            raise RuntimeError("mqtt_precommit_publish_puback_order_unverified")
+        if _count_event(hold_events, "mqtt_application_ack_received") != 0:
+            raise RuntimeError("mqtt_precommit_application_ack_before_commit")
+        if _count_event(hold_events, "valid_ack_received") != 0:
+            raise RuntimeError("mqtt_precommit_valid_ack_before_commit")
+        if _count_event(hold_events, "sqlite_ack_commit_complete") != 0:
+            raise RuntimeError("mqtt_precommit_sqlite_ack_before_commit")
+        if hold_record_db["telemetry_rows"] != 0:
+            raise RuntimeError("mqtt_precommit_database_recorded_before_release")
+        if hold_record_db["receipt_rows"] != 0:
+            raise RuntimeError("mqtt_precommit_receipt_recorded_before_release")
         time.sleep(0.2)
         still_held = sqlite_mqtt_message_evidence(mqtt_sqlite, precommit_id)
         if not still_held.get("outbound"):
