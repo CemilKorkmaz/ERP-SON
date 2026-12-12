@@ -169,3 +169,23 @@ def test_focused_workflow_keeps_cloud_mqtt_opt_in_and_adds_secret_free_disposabl
     assert "tests/test_disposable_pg_preflight.py" in workflow
     assert "scripts/cloud_integration_report.py" in workflow
     assert "tests/integration/api_fixture_lifecycle.py" in workflow
+
+
+def test_sustained_delay_reports_failures_to_the_workflow_temp_and_uses_real_queue_health():
+    integration_path = ROOT / "tests/integration/test_gateway_cloud_backlog.py"
+    source = integration_path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    node = next(item for item in ast.walk(tree)
+        if isinstance(item, ast.FunctionDef)
+        and item.name == "test_phase252_sustained_mqtt_persistence_delay_exposes_backlog_and_preserves_commit_ack_order")
+    body = ast.get_source_segment(source, node)
+    assert body is not None
+    assert "runner_temp_for_evidence = Path(os.getenv" in body
+    assert "runner_temp = runner_temp_for_evidence" in body
+    assert '"queue_size": consumer._queue.qsize()' in body
+    assert '"connected": consumer.connected.is_set()' in body
+    assert '"network_loop_alive": bool(consumer.network.thread and consumer.network.thread.is_alive())' in body
+    assert "evidence[\"failure_code\"]" in body
+    assert "evidence[\"cleanup_succeeded\"]" in body
+    assert "::notice title=Phase 2.5.2 sustained-delay evidence::" in body
+    assert "phase252-sustained-delay.json" in body
