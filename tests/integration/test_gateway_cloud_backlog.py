@@ -572,6 +572,17 @@ def test_phase252_sustained_mqtt_persistence_delay_exposes_backlog_and_preserves
     callback_errors = []
     ack_lock = threading.Lock()
     ids = []
+    publish_monotonic = {}
+    acknowledgement_monotonic = {}
+    broker_puback_count = 0
+    persisted_telemetry_count = 0
+    persisted_receipt_count = 0
+    evidence = {
+        "schema_version": 1, "test": "phase252_sustained_mqtt_persistence_delay",
+        "passed": False, "requested_delay_ms": delay_ms,
+        "requested_delay_count": delay_count, "message_count": message_count,
+        "stage": "setup",
+    }
     try:
         consumer = MqttIngestionConsumer(
             persist=ctx["main"].persist_sync,
@@ -623,6 +634,7 @@ def test_phase252_sustained_mqtt_persistence_delay_exposes_backlog_and_preserves
                     identity=identity, message_id=message_id, batch_id=batch_id)
                 with ack_lock:
                     acknowledgements[message_id] = verified
+                    acknowledgement_monotonic[message_id] = time.monotonic()
             except Exception as exc:
                 callback_errors.append(type(exc).__name__)
 
@@ -640,13 +652,30 @@ def test_phase252_sustained_mqtt_persistence_delay_exposes_backlog_and_preserves
 
         def sample_consumer():
             while not sample_stop.is_set():
-                sample = consumer.diagnostic_snapshot()
+                sampled_at = time.monotonic()
+                diagnostic = consumer.diagnostic_snapshot()
+                with ack_lock:
+                    source_count = len(ids)
+                    ack_count = len(acknowledgements)
+                    outstanding_stamps = [publish_monotonic[message_id]
+                        for message_id in ids if message_id not in acknowledgements
+                        and message_id in publish_monotonic]
+                sample = {
+                    "sampled_monotonic": sampled_at,
+                    "source_count": source_count,
+                    "application_ack_count": ack_count,
+                    "outstanding_count": max(0, source_count - ack_count),
+                    "oldest_pending_age_seconds": (max(0.0, sampled_at - min(outstanding_stamps))
+                        if outstanding_stamps else 0.0),
+                    "consumer": diagnostic,
+                }
                 with sample_lock:
                     samples.append(sample)
                 sample_stop.wait(0.1)
 
         sample_thread = threading.Thread(target=sample_consumer, daemon=True)
         sample_thread.start()
+        evidence["stage"] = "publishing"
         for index in range(message_count):
             message_id = str(uuid4())
             batch_id = str(uuid4())
@@ -654,14 +683,17 @@ def test_phase252_sustained_mqtt_persistence_delay_exposes_backlog_and_preserves
             envelope = telemetry_envelope(body, batch_id)
             with ack_lock:
                 expected_batches[message_id] = batch_id
-            ids.append(message_id)
+                ids.append(message_id)
+                publish_monotonic[message_id] = time.monotonic()
             info = publisher.publish(topic_for(*identity, "telemetry"),
                 json.dumps(envelope, separators=(",", ":"), allow_nan=False), qos=1, retain=False)
             assert info.rc == mqtt.MQTT_ERR_SUCCESS, "TLS MQTT broker rejected the test publication"
             info.wait_for_publish(timeout=5)
             assert info.is_published(), "TLS MQTT broker PUBACK was not observed"
+            broker_puback_count += 1
             time.sleep(0.05)
 
+        evidence["stage"] = "precommit_delay_verification"
         entered_path = control_dir / "persist-delay-entered.json"
         entry_deadline = time.monotonic() + 5
         while not entered_path.is_file() and time.monotonic() < entry_deadline:
@@ -676,6 +708,13 @@ def test_phase252_sustained_mqtt_persistence_delay_exposes_backlog_and_preserves
                 .where(Telemetry.message_id.in_(ids)))
             early_receipt_count = db.scalar(select(func.count()).select_from(TelemetryIngestionReceipt)
                 .where(TelemetryIngestionReceipt.message_id.in_(ids)))
+        evidence.update({
+            "early_application_ack_count": early_ack_count,
+            "early_telemetry_count": early_telemetry_count,
+            "early_receipt_count": early_receipt_count,
+            "early_consumer_queue_depth": early_diagnostic.get("queue_size"),
+            "early_consumer_worker_active": early_diagnostic.get("metrics", {}).get("worker_active"),
+        })
         assert early_ack_count == 0
         assert early_telemetry_count == early_receipt_count == 0
         assert early_diagnostic["metrics"]["worker_active"] == 1
@@ -693,11 +732,14 @@ def test_phase252_sustained_mqtt_persistence_delay_exposes_backlog_and_preserves
         assert len(acknowledgements) == message_count, "sustained-delay deliveries did not all receive signed ACKs"
         assert not callback_errors, "TLS MQTT ACK validation failed"
         final_diagnostic = consumer.diagnostic_snapshot()
+        evidence["stage"] = "postcommit_reconciliation"
         with ctx["AdminSession"]() as db:
             telemetry_count = db.scalar(select(func.count()).select_from(Telemetry)
                 .where(Telemetry.message_id.in_(ids)))
             receipt_count = db.scalar(select(func.count()).select_from(TelemetryIngestionReceipt)
                 .where(TelemetryIngestionReceipt.message_id.in_(ids)))
+        persisted_telemetry_count = telemetry_count
+        persisted_receipt_count = receipt_count
         assert telemetry_count == receipt_count == message_count
         assert final_diagnostic["metrics"]["accepted"] == message_count
         assert final_diagnostic["metrics"]["ack_published"] == message_count
@@ -707,18 +749,70 @@ def test_phase252_sustained_mqtt_persistence_delay_exposes_backlog_and_preserves
 
         entered = json.loads(entered_path.read_text(encoding="utf-8"))
         applied = json.loads((control_dir / "persist-delay-applied.json").read_text(encoding="utf-8"))
+        target = json.loads((control_dir / "persist-delay-target.json").read_text(encoding="utf-8"))
         assert entered["entered_count"] == applied["applied_count"] == delay_count
         assert entered["requested_delay_count"] == applied["requested_delay_count"] == delay_count
         assert applied["total_observed_delay_ms"] >= delay_count * delay_ms
         assert applied["observed_delay_ms"] >= delay_ms
-        assert len(entered["message_id_sha256s"]) == len(applied["message_id_sha256s"]) == delay_count
+        delay_hashes = set(entered["message_id_sha256s"])
+        assert len(delay_hashes) == delay_count
+        assert delay_hashes == set(applied["message_id_sha256s"]) == set(target["message_id_sha256s"])
         with sample_lock:
             captured = list(samples)
-        assert any(item["queue_size"] > 0 for item in captured), "sustained delay did not expose queued work"
-        assert sum(1 for item in captured if item["metrics"]["worker_active"] == 1
-            and item["metrics"]["accepted"] == 0
-            and item["metrics"]["ack_published"] == 0) >= 3
+        consumer_samples = [item["consumer"] for item in captured]
+        queue_peak = max((item.get("queue_size") for item in consumer_samples
+            if type(item.get("queue_size")) is int), default=None)
+        outstanding_peak = max((item.get("outstanding_count") for item in captured
+            if type(item.get("outstanding_count")) is int), default=None)
+        oldest_pending_age_peak = max((item.get("oldest_pending_age_seconds") for item in captured
+            if isinstance(item.get("oldest_pending_age_seconds"), (int, float))
+                and not isinstance(item.get("oldest_pending_age_seconds"), bool)), default=None)
+        active_without_commit_samples = sum(1 for item in consumer_samples
+            if item.get("metrics", {}).get("worker_active") == 1
+            and item.get("metrics", {}).get("accepted") == 0
+            and item.get("metrics", {}).get("ack_published") == 0)
+        assert queue_peak is not None and queue_peak > 0, "sustained delay did not expose queued work"
+        assert active_without_commit_samples >= 3
         assert len(acknowledgements) == message_count
+        with ack_lock:
+            source_stamps = list(publish_monotonic.values())
+            ack_stamps = list(acknowledgement_monotonic.values())
+            publisher_acknowledgements = len(acknowledgements)
+        source_rate = ((len(source_stamps) - 1) / (max(source_stamps) - min(source_stamps))
+            if len(source_stamps) > 1 and max(source_stamps) > min(source_stamps) else None)
+        ack_rate = (publisher_acknowledgements / (max(ack_stamps) - min(source_stamps))
+            if ack_stamps and max(ack_stamps) > min(source_stamps) else None)
+        final_consumer = consumer.diagnostic_snapshot()
+        assert publisher.is_connected(), "TLS MQTT publisher disconnected before sustained-delay completion"
+        assert final_consumer["connected"] is True
+        assert final_consumer["network_loop_alive"] is True
+        assert final_consumer["workers_alive"] == 1
+        evidence.update({
+            "status": "passed", "stage": "complete",
+            "broker_puback_count": broker_puback_count,
+            "application_ack_count": publisher_acknowledgements,
+            "signed_application_ack_count": publisher_acknowledgements,
+            "source_publish_rate_per_second": round(source_rate, 3) if source_rate is not None else None,
+            "end_to_end_application_ack_rate_per_second": round(ack_rate, 3) if ack_rate is not None else None,
+            "persisted_telemetry_count": persisted_telemetry_count,
+            "persisted_receipt_count": persisted_receipt_count,
+            "persistence_delay_entered_count": entered["entered_count"],
+            "persistence_delay_applied_count": applied["applied_count"],
+            "persistence_delay_max_observed_ms": applied["observed_delay_ms"],
+            "persistence_delay_total_observed_ms": applied["total_observed_delay_ms"],
+            "delay_cohort_count": len(delay_hashes),
+            "sample_count": len(captured),
+            "consumer_queue_peak": queue_peak,
+            "outstanding_unacknowledged_peak": outstanding_peak,
+            "oldest_pending_age_peak_seconds": round(oldest_pending_age_peak, 3)
+                if oldest_pending_age_peak is not None else None,
+            "active_without_commit_sample_count": active_without_commit_samples,
+            "publisher_connected": publisher_connected.is_set() and publisher.is_connected(),
+            "consumer_connected": final_consumer.get("connected"),
+            "consumer_network_loop_alive": final_consumer.get("network_loop_alive"),
+            "consumer_workers_alive": final_consumer.get("workers_alive"),
+            "consumer_active_workers_end": final_consumer.get("worker_activity", {}).get("active_workers"),
+        })
     finally:
         sample_stop.set()
         if sample_thread is not None:
@@ -752,6 +846,48 @@ def test_phase252_sustained_mqtt_persistence_delay_exposes_backlog_and_preserves
                     else:
                         for field, value in previous.items():
                             setattr(current, field, value)
+        with ack_lock:
+            evidence.setdefault("source_count", len(ids))
+            evidence.setdefault("application_ack_count", len(acknowledgements))
+            evidence.setdefault("signed_application_ack_count", len(acknowledgements))
+        evidence.setdefault("broker_puback_count", broker_puback_count)
+        if "persisted_telemetry_count" not in evidence:
+            evidence["persisted_telemetry_count"] = persisted_telemetry_count
+        if "persisted_receipt_count" not in evidence:
+            evidence["persisted_receipt_count"] = persisted_receipt_count
+        try:
+            entered_evidence = json.loads((control_dir / "persist-delay-entered.json").read_text())
+            evidence["persistence_delay_entered_count"] = entered_evidence.get("entered_count")
+            evidence["requested_delay_count"] = entered_evidence.get("requested_delay_count")
+        except (OSError, ValueError, TypeError):
+            pass
+        try:
+            applied_evidence = json.loads((control_dir / "persist-delay-applied.json").read_text())
+            evidence["persistence_delay_applied_count"] = applied_evidence.get("applied_count")
+            evidence["persistence_delay_max_observed_ms"] = applied_evidence.get("observed_delay_ms")
+            evidence["persistence_delay_total_observed_ms"] = applied_evidence.get("total_observed_delay_ms")
+        except (OSError, ValueError, TypeError):
+            pass
+        evidence["sample_count"] = len(samples)
+        if samples:
+            evidence["consumer_queue_peak"] = max((item.get("consumer", {}).get("queue_size")
+                for item in samples if type(item.get("consumer", {}).get("queue_size")) is int), default=None)
+            evidence["outstanding_unacknowledged_peak"] = max((item.get("outstanding_count")
+                for item in samples if type(item.get("outstanding_count")) is int), default=None)
+            evidence["oldest_pending_age_peak_seconds"] = max((item.get("oldest_pending_age_seconds")
+                for item in samples if isinstance(item.get("oldest_pending_age_seconds"), (int, float))
+                    and not isinstance(item.get("oldest_pending_age_seconds"), bool)), default=None)
+        runner_temp = os.getenv("RUNNER_TEMP", "").strip()
+        if runner_temp:
+            evidence_path = Path(runner_temp) / "phase252-sustained-delay.json"
+            try:
+                evidence_path.write_text(json.dumps(evidence, sort_keys=True,
+                    separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
+                evidence_path.chmod(0o600)
+            except (OSError, TypeError, ValueError):
+                evidence["evidence_file_written"] = False
+        print("PHASE252_SUSTAINED_DELAY_EVIDENCE " + json.dumps(evidence,
+            sort_keys=True, separators=(",", ":"), allow_nan=False))
 
 
 @pytest.mark.integration

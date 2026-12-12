@@ -110,12 +110,53 @@ jobs:
           pytest -q -s --tb=short \
             tests/integration/test_gateway_cloud_backlog.py::test_phase252_disposable_postgres_mqtt_acceptance
       - name: Verify sustained MQTT persistence delay over TLS and disposable PostgreSQL
+        if: always()
         shell: bash
         run: |
           set -euo pipefail
           source "$RUNNER_TEMP/cloud-mqtt-env.sh"
           pytest -q -s --tb=short \
             tests/integration/test_gateway_cloud_backlog.py::test_phase252_sustained_mqtt_persistence_delay_exposes_backlog_and_preserves_commit_ack_order
+      - name: Publish sanitized Phase 2.5.2 execution evidence
+        if: always()
+        shell: bash
+        run: |
+          python - "$RUNNER_TEMP/phase252-gateway-mqtt/phase252-mqtt-postgres-report.json" \
+            "$RUNNER_TEMP/phase252-sustained-delay.json" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          from pathlib import Path
+          report_path, delay_path, summary_path = map(Path, sys.argv[1:])
+          report = json.loads(report_path.read_text()) if report_path.is_file() else {}
+          readiness = report.get("initial_delivery_readiness")
+          readiness = readiness if isinstance(readiness, dict) else {}
+          queue = report.get("queue_after_graceful_shutdown")
+          delay = json.loads(delay_path.read_text()) if delay_path.is_file() else {}
+          safe = {
+              "tested_commit": report.get("tested_commit"),
+              "status": report.get("status"),
+              "failure_stage": report.get("failure_stage"),
+              "failure_code": report.get("failure_code"),
+              "failed_conditions": report.get("failed_conditions"),
+              "readiness": {key: readiness.get(key) for key in (
+                  "readiness_passed", "timed_out", "classification", "waited_seconds",
+                  "timeout_seconds", "sample_count", "progress_window_count", "source_delta",
+                  "application_ack_delta", "net_backlog_growth", "source_rate_per_second",
+                  "application_ack_rate_per_second", "peak_pending",
+                  "peak_oldest_live_pending_age_seconds", "sender_observation_count",
+                  "gateway_process_alive_sample_count", "sender_healthy_sample_count",
+                  "consumer_healthy_sample_count", "reason_codes", "progress_windows")},
+              "readiness_queue_at_start": readiness.get("queue_at_start"),
+              "readiness_queue_at_end": readiness.get("queue_at_readiness"),
+              "delay_probe": readiness.get("delay_probe"),
+              "final_queue_after_graceful_shutdown": queue,
+              "phase_cohort_reconciliation": report.get("phase_cohort_reconciliation"),
+              "sustained_delay": delay,
+          }
+          text = "# Phase 2.5.2 sanitized CI evidence\n\n```json\n" + \
+              json.dumps(safe, sort_keys=True, separators=(",", ":")) + "\n```\n"
+          summary_path.open("a", encoding="utf-8").write(text)
+          print(json.dumps(safe, sort_keys=True, separators=(",", ":")))
+          PY
       - name: Ensure a bounded sanitized Phase 2.5.2 report exists
         if: always()
         shell: bash
@@ -164,6 +205,7 @@ jobs:
           path: |
             ${{ runner.temp }}/phase252-gateway-mqtt/phase252-mqtt-postgres-report.json
             ${{ runner.temp }}/phase252-gateway-mqtt/phase252-mqtt-postgres-report.md
+            ${{ runner.temp }}/phase252-sustained-delay.json
             ${{ runner.temp }}/phase252-disposable-database-diagnostics.jsonl
           if-no-files-found: warn
           retention-days: 14
