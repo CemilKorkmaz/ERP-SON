@@ -3197,7 +3197,8 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
     from sqlalchemy.engine import make_url
     from api_fixture_lifecycle import stop_fixture_server
     from backend.scripts.disposable_pg_preflight import write_disposable_budget_from_admin
-    from phase252_gateway_mqtt_acceptance import _new_report, run, write_report
+    from phase252_gateway_mqtt_acceptance import _new_report, write_report
+    from cloud_integration_report import sanitize_gateway_mqtt
 
     ctx = real_api_postgres
     runner_temp = Path(os.environ.get("RUNNER_TEMP", "/tmp")).resolve()
@@ -3271,7 +3272,51 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
             role=ctx["role"], schema=ctx["schema"],
             report_path=str(budget_path), runner_temp=str(runner_temp))
         setup_stage = "acceptance_runner"
-        raw_report = run(args)
+        from backend.scripts.disposable_pg_preflight import disposable_pg_environment_is_valid
+        if not disposable_pg_environment_is_valid():
+            raise RuntimeError("disposable_database_profile_invalid")
+        cli_env_keys = (
+            "PATH", "HOME", "TMPDIR", "RUNNER_TEMP", "GITHUB_SHA", "GITHUB_RUN_ID",
+            "APP_ENV", "ERPSON_DISPOSABLE_PG_E2E", "ERPSON_PG_TEST_ENABLE",
+            "ERPSON_CI_ROLE_SETUP_E2E", "ERPSON_PHASE252_TEST_ROLE", "ERPSON_PHASE252_TEST_SCHEMA",
+            "DATABASE_URL", "ERPSON_PG_TEST_URL", "ERPSON_EXPECTED_DB_HOST",
+            "ERPSON_DB_PROCESS_LABEL", "ERPSON_DB_POOL_SIZE", "ERPSON_DB_MAX_OVERFLOW",
+            "ERPSON_DB_API_PROCESS_COUNT", "ERPSON_DB_RESERVED_CONNECTIONS",
+            "ERPSON_DB_ADDITIONAL_RUNTIME_POOL_BUDGET", "ERPSON_DB_APPLICATION_NAME",
+            "ERPSON_DB_API_APPLICATION_NAME", "ERPSON_DB_ADDITIONAL_RUNTIME_APPLICATION_NAME",
+            "ERPSON_CLOUD_RUNTIME_CONNECTIONS_FILE", "ERPSON_CLOUD_CONNECTION_BUDGET_REPORT",
+            "ERPSON_CLOUD_DIAGNOSTICS_FILE", "GATEWAY_TOKEN", "ERPSON_CLOUD_TEST_GATEWAY_TOKEN",
+            "MQTT_HOST", "MQTT_PORT", "MQTT_TLS_CA", "MQTT_DATA_DIR", "MQTT_USERNAME",
+            "MQTT_PASSWORD", "MQTT_ACK_SECRET", "AUTHORIZED_GATEWAYS", "MQTT_ACK_SECRETS",
+            "ERPSON_MQTT_TEST_CONTAINER", "ERPSON_MQTT_GATEWAY_USERNAME",
+            "ERPSON_MQTT_GATEWAY_PASSWORD", "ERPSON_MQTT_CONSUMER_USERNAME",
+            "ERPSON_MQTT_CONSUMER_PASSWORD", "ERPSON_MQTT_OTHER_USERNAME",
+            "ERPSON_MQTT_OTHER_PASSWORD", "ERPSON_MQTT_ACK_SECRET",
+            "ERPSON_MQTT_TEST_FAULT_INJECTION_ENABLED", "ERPSON_MQTT_TEST_FAULT_CONTROL_DIR",
+        )
+        cli_env = {key: os.environ[key] for key in cli_env_keys if key in os.environ}
+        cli_env.update({
+            "RUNNER_TEMP": str(runner_temp),
+            "GITHUB_SHA": sha,
+            "GITHUB_RUN_ID": run_id,
+            "GITHUB_RUN_ATTEMPT": os.getenv("GITHUB_RUN_ATTEMPT", "1"),
+            "PYTHONUNBUFFERED": "1",
+        })
+        for forbidden in (
+            "ERPSON_CLOUD_RUNTIME_DATABASE_URL", "ERPSON_CLOUD_RUNTIME_DATABASE_URL_RAW",
+            "ERPSON_CLOUD_CLEANUP_DATABASE_URL", "ERPSON_FIXTURE_DATABASE_URL",
+            "ERPSON_SUPABASE_CA_B64", "ERPSON_CLOUD_GATEWAY_MQTT_E2E_ENABLED",
+            "SUPABASE_URL",
+        ):
+            cli_env.pop(forbidden, None)
+        cli_result = subprocess.run([
+            sys.executable, str(ROOT / "scripts/cloud_gateway_mqtt_e2e.py"),
+            "--workdir", str(workdir), "--report", str(report_path), "--tested-commit", sha,
+        ], cwd=ROOT, env=cli_env, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, check=False)
+        raw_report = json.loads(report_path.read_text(encoding="utf-8"))
+        if raw_report.get("failure_category") == "disposable_test_setup_incomplete":
+            raise RuntimeError("protected_cli_report_not_written")
     except BaseException as exc:
         safe_exception_classes = {"AssertionError", "ConnectionError", "ImportError",
             "IntegrityError", "ModuleNotFoundError", "OperationalError", "OSError",
@@ -3288,11 +3333,17 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
             + json.dumps(setup_evidence, sort_keys=True, separators=(",", ":")), flush=True)
         raise AssertionError("Phase 2.5.2 disposable test setup failed; sanitized report was retained") from None
 
-    clean = write_report(raw_report, report_path)
+    clean = sanitize_gateway_mqtt(raw_report, requested=True)
+    assert (cli_result.returncode == 0) is (clean.get("passed") is True)
     evidence = {"status": clean.get("status"), "passed": clean.get("passed"),
+        "cli_exit_code": cli_result.returncode,
         "tested_commit": clean.get("tested_commit"), "github_run_id": clean.get("github_run_id"),
         "run_id": clean.get("run_id"), "failure_stage": clean.get("failure_stage"),
         "failure_code": clean.get("failure_code"),
+        "startup_diagnostic": clean.get("startup_diagnostic"),
+        "workload_started": clean.get("workload_started"),
+        "cleanup_attempted": clean.get("cleanup_attempted"),
+        "cleanup_succeeded": clean.get("cleanup_succeeded"),
         "api_process_alive_at_failure": clean.get("api_process_alive_at_failure"),
         "api_process_returncode_at_failure": clean.get("api_process_returncode_at_failure"),
         "api_startup_diagnostic": clean.get("api_startup_diagnostic"),
@@ -3321,7 +3372,9 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
             "failure_category": clean.get("failure_category"),
             "failure_stage": clean.get("failure_stage"),
             "failure_code": clean.get("failure_code"),
+            "startup_diagnostic": clean.get("startup_diagnostic"),
             "workload_started": clean.get("workload_started"),
+            "cleanup_attempted": clean.get("cleanup_attempted"),
             "seeded_historical_count": clean.get("seeded_historical_count"),
             "api_process_alive_at_failure": clean.get("api_process_alive_at_failure"),
             "api_process_returncode_at_failure": clean.get("api_process_returncode_at_failure"),

@@ -948,6 +948,7 @@ PHASE252_MQTT_FAILURE_CODES = frozenset({
     "http_control_queue_drain_timeout",
     "gateway_already_running", "gateway_config_unavailable", "gateway_transport_invalid",
     "gateway_exited_during_startup", "gateway_startup_timeout",
+    "phase252_execution_profile_invalid", "runner_import_failed",
 })
 PHASE252_MQTT_CLEANUP_FAILURE_CODES = frozenset({
     "disposable_cleanup_profile_invalid",
@@ -967,6 +968,7 @@ PHASE252_MQTT_CLEANUP_FAILURE_CODES = frozenset({
     "PendingRollbackError", "RuntimeError", "SQLAlchemyError", "StatementError",
     "TimeoutError", "OSError", "ValueError")})
 PHASE252_MQTT_FAILURE_STAGES = frozenset({
+    "runner_initialization", "runner_imports", "runner_cleanup",
     "environment_validation", "opcua_simulator_startup", "api_startup",
     "mqtt_gateway_startup", "initial_source_read", "initial_application_ack",
     "initial_queue_drain", "historical_seed", "precommit_probe",
@@ -974,6 +976,19 @@ PHASE252_MQTT_FAILURE_STAGES = frozenset({
     "historical_backlog_drain", "mqtt_comparison_window", "broker_interruption",
     "broker_restart_recovery", "gateway_shutdown", "security_probes",
     "http_control_workload", "final_evidence_collection",
+})
+PHASE252_MQTT_STARTUP_DIAGNOSTIC_STAGES = frozenset({
+    "runner_initialization", "runner_imports", "runner_cleanup",
+    "environment_validation", "opcua_simulator_startup", "api_startup", "mqtt_gateway_startup",
+})
+PHASE252_MQTT_INTERNAL_MODULE_NAMES = frozenset({
+    "gateway", "gateway.core", "mqtt_protocol", "mqtt_runtime",
+    "simulator", "simulator.server", "backend", "backend.app",
+    "backend.app.models", "backend.app.database", "backend.scripts",
+    "backend.scripts.cloud_ci_roles", "backend.scripts.disposable_pg_preflight",
+    "backend.scripts.local_pg_test_security", "phase231_mac_benchmark",
+    "phase231_benchmark_runner", "phase231_cleanup_preflight",
+    "api_fixture_lifecycle", "cloud_cleanup_preflight",
 })
 PHASE252_MQTT_API_STARTUP_CATEGORIES = frozenset({
     "disposable_profile_invalid", "connection_budget_invalid",
@@ -1020,6 +1035,41 @@ def _sanitize_mqtt_startup_diagnostic(startup, *, include_preflight_codes=False)
             if isinstance(startup.get("error_line_seen"), bool) else None,
         "line_count": line_count if type(line_count) is int and 0 <= line_count <= 100000 else None,
         "traceback_frames": safe_frames,
+    }
+
+
+def _sanitize_mqtt_runner_startup_diagnostic(startup):
+    if not isinstance(startup, dict):
+        return None
+    stage = startup.get("stage")
+    exception_class = startup.get("exception_class")
+    missing_module = startup.get("missing_internal_module")
+    function = startup.get("source_function")
+    source_line = startup.get("source_line")
+    tested_commit = startup.get("tested_commit")
+    github_run_id = startup.get("github_run_id")
+    attempt = startup.get("github_run_attempt")
+    return {
+        "stage": stage if isinstance(stage, str)
+            and stage in PHASE252_MQTT_STARTUP_DIAGNOSTIC_STAGES else None,
+        "exception_class": exception_class if isinstance(exception_class, str)
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", exception_class) else None,
+        "missing_internal_module": missing_module if isinstance(missing_module, str)
+            and missing_module in PHASE252_MQTT_INTERNAL_MODULE_NAMES else None,
+        "source_function": function if isinstance(function, str)
+            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", function) else None,
+        "source_line": source_line if type(source_line) is int and 0 <= source_line <= 100000 else None,
+        "workload_started": startup.get("workload_started")
+            if isinstance(startup.get("workload_started"), bool) else None,
+        "cleanup_attempted": startup.get("cleanup_attempted")
+            if isinstance(startup.get("cleanup_attempted"), bool) else None,
+        "cleanup_succeeded": startup.get("cleanup_succeeded")
+            if isinstance(startup.get("cleanup_succeeded"), bool) else None,
+        "tested_commit": tested_commit if isinstance(tested_commit, str)
+            and re.fullmatch(r"[0-9a-f]{40}", tested_commit) else None,
+        "github_run_id": github_run_id if isinstance(github_run_id, str)
+            and re.fullmatch(r"[0-9]{1,20}", github_run_id) else None,
+        "github_run_attempt": attempt if type(attempt) is int and 1 <= attempt <= 100 else None,
     }
 
 
@@ -1222,6 +1272,8 @@ def sanitize_gateway_mqtt(raw, requested=False):
     failure_stage = raw.get("failure_stage")
     clean["failure_stage"] = (failure_stage if isinstance(failure_stage, str)
         and failure_stage in PHASE252_MQTT_FAILURE_STAGES else None)
+    clean["startup_diagnostic"] = _sanitize_mqtt_runner_startup_diagnostic(
+        raw.get("startup_diagnostic"))
     clean["api_process_alive_at_failure"] = (
         raw.get("api_process_alive_at_failure")
         if isinstance(raw.get("api_process_alive_at_failure"), bool) else None)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import inspect
 import json
+import os
 import subprocess
 import sys
 import textwrap
@@ -56,6 +57,257 @@ def test_gateway_script_entrypoint_can_import_repository_package():
     assert result.returncode == 0, result.stderr
     assert "--config" in result.stdout
     assert "ModuleNotFoundError" not in result.stderr
+
+
+def test_runner_startup_dependencies_import_in_clean_process_without_database_configuration(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    code = textwrap.dedent("""\
+        import importlib.util, json, os, sys
+        from pathlib import Path
+        root = Path(sys.argv[1]).resolve()
+        sys.path.insert(0, str(root / "scripts"))
+        import phase252_gateway_mqtt_acceptance as runner
+        from gateway.core import StoreAndForward
+        from mqtt_protocol import topic_for
+        from simulator.server import FactorySimulator
+        from phase231_mac_benchmark import FixtureCleanup
+        cleanup_path = root / "scripts" / "cloud_cleanup_preflight.py"
+        spec = importlib.util.spec_from_file_location("phase231_cleanup_preflight", cleanup_path)
+        assert spec is not None and spec.loader is not None
+        cleanup = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cleanup)
+        from backend.scripts.disposable_pg_preflight import disposable_pg_environment_is_valid
+        print(json.dumps({
+            "gateway_core": StoreAndForward.__name__,
+            "mqtt_protocol": callable(topic_for),
+            "simulator": FactorySimulator.__name__,
+            "real_cloud_fixture_cleanup": FixtureCleanup.__name__,
+            "cleanup_preflight": callable(cleanup.verify_cleanup_readonly),
+            "disposable_preflight": callable(disposable_pg_environment_is_valid),
+            "repository_root_added": str(root) in sys.path,
+            "database_url_absent": "DATABASE_URL" not in os.environ,
+            "protected_dsn_absent": "ERPSON_CLOUD_CLEANUP_DATABASE_URL" not in os.environ,
+        }, sort_keys=True))
+    """)
+    clean_env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "HOME": str(home),
+        "TMPDIR": str(tmp_path),
+        "RUNNER_TEMP": str(tmp_path),
+        "PYTHONNOUSERSITE": "1",
+    }
+    result = subprocess.run([sys.executable, "-I", "-c", code, str(ROOT)],
+        cwd=tmp_path, env=clean_env, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    imports = json.loads(result.stdout)
+    assert imports == {
+        "gateway_core": "StoreAndForward",
+        "mqtt_protocol": True,
+        "simulator": "FactorySimulator",
+        "real_cloud_fixture_cleanup": "FixtureCleanup",
+        "cleanup_preflight": True,
+        "disposable_preflight": True,
+        "repository_root_added": True,
+        "database_url_absent": True,
+        "protected_dsn_absent": True,
+    }
+
+
+def test_real_protected_cli_sanitizes_startup_import_failure_without_workload_or_database(tmp_path):
+    runner_temp = tmp_path / "runner"
+    hook_dir = tmp_path / "hook"
+    home = tmp_path / "home"
+    runner_temp.mkdir()
+    hook_dir.mkdir()
+    home.mkdir()
+    probe_state = tmp_path / "activity.json"
+    private_db_password = "SYNTHETIC_DB_PASSWORD_DO_NOT_LEAK"
+    private_gateway_token = "SYNTHETIC_GATEWAY_TOKEN_DO_NOT_LEAK_0123456789"
+    private_ack_key = "SYNTHETIC_ACK_KEY_DO_NOT_LEAK_0123456789"
+    private_exception_message = "SYNTHETIC_EXCEPTION_MESSAGE_DO_NOT_LEAK"
+    dsn = ("postgresql+psycopg://phase252_test:" + private_db_password
+        + "@127.0.0.1:5432/phase252_synthetic?sslmode=disable")
+    (hook_dir / "sitecustomize.py").write_text(textwrap.dedent("""\
+        import builtins, json, os, socket, subprocess
+        from pathlib import Path
+        state_path = Path(os.environ["PHASE252_STARTUP_PROBE_STATE"])
+        state = {"database_connection_attempts": 0, "database_engine_attempts": 0,
+                 "child_process_starts": 0}
+        def persist():
+            state_path.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+        persist()
+        original_connect = socket.socket.connect
+        def guarded_connect(sock, address):
+            if isinstance(address, tuple) and len(address) > 1 and address[1] == 5432:
+                state["database_connection_attempts"] += 1
+                persist()
+                raise OSError("synthetic database connection blocked")
+            return original_connect(sock, address)
+        socket.socket.connect = guarded_connect
+        original_popen = subprocess.Popen
+        def guarded_popen(*args, **kwargs):
+            state["child_process_starts"] += 1
+            persist()
+            return original_popen(*args, **kwargs)
+        subprocess.Popen = guarded_popen
+        try:
+            import sqlalchemy
+            original_create_engine = sqlalchemy.create_engine
+            def guarded_create_engine(*args, **kwargs):
+                state["database_engine_attempts"] += 1
+                persist()
+                raise RuntimeError("synthetic database engine blocked")
+            sqlalchemy.create_engine = guarded_create_engine
+        except BaseException:
+            pass
+        original_import = builtins.__import__
+        def fail_gateway_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "gateway.core":
+                raise ModuleNotFoundError(
+                    "SYNTHETIC_EXCEPTION_MESSAGE_DO_NOT_LEAK "
+                    "SYNTHETIC_DB_PASSWORD_DO_NOT_LEAK "
+                    "SYNTHETIC_GATEWAY_TOKEN_DO_NOT_LEAK_0123456789",
+                    name="gateway")
+            return original_import(name, globals, locals, fromlist, level)
+        builtins.__import__ = fail_gateway_import
+    """), encoding="utf-8")
+    report_path = runner_temp / "protected-cli-report.json"
+    workdir = runner_temp / "phase252-gateway-mqtt"
+    tested_commit = "e1a86c1df4870461b0e0f9c162b6d7e48da52284"
+    env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "HOME": str(home),
+        "TMPDIR": str(tmp_path),
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_SHA": tested_commit,
+        "GITHUB_RUN_ID": "99000123462",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "PYTHONUNBUFFERED": "1",
+        "PYTHONPATH": str(hook_dir),
+        "PHASE252_STARTUP_PROBE_STATE": str(probe_state),
+        "DATABASE_URL": dsn,
+        "GATEWAY_TOKEN": private_gateway_token,
+        "MQTT_PASSWORD": "SYNTHETIC_MQTT_PASSWORD_DO_NOT_LEAK",
+        "MQTT_ACK_SECRET": private_ack_key,
+        "ERPSON_MQTT_ACK_SECRET": private_ack_key,
+    }
+    result = subprocess.run([sys.executable, str(ROOT / "scripts/cloud_gateway_mqtt_e2e.py"),
+        "--workdir", str(workdir), "--report", str(report_path),
+        "--tested-commit", tested_commit], cwd=tmp_path, env=env,
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 1
+    assert report_path.is_file()
+    report_text = report_path.read_text(encoding="utf-8")
+    report = json.loads(report_text)
+    assert report["status"] == "failed" and report["passed"] is False
+    assert report["failure_stage"] == "runner_imports"
+    assert report["failure_category"] == "ModuleNotFoundError"
+    assert report["failure_code"] == "runner_import_failed"
+    assert report["workload_started"] is False
+    assert report["cleanup_attempted"] is False and report["cleanup_succeeded"] is None
+    assert report["tested_commit"] == tested_commit
+    assert report["github_run_id"] == "99000123462"
+    assert report["github_run_attempt"] == 1
+    diagnostic = report["startup_diagnostic"]
+    assert diagnostic == {
+        "stage": "runner_imports",
+        "exception_class": "ModuleNotFoundError",
+        "missing_internal_module": "gateway",
+        "source_function": "run",
+        "source_line": diagnostic["source_line"],
+        "workload_started": False,
+        "cleanup_attempted": False,
+        "cleanup_succeeded": None,
+        "tested_commit": tested_commit,
+        "github_run_id": "99000123462",
+        "github_run_attempt": 1,
+    }
+    assert type(diagnostic["source_line"]) is int and diagnostic["source_line"] > 0
+    source_line = (ROOT / "scripts/phase252_gateway_mqtt_acceptance.py").read_text(
+        encoding="utf-8").splitlines()[diagnostic["source_line"] - 1]
+    assert "from gateway.core import StoreAndForward" in source_line
+    assert set(report["scenario_results"]) == {
+        "normal_120s", "historical_3500_live", "broker_120s_recovery",
+        "same_sqlite_gateway_restart", "commit_lost_ack_retry",
+        "puback_before_persistence", "duplicate_out_of_order_latest",
+        "tenant_and_transport_security",
+    }
+    activity = json.loads(probe_state.read_text(encoding="utf-8"))
+    assert activity == {
+        "database_connection_attempts": 0,
+        "database_engine_attempts": 0,
+        "child_process_starts": 0,
+    }
+    assert list(workdir.iterdir()) == []
+    markdown = report_path.with_suffix(".md").read_text(encoding="utf-8")
+    combined = report_text + markdown + result.stdout + result.stderr
+    for private in (private_db_password, private_gateway_token, private_ack_key,
+                    private_exception_message, "SYNTHETIC_MQTT_PASSWORD_DO_NOT_LEAK",
+                    "postgresql+psycopg://"):
+        assert private not in combined
+
+
+def test_cli_cleanup_and_reporting_errors_do_not_mask_primary_startup_failure(tmp_path, monkeypatch):
+    import phase252_gateway_mqtt_acceptance as runner
+
+    sha = "e1a86c1df4870461b0e0f9c162b6d7e48da52284"
+    report_path = tmp_path / "runner-cleanup-failure.json"
+    monkeypatch.setenv("GITHUB_RUN_ID", "99000123464")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    monkeypatch.setattr(sys, "argv", [
+        str(ROOT / "scripts/cloud_gateway_mqtt_e2e.py"),
+        "--workdir", str(tmp_path / "work"),
+        "--report", str(report_path),
+        "--tested-commit", sha,
+    ])
+
+    def primary_then_secondary(_args, *, report):
+        report.update({
+            "status": "failed",
+            "passed": False,
+            "workload_started": False,
+            "failure_category": "ModuleNotFoundError",
+            "failure_code": "runner_import_failed",
+            "failure_stage": "runner_imports",
+            "cleanup_attempted": False,
+            "cleanup_succeeded": None,
+            "startup_diagnostic": {
+                "stage": "runner_imports",
+                "exception_class": "ModuleNotFoundError",
+                "missing_internal_module": "gateway",
+                "source_function": "run",
+                "source_line": 1945,
+                "workload_started": False,
+                "cleanup_attempted": False,
+                "cleanup_succeeded": None,
+                "tested_commit": sha,
+                "github_run_id": "99000123464",
+                "github_run_attempt": 1,
+            },
+        })
+        raise RuntimeError("SECONDARY_CLEANUP_MESSAGE_DO_NOT_LEAK")
+
+    def report_failure(_raw, _path):
+        raise OSError("SECONDARY_REPORT_MESSAGE_DO_NOT_LEAK")
+
+    monkeypatch.setattr(runner, "run", primary_then_secondary)
+    monkeypatch.setattr(runner, "write_report", report_failure)
+
+    assert runner.main() == 1
+    report_text = report_path.read_text(encoding="utf-8")
+    report = json.loads(report_text)
+    assert report["failure_category"] == "ModuleNotFoundError"
+    assert report["failure_code"] == "runner_import_failed"
+    assert report["failure_stage"] == "runner_imports"
+    assert report["startup_diagnostic"]["missing_internal_module"] == "gateway"
+    assert report["workload_started"] is False
+    assert report["cleanup_attempted"] is False and report["cleanup_succeeded"] is None
+    assert report["github_run_id"] == "99000123464"
+    markdown = report_path.with_suffix(".md").read_text(encoding="utf-8")
+    assert "SECONDARY_CLEANUP_MESSAGE_DO_NOT_LEAK" not in report_text + markdown
+    assert "SECONDARY_REPORT_MESSAGE_DO_NOT_LEAK" not in report_text + markdown
 
 
 def test_steady_window_diagnostic_reports_only_counted_source_overlap(tmp_path):
