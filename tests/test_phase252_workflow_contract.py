@@ -144,6 +144,7 @@ def test_focused_workflow_keeps_cloud_mqtt_opt_in_and_adds_secret_free_disposabl
     assert 'emit_notice("Phase 2.5.2 sanitized outcome"' in workflow
     assert 'emit_notice("Phase 2.5.2 sanitized delivery metrics"' in workflow
     assert 'emit_notice("Phase 2.5.2 sanitized persistence delay"' in workflow
+    assert '"forged_ack_probe": report.get("forged_ack_probe_diagnostic")' in workflow
     assert "source_ack_measurements" in workflow
     assert "sender_health_evidence" in workflow
     assert "phase252-sustained-delay.json" in workflow

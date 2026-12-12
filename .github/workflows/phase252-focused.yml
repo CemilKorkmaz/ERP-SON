@@ -147,6 +147,7 @@ jobs:
                   "consumer_healthy_sample_count", "reason_codes", "progress_windows")},
               "readiness_queue_at_start": readiness.get("queue_at_start"),
               "readiness_queue_at_end": readiness.get("queue_at_readiness"),
+              "forged_ack_probe": report.get("forged_ack_probe_diagnostic"),
               "delay_probe": readiness.get("delay_probe"),
               "final_queue_after_graceful_shutdown": queue,
               "phase_cohort_reconciliation": report.get("phase_cohort_reconciliation"),
@@ -169,6 +170,7 @@ jobs:
               "gateway_process_alive_at_failure": report.get("gateway_process_alive_at_failure"),
               "gateway_process_returncode_at_failure": report.get("gateway_process_returncode_at_failure"),
               "gateway_failure_diagnostic": report.get("gateway_failure_diagnostic"),
+              "forged_ack_probe": report.get("forged_ack_probe_diagnostic"),
               "scenario_results": report.get("scenario_results"),
               "readiness": {key: readiness.get(key) for key in (
                   "readiness_passed", "timed_out", "classification", "waited_seconds",

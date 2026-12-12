@@ -84,6 +84,7 @@ INITIAL_READINESS_SAMPLE_INTERVAL_SECONDS = 0.5
 INITIAL_PROGRESS_WINDOW_SECONDS = 5.0
 INITIAL_REQUIRED_PROGRESS_WINDOWS = 3
 INITIAL_MAX_LIVE_PENDING_AGE_SECONDS = 5.0
+FORGED_ACK_PROBE_EVIDENCE_TIMEOUT_SECONDS = 15.0
 STEADY_SAMPLE_INTERVAL_SECONDS = 5.0
 STEADY_PROGRESS_WINDOW_SECONDS = 10.0
 HISTORICAL_BACKLOG_DRAIN_TIMEOUT_SECONDS = 180.0
@@ -2294,6 +2295,58 @@ def _evidence_file(path: Path) -> dict[str, Any] | None:
     return raw if isinstance(raw, dict) else None
 
 
+def _wait_for_forged_ack_probe_evidence(control_dir: Path, expected_fingerprint: str, *,
+                                        timeout: float = FORGED_ACK_PROBE_EVIDENCE_TIMEOUT_SECONDS,
+                                        interval: float = 0.05) -> dict[str, Any]:
+    """Wait for the API worker's publish result, which is written after hold-entered evidence.
+
+    The hold marker intentionally precedes MQTT publication. Observing that marker therefore
+    does not imply that PUBACK evidence is already on disk; poll for the terminal result rather
+    than turning ordinary worker scheduling into an intermittent acceptance failure.
+    """
+    if (not isinstance(expected_fingerprint, str)
+            or re.fullmatch(r"[0-9a-f]{64}", expected_fingerprint) is None
+            or not math.isfinite(timeout) or timeout < 0
+            or not math.isfinite(interval) or interval <= 0):
+        return {"status": "invalid", "broker_puback_observed": None,
+            "failure_reason": None, "publisher_exception_class": None,
+            "waited_seconds": 0.0}
+    started = time.monotonic()
+    deadline = started + timeout
+    success_path = control_dir / "forged-ack-published.json"
+    failure_path = control_dir / "forged-ack-publish-failed.json"
+    while True:
+        failure = _evidence_file(failure_path)
+        if failure is not None:
+            reason = failure.get("failure_reason")
+            exception_class = failure.get("publisher_exception_class")
+            valid_failure = (failure.get("message_id_sha256") == expected_fingerprint
+                and isinstance(reason, str)
+                and reason in {"publisher_returned_false", "publisher_exception"}
+                and (reason != "publisher_exception" or isinstance(exception_class, str)
+                    and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", exception_class)))
+            return {"status": "failed" if valid_failure else "invalid",
+                "broker_puback_observed": False if valid_failure else None,
+                "failure_reason": reason if valid_failure else None,
+                "publisher_exception_class": exception_class if valid_failure
+                    and reason == "publisher_exception" else None,
+                "waited_seconds": round(max(0.0, time.monotonic() - started), 3)}
+        published = _evidence_file(success_path)
+        if published is not None:
+            valid_success = (published.get("message_id_sha256") == expected_fingerprint
+                and published.get("broker_puback_observed") is True)
+            return {"status": "passed" if valid_success else "invalid",
+                "broker_puback_observed": True if valid_success else None,
+                "failure_reason": None, "publisher_exception_class": None,
+                "waited_seconds": round(max(0.0, time.monotonic() - started), 3)}
+        now = time.monotonic()
+        if now >= deadline:
+            return {"status": "timeout", "broker_puback_observed": None,
+                "failure_reason": None, "publisher_exception_class": None,
+                "waited_seconds": round(max(0.0, now - started), 3)}
+        time.sleep(min(interval, max(0.0, deadline - now)))
+
+
 def _initial_drain_delay_probe(control_dir: Path, drain_evidence: dict[str, Any], *,
                                enabled: bool, requested_delay_ms: int,
                                requested_delay_count: int = 1) -> dict[str, Any]:
@@ -3124,6 +3177,7 @@ def _new_report(args) -> dict[str, Any]:
         "final_queue_measurements": {key: None for key in PHASE252_QUEUE_KEYS},
         "initial_witness_evidence": None,
         "initial_delivery_readiness": None,
+        "forged_ack_probe_diagnostic": None,
         "phase_cohort_reconciliation": {
             "historical_backlog": None, "mqtt_comparison": None,
             "broker_recovery": None, "http_comparison": None,
@@ -3492,10 +3546,14 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
         hold_record = _evidence_file(hold_path)
         if not isinstance(hold_record, dict) or hold_record.get("message_id_sha256") != _sha256(precommit_id):
             raise RuntimeError("mqtt_precommit_hold_target_mismatch")
-        forged_record = _evidence_file(control_dir / "forged-ack-published.json")
-        if (not isinstance(forged_record, dict)
-                or forged_record.get("message_id_sha256") != _sha256(precommit_id)
-                or forged_record.get("broker_puback_observed") is not True):
+        forged_probe = _wait_for_forged_ack_probe_evidence(
+            control_dir, _sha256(precommit_id))
+        report["forged_ack_probe_diagnostic"] = forged_probe
+        if forged_probe["status"] == "timeout":
+            raise TimeoutError("mqtt_forged_ack_probe_publish_timeout")
+        if forged_probe["status"] == "failed":
+            raise RuntimeError("mqtt_forged_ack_probe_publish_failed")
+        if forged_probe["status"] != "passed":
             raise RuntimeError("mqtt_forged_ack_probe_not_published")
         hold_sqlite = sqlite_mqtt_message_evidence(mqtt_sqlite, precommit_id)
         hold_events = _ordered_mqtt_events(hold_sqlite)

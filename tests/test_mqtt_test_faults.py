@@ -157,6 +157,45 @@ def test_precommit_hold_can_target_next_real_delivery_and_publish_a_forged_ack(t
     assert done.is_set()
 
 
+def test_forged_ack_publisher_failure_is_recorded_without_exception_text_or_ids(tmp_path):
+    tmp_path.joinpath("fault-plan.json").write_text(json.dumps({
+        "hold_before_persist_next": True,
+        "publish_forged_ack_for_hold": True,
+    }))
+    faults = MqttTestFaults(tmp_path)
+
+    def fail_publish(_message_id, _batch_id):
+        raise RuntimeError("private message id and payload")
+
+    faults.set_forged_ack_publisher(fail_publish)
+    with pytest.raises(RuntimeError, match="forged ACK probe could not be published"):
+        faults.before_persist("private-message-id", "private-batch-id")
+
+    failure = json.loads(tmp_path.joinpath("forged-ack-publish-failed.json").read_text())
+    assert failure["failure_reason"] == "publisher_exception"
+    assert failure["publisher_exception_class"] == "RuntimeError"
+    rendered = json.dumps(failure)
+    assert "private-message-id" not in rendered
+    assert "private-batch-id" not in rendered
+    assert "private message id and payload" not in rendered
+
+
+def test_forged_ack_publisher_false_result_has_explicit_failure_reason(tmp_path):
+    tmp_path.joinpath("fault-plan.json").write_text(json.dumps({
+        "hold_before_persist_next": True,
+        "publish_forged_ack_for_hold": True,
+    }))
+    faults = MqttTestFaults(tmp_path)
+    faults.set_forged_ack_publisher(lambda _message_id, _batch_id: False)
+
+    with pytest.raises(RuntimeError, match="forged ACK probe could not be published"):
+        faults.before_persist("private-message-id", "private-batch-id")
+
+    failure = json.loads(tmp_path.joinpath("forged-ack-publish-failed.json").read_text())
+    assert failure["failure_reason"] == "publisher_returned_false"
+    assert "publisher_exception_class" not in failure
+
+
 def test_fault_injection_is_opt_in_and_refuses_non_cloud_test_or_out_of_runner_paths(monkeypatch, tmp_path):
     monkeypatch.setenv("ERPSON_MQTT_TEST_FAULT_INJECTION_ENABLED", "false")
     assert MqttTestFaults.from_environment() is None

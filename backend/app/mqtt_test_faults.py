@@ -313,9 +313,19 @@ class MqttTestFaults:
             plan = self._load_plan() or {}
             if plan.get("publish_forged_ack_for_hold") is True:
                 publisher = self._forged_ack_publisher
-                if publisher is None or publisher(message_id, batch_id) is not True:
+                try:
+                    published = publisher(message_id, batch_id) if publisher is not None else False
+                except Exception as exc:
                     self._write_evidence("forged-ack-publish-failed.json", {
                         "message_id_sha256": fingerprint,
+                        "failure_reason": "publisher_exception",
+                        "publisher_exception_class": type(exc).__name__[:64],
+                    })
+                    raise RuntimeError("MQTT test forged ACK probe could not be published") from None
+                if published is not True:
+                    self._write_evidence("forged-ack-publish-failed.json", {
+                        "message_id_sha256": fingerprint,
+                        "failure_reason": "publisher_returned_false",
                     })
                     raise RuntimeError("MQTT test forged ACK probe could not be published")
                 self._write_evidence("forged-ack-published.json", {

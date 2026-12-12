@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 
 import pytest
@@ -33,6 +34,7 @@ from phase252_gateway_mqtt_acceptance import (  # noqa: E402
     _gateway_lifecycle_healthy,
     _capture_initial_delivery_readiness,
     _capture_initial_drain_delay_samples,
+    _wait_for_forged_ack_probe_evidence,
     _evaluate_initial_delivery_readiness,
     _initial_readiness_bounds,
     _initial_drain_delay_probe,
@@ -788,6 +790,51 @@ def test_initial_delay_probe_samples_only_its_fault_window_and_keeps_bounded_que
     assert evidence["queue_peak_pending_during_delay"] == 1
     assert evidence["oldest_pending_age_peak_seconds_during_delay"] == 2.4
     assert evidence["active_worker_sample_count"] >= 3
+    assert fingerprint not in json.dumps(evidence)
+
+
+def test_forged_ack_probe_waits_for_terminal_publish_evidence(tmp_path):
+    control_dir = tmp_path / "control"
+    control_dir.mkdir()
+    fingerprint = hashlib.sha256(b"private-message-id").hexdigest()
+
+    def publish_after_hold_marker():
+        time.sleep(0.12)
+        (control_dir / "forged-ack-published.json").write_text(json.dumps({
+            "message_id_sha256": fingerprint,
+            "broker_puback_observed": True,
+        }), encoding="utf-8")
+
+    publisher = threading.Thread(target=publish_after_hold_marker)
+    publisher.start()
+    evidence = _wait_for_forged_ack_probe_evidence(control_dir, fingerprint,
+        timeout=1.0, interval=0.01)
+    publisher.join(timeout=1)
+
+    assert evidence["status"] == "passed"
+    assert evidence["broker_puback_observed"] is True
+    assert evidence["waited_seconds"] >= 0.08
+    assert fingerprint not in json.dumps(evidence)
+
+
+def test_forged_ack_probe_returns_safe_publisher_failure_evidence(tmp_path):
+    fingerprint = hashlib.sha256(b"private-message-id").hexdigest()
+    (tmp_path / "forged-ack-publish-failed.json").write_text(json.dumps({
+        "message_id_sha256": fingerprint,
+        "failure_reason": "publisher_exception",
+        "publisher_exception_class": "RuntimeError",
+        "exception_message": "private payload must not escape",
+    }), encoding="utf-8")
+
+    evidence = _wait_for_forged_ack_probe_evidence(tmp_path, fingerprint,
+        timeout=0.1, interval=0.01)
+
+    assert evidence == {
+        "status": "failed", "broker_puback_observed": False,
+        "failure_reason": "publisher_exception",
+        "publisher_exception_class": "RuntimeError", "waited_seconds": 0.0,
+    }
+    assert "private payload" not in json.dumps(evidence)
     assert fingerprint not in json.dumps(evidence)
 
 

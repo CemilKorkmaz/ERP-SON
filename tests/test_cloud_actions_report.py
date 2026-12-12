@@ -592,6 +592,30 @@ def test_phase252_cohort_report_schema_exports_only_allowlisted_count_evidence()
     assert "message_ids" not in rendered
 
 
+def test_phase252_forged_ack_probe_diagnostic_is_allowlisted_and_secret_free():
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from cloud_integration_report import sanitize_gateway_mqtt
+
+    clean = sanitize_gateway_mqtt({
+        "failure_code": "mqtt_forged_ack_probe_publish_failed",
+        "forged_ack_probe_diagnostic": {
+            "status": "failed", "broker_puback_observed": False,
+            "failure_reason": "publisher_exception",
+            "publisher_exception_class": "RuntimeError", "waited_seconds": 0.25,
+            "message_id": "PRIVATE_ID", "exception_message": "PRIVATE_PAYLOAD",
+        },
+    }, requested=True)
+
+    assert clean["failure_code"] == "mqtt_forged_ack_probe_publish_failed"
+    assert clean["forged_ack_probe_diagnostic"] == {
+        "status": "failed", "broker_puback_observed": False,
+        "failure_reason": "publisher_exception",
+        "publisher_exception_class": "RuntimeError", "waited_seconds": 0.25,
+    }
+    assert "PRIVATE_ID" not in json.dumps(clean)
+    assert "PRIVATE_PAYLOAD" not in json.dumps(clean)
+
+
 def test_phase252_initial_delivery_readiness_is_allowlisted_and_keeps_freshness_evidence():
     sys.path.insert(0, str(ROOT / "scripts"))
     from cloud_integration_report import sanitize_gateway_mqtt
