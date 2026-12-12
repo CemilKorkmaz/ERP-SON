@@ -21,6 +21,7 @@ from cloud_integration_report import PHASE252_MQTT_FAILURE_CODES  # noqa: E402
 from mqtt_acceptance import _initial_delivery_readiness_failures  # noqa: E402
 from phase252_gateway_mqtt_acceptance import (  # noqa: E402
     PHASE252_BROKER_CONTAINER,
+    INITIAL_READINESS_TIMEOUT_SECONDS,
     MACHINES,
     _DisposablePostgresFixtureCleanup,
     _GATEWAY_ENV_KEYS_TO_STRIP,
@@ -31,6 +32,7 @@ from phase252_gateway_mqtt_acceptance import (  # noqa: E402
     _gateway_sender_progress_snapshot,
     _gateway_lifecycle_healthy,
     _capture_initial_delivery_readiness,
+    _capture_initial_drain_delay_samples,
     _evaluate_initial_delivery_readiness,
     _initial_readiness_bounds,
     _initial_drain_delay_probe,
@@ -736,6 +738,70 @@ def test_initial_drain_delay_probe_summarizes_sampled_queue_without_exporting_fi
     assert result["oldest_pending_age_peak_seconds_during_delay"] == 4.0
     assert result["active_worker_sample_count"] == 8
     assert fingerprint not in json.dumps(result)
+
+
+def test_initial_delay_probe_samples_only_its_fault_window_and_keeps_bounded_queue_evidence(
+        monkeypatch, tmp_path):
+    import time as time_module
+    import phase252_gateway_mqtt_acceptance as runner
+
+    control_dir = tmp_path / "delay-control"
+    control_dir.mkdir()
+    fingerprint = "b" * 64
+    started = time_module.time()
+    (control_dir / "persist-delay-entered.json").write_text(json.dumps({
+        "message_id_sha256": fingerprint, "message_id_sha256s": [fingerprint],
+        "requested_delay_ms": 2500, "requested_delay_count": 1,
+        "entered_count": 1, "entered_unix_seconds": started + 0.03,
+    }))
+    (control_dir / "persist-delay-applied.json").write_text(json.dumps({
+        "message_id_sha256": fingerprint, "message_id_sha256s": [fingerprint],
+        "requested_delay_ms": 2500, "requested_delay_count": 1,
+        "applied_count": 1, "observed_delay_ms": 2510.0,
+        "total_observed_delay_ms": 2510.0, "applied_unix_seconds": started + 0.15,
+    }))
+    queue = {"pending": 1, "live_pending": 1, "history_pending": 0,
+        "failed": 0, "error_queue": 0, "blocked_pending": 0,
+        "expired_leases": 0, "retry_deferred": 0,
+        "in_flight": 1, "eligible_pending": 0, "eligible_live": 0,
+        "eligible_history": 0, "lease_owned": 1, "active_leases": 1,
+        "oldest_pending_age_seconds": 2.4, "oldest_live_pending_age_seconds": 2.4,
+        "retry_categories": {}, "blocked_categories": {},
+        "source_read_count": 9, "application_ack_count": 8,
+        "live_source_count": 9, "live_application_ack_count": 8,
+        "live_publish_attempt_count": 9, "live_broker_puback_count": 9,
+        "live_inflight_count": 1}
+    monkeypatch.setattr(runner, "sqlite_mqtt_queue_state", lambda *_args, **_kwargs: dict(queue))
+
+    class ApiClient:
+        def latest_consumer_diagnostic(self):
+            return {"metrics": {"worker_active": 1}}
+
+    samples = _capture_initial_drain_delay_samples(tmp_path / "gateway.sqlite3",
+        control_dir, ApiClient(), timeout_seconds=1, poll_interval=0.01)
+    evidence = _initial_drain_delay_probe(control_dir, {"samples": samples},
+        enabled=True, requested_delay_ms=2500)
+
+    assert len(samples) >= 10
+    assert evidence["passed"] is True
+    assert evidence["sample_count_during_delay"] >= 3
+    assert evidence["queue_peak_pending_during_delay"] == 1
+    assert evidence["oldest_pending_age_peak_seconds_during_delay"] == 2.4
+    assert evidence["active_worker_sample_count"] >= 3
+    assert fingerprint not in json.dumps(evidence)
+
+
+def test_runner_samples_initial_delay_after_readiness_without_weakening_the_fixed_bounds():
+    source = (ROOT / "scripts/phase252_gateway_mqtt_acceptance.py").read_text(encoding="utf-8")
+    run_body = ast.get_source_segment(source, next(node for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.FunctionDef) and node.name == "run"))
+    assert run_body is not None
+    readiness = run_body.index("_capture_initial_delivery_readiness(")
+    fault_plan = run_body.index("_write_fault_plan(control_dir, {", readiness)
+    delay_samples = run_body.index("_capture_initial_drain_delay_samples(", fault_plan)
+    assert readiness < fault_plan < delay_samples
+    assert INITIAL_READINESS_TIMEOUT_SECONDS == 20.0
+    assert _initial_readiness_bounds()["max_oldest_live_pending_age_seconds"] == 5.0
 
 
 def test_sustained_delay_probe_requires_matching_bounded_event_cohorts_and_reports_aggregate_time(tmp_path):

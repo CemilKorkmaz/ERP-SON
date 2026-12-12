@@ -2430,6 +2430,50 @@ def _initial_drain_delay_probe(control_dir: Path, drain_evidence: dict[str, Any]
     return result
 
 
+def _capture_initial_drain_delay_samples(sqlite_path: Path, control_dir: Path,
+        api_client: _ApiClient, *, timeout_seconds: float,
+        poll_interval: float = INITIAL_READINESS_SAMPLE_INTERVAL_SECONDS) -> list[dict[str, Any]]:
+    """Sample only the deliberate persistence-delay interval, separate from readiness gating."""
+    started = time.monotonic()
+    deadline = started + max(0.0, timeout_seconds)
+    samples: list[dict[str, Any]] = []
+    while True:
+        sampled_unix = time.time()
+        try:
+            queue = sqlite_mqtt_queue_state(sqlite_path, include_audit_counts=True,
+                timeout_seconds=min(0.35, max(0.05, poll_interval)))
+        except Exception:
+            queue = None
+        try:
+            raw_consumer = api_client.latest_consumer_diagnostic()
+        except Exception:
+            raw_consumer = None
+        metrics = raw_consumer.get("metrics") if isinstance(raw_consumer, dict) else None
+        samples.append({
+            "elapsed_seconds": round(max(0.0, time.monotonic() - started), 3),
+            "sampled_unix_seconds": round(sampled_unix, 3),
+            "source_read_count": (queue.get("source_read_count")
+                if isinstance(queue, dict) else None),
+            "application_ack_count": (queue.get("application_ack_count")
+                if isinstance(queue, dict) else None),
+            "queue": _safe_queue_snapshot(queue),
+            "consumer": {"metrics": {"worker_active": metrics.get("worker_active")}}
+                if isinstance(metrics, dict) else None,
+        })
+        entered = _evidence_file(control_dir / "persist-delay-entered.json")
+        applied = _evidence_file(control_dir / "persist-delay-applied.json")
+        applied_at = _finite_nonnegative(
+            applied.get("applied_unix_seconds") if isinstance(applied, dict) else None)
+        if (isinstance(entered, dict) and applied_at is not None
+                and sampled_unix >= applied_at + max(0.01, poll_interval)):
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(max(0.01, poll_interval), remaining))
+    return samples
+
+
 def _initial_drain_delay_test_enabled() -> bool:
     """Enable the real persistence-delay probe only in the disposable PostgreSQL profile."""
     return (os.getenv("ERPSON_DISPOSABLE_PG_E2E") == "1"
@@ -3337,20 +3381,6 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
             "all_gateway_application_acked", "all_sqlite_acknowledged",
             "all_persisted", "all_receipts_present"))
         delay_probe_enabled = _initial_drain_delay_test_enabled()
-        fault_plan: dict[str, Any] = {}
-        if delay_probe_enabled:
-            fault_plan.update({
-                "delay_before_persist_next": True,
-                "delay_before_persist_ms": INITIAL_DRAIN_DELAY_TEST_MS,
-                "delay_before_persist_count": INITIAL_DRAIN_DELAY_TEST_COUNT,
-            })
-        if fault_plan:
-            _write_fault_plan(control_dir, fault_plan)
-        if delay_probe_enabled:
-            # Wait for a genuine source delivery to enter the API consumer; the controlled
-            # one-shot delay remains separate from the repeated in-transaction delay test.
-            _wait_for(lambda: _evidence_file(control_dir / "persist-delay-entered.json") is not None,
-                SAMPLE_INTERVAL_SECONDS * 4 + 1, 0.05)
         try:
             initial_delivery_readiness = _capture_initial_delivery_readiness(
                 mqtt_sqlite, timeout=INITIAL_READINESS_TIMEOUT_SECONDS,
@@ -3387,12 +3417,30 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
                 "paho_failure_summary": None,
                 "delay_probe": None,
             }
+        delay_probe_evidence: dict[str, Any] = {"samples": []}
+        if delay_probe_enabled:
+            # Run the deliberate 4.5-second delay after the readiness window. This keeps
+            # injected fault time out of the independent five-second live-age acceptance
+            # guard while still sampling a real bounded queue during the fault itself.
+            if initial_delivery_readiness.get("readiness_passed") is True:
+                stage = "initial_drain_delay_probe"
+            _write_fault_plan(control_dir, {
+                "delay_before_persist_next": True,
+                "delay_before_persist_ms": INITIAL_DRAIN_DELAY_TEST_MS,
+                "delay_before_persist_count": INITIAL_DRAIN_DELAY_TEST_COUNT,
+            })
+            delay_probe_evidence["samples"] = _capture_initial_drain_delay_samples(
+                mqtt_sqlite, control_dir, api_client,
+                timeout_seconds=INITIAL_DRAIN_DELAY_TEST_MS / 1000
+                    + SAMPLE_INTERVAL_SECONDS * 4 + 1,
+                poll_interval=INITIAL_READINESS_SAMPLE_INTERVAL_SECONDS)
         initial_delivery_readiness["delay_probe"] = _initial_drain_delay_probe(
-            control_dir, initial_delivery_readiness, enabled=delay_probe_enabled,
+            control_dir, delay_probe_evidence, enabled=delay_probe_enabled,
             requested_delay_ms=INITIAL_DRAIN_DELAY_TEST_MS,
             requested_delay_count=INITIAL_DRAIN_DELAY_TEST_COUNT)
         report["initial_delivery_readiness"] = initial_delivery_readiness
         if initial_delivery_readiness.get("readiness_passed") is not True:
+            stage = "initial_delivery_readiness"
             report["failure_time_queue_measurements"] = initial_delivery_readiness.get(
                 "failure_time_queue_measurements")
             report["failure_time_sender_health"] = initial_delivery_readiness.get(
@@ -3406,6 +3454,7 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
                 if isinstance(failure_queue, dict) else None)
             raise TimeoutError("mqtt_initial_delivery_readiness_timeout")
         if delay_probe_enabled and initial_delivery_readiness["delay_probe"].get("passed") is not True:
+            stage = "initial_drain_delay_probe"
             raise RuntimeError("mqtt_initial_drain_delay_not_observed")
 
         stage = "historical_seed"
