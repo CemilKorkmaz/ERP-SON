@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -144,12 +145,38 @@ def sqlite_mqtt_snapshot(path: Path) -> dict[str, Any]:
     }
 
 
-def sqlite_mqtt_queue_state(path: Path) -> dict[str, int] | None:
-    """Take a bounded, count-only queue sample without scanning the audit or age history."""
+_SAFE_PAHO_RETRY_SYMBOLS = {
+    "ACL_DENIED", "AGAIN", "AUTH", "CONN_LOST", "CONN_REFUSED", "ERRNO", "INVAL",
+    "KEEPALIVE", "NOMEM", "NOT_FOUND", "NOT_SUPPORTED", "NO_CONN", "PAYLOAD_SIZE",
+    "PROTOCOL", "QUEUE_SIZE", "SUCCESS", "TLS", "UNKNOWN",
+}
+_SAFE_RETRY_CATEGORIES = {
+    "application_ack_timeout", "connectionerror", "connectionreseterror", "mqttpublishfailure",
+    "mqttrecoveryfailure", "operationalerror", "oserror", "sqliteerror", "timeout",
+    "timeouterror", "other",
+} | {f"mqtt_publish_{symbol.lower()}" for symbol in _SAFE_PAHO_RETRY_SYMBOLS}
+
+
+def _safe_retry_category(value: Any) -> str:
+    """Map persisted sender error text to a fixed category; never export the raw string."""
+    if not isinstance(value, str):
+        return "other"
+    category = value.strip().lower()
+    if category.startswith("mqtt_publish_"):
+        symbol = category.removeprefix("mqtt_publish_").upper()
+        category = f"mqtt_publish_{symbol.lower()}" if symbol in _SAFE_PAHO_RETRY_SYMBOLS else "other"
+    return category if category in _SAFE_RETRY_CATEGORIES else "other"
+
+
+def sqlite_mqtt_queue_state(path: Path, *, include_audit_counts: bool = False,
+                            timeout_seconds: float = 0.35) -> dict[str, Any] | None:
+    """Take a bounded count-only queue sample; optional audit counts provide source/ACK rates."""
     if not path.is_file():
         return None
     try:
-        with sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True, timeout=2) as db:
+        with sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True,
+                             timeout=max(0.05, min(float(timeout_seconds), 1.0))) as db:
+            db.execute("PRAGMA query_only=ON")
             now = time.time()
             row = db.execute("""
                 SELECT count(*),
@@ -157,15 +184,67 @@ def sqlite_mqtt_queue_state(path: Path) -> dict[str, int] | None:
                   coalesce(sum(CASE WHEN lane='history' AND error_blocked=0 THEN 1 ELSE 0 END),0),
                   coalesce(sum(CASE WHEN error_blocked=1 THEN 1 ELSE 0 END),0),
                   coalesce(sum(CASE WHEN lease_until>? THEN 1 ELSE 0 END),0),
-                  coalesce(sum(CASE WHEN retry_after>? AND error_blocked=0 THEN 1 ELSE 0 END),0)
+                  coalesce(sum(CASE WHEN retry_after>? AND error_blocked=0 THEN 1 ELSE 0 END),0),
+                  coalesce(sum(CASE WHEN error_blocked=0 AND retry_after<=? AND
+                    (lease_owner IS NULL OR lease_until<=?) THEN 1 ELSE 0 END),0),
+                  coalesce(sum(CASE WHEN lane='live' AND error_blocked=0 AND retry_after<=? AND
+                    (lease_owner IS NULL OR lease_until<=?) THEN 1 ELSE 0 END),0),
+                  coalesce(sum(CASE WHEN lane='history' AND error_blocked=0 AND retry_after<=? AND
+                    (lease_owner IS NULL OR lease_until<=?) THEN 1 ELSE 0 END),0),
+                  coalesce(sum(CASE WHEN lease_owner IS NOT NULL THEN 1 ELSE 0 END),0),
+                  coalesce(sum(CASE WHEN lease_owner IS NOT NULL AND lease_until>? THEN 1 ELSE 0 END),0),
+                  coalesce(sum(CASE WHEN lease_owner IS NOT NULL AND
+                    (lease_until IS NULL OR lease_until<=?) THEN 1 ELSE 0 END),0),
+                  min(created_at)
                 FROM outbound
-            """, (now, now)).fetchone()
+            """, (now, now, now, now, now, now, now, now, now, now)).fetchone()
             failed = int(db.execute("SELECT count(*) FROM error_queue").fetchone()[0])
-        return {"pending": int(row[0]), "live_pending": int(row[1]),
-            "history_pending": int(row[2]), "blocked_pending": int(row[3]),
-            "in_flight": int(row[4]), "retry_deferred": int(row[5]),
-            "failed": failed, "error_queue": failed}
-    except sqlite3.Error:
+            retry_rows = db.execute("""SELECT last_error, count(*) FROM outbound
+                WHERE last_error IS NOT NULL GROUP BY last_error LIMIT 32""").fetchall()
+            blocked_rows = db.execute("""SELECT last_error, count(*) FROM error_queue
+                GROUP BY last_error LIMIT 32""").fetchall()
+            result: dict[str, Any] = {
+                "pending": int(row[0]), "live_pending": int(row[1]),
+                "history_pending": int(row[2]), "blocked_pending": int(row[3]),
+                "in_flight": int(row[4]), "retry_deferred": int(row[5]),
+                "failed": failed, "error_queue": failed,
+                "eligible_pending": int(row[6]), "eligible_live": int(row[7]),
+                "eligible_history": int(row[8]), "lease_owned": int(row[9]),
+                "active_leases": int(row[10]), "expired_leases": int(row[11]),
+                "oldest_pending_age_seconds": None,
+                "retry_categories": {}, "blocked_categories": {},
+                "source_read_count": None, "application_ack_count": None,
+            }
+            if row[12] is not None:
+                try:
+                    created = datetime.fromisoformat(str(row[12]))
+                    created = created.replace(tzinfo=timezone.utc) if created.tzinfo is None else created.astimezone(timezone.utc)
+                    result["oldest_pending_age_seconds"] = round(max(0.0,
+                        datetime.now(timezone.utc).timestamp() - created.timestamp()), 3)
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            from collections import Counter
+            retry_categories: Counter[str] = Counter()
+            blocked_categories: Counter[str] = Counter()
+            for category, count in retry_rows:
+                retry_categories[_safe_retry_category(category)] += int(count)
+            for category, count in blocked_rows:
+                blocked_categories[_safe_retry_category(category)] += int(count)
+            result["retry_categories"] = dict(sorted(retry_categories.items())[:16])
+            result["blocked_categories"] = dict(sorted(blocked_categories.items())[:16])
+            if include_audit_counts:
+                try:
+                    counts = db.execute("""SELECT
+                        count(DISTINCT CASE WHEN event='source_read' THEN message_id END),
+                        count(DISTINCT CASE WHEN event='mqtt_application_ack_received' THEN message_id END)
+                        FROM gateway_audit""").fetchone()
+                    result["source_read_count"] = int(counts[0])
+                    result["application_ack_count"] = int(counts[1])
+                except sqlite3.Error:
+                    # Queue state remains usable when audit instrumentation is absent.
+                    pass
+            return result
+    except (sqlite3.Error, OSError, ValueError, TypeError):
         return None
 
 

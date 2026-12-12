@@ -382,6 +382,43 @@ class StoreAndForward:
             counts["newest_pending_age_seconds"]=round(min(ages),2) if ages else 0.0
             return counts
 
+    def diagnostic_snapshot(self) -> dict[str, Any]:
+        """Return bounded count/age evidence without loading payloads or enumerating message IDs."""
+        now = time.time()
+        with self.lock:
+            row = self.db.execute("""
+                SELECT count(*),
+                    coalesce(sum(CASE WHEN lane='live' AND error_blocked=0 THEN 1 ELSE 0 END),0),
+                    coalesce(sum(CASE WHEN lane='history' AND error_blocked=0 THEN 1 ELSE 0 END),0),
+                    coalesce(sum(CASE WHEN error_blocked=1 THEN 1 ELSE 0 END),0),
+                    coalesce(sum(CASE WHEN lease_until>? THEN 1 ELSE 0 END),0),
+                    coalesce(sum(CASE WHEN retry_after>? AND error_blocked=0 THEN 1 ELSE 0 END),0),
+                    coalesce(sum(CASE WHEN error_blocked=0 AND retry_after<=? AND
+                        (lease_owner IS NULL OR lease_until<=?) THEN 1 ELSE 0 END),0),
+                    coalesce(sum(CASE WHEN lease_owner IS NOT NULL THEN 1 ELSE 0 END),0),
+                    coalesce(sum(CASE WHEN lease_owner IS NOT NULL AND lease_until>? THEN 1 ELSE 0 END),0),
+                    coalesce(sum(CASE WHEN lease_owner IS NOT NULL AND
+                        (lease_until IS NULL OR lease_until<=?) THEN 1 ELSE 0 END),0),
+                    min(created_at)
+                FROM outbound
+            """, (now, now, now, now, now, now)).fetchone()
+            failed = int(self.db.execute("SELECT count(*) FROM error_queue").fetchone()[0])
+        oldest_age = None
+        if row[10] is not None:
+            try:
+                created = datetime.fromisoformat(str(row[10]))
+                created = created.replace(tzinfo=timezone.utc) if created.tzinfo is None else created.astimezone(timezone.utc)
+                oldest_age = round(max(0.0, datetime.now(timezone.utc).timestamp() - created.timestamp()), 3)
+            except (TypeError, ValueError, OverflowError):
+                pass
+        return {"pending": int(row[0]), "live_pending": int(row[1]),
+            "history_pending": int(row[2]), "blocked_pending": int(row[3]),
+            "in_flight": int(row[4]), "retry_deferred": int(row[5]),
+            "eligible_pending": int(row[6]), "lease_owned": int(row[7]),
+            "active_leases": int(row[8]), "expired_leases": int(row[9]),
+            "failed": failed, "error_queue": failed,
+            "oldest_pending_age_seconds": oldest_age}
+
     def count(self) -> int:
         with self.lock: return int(self.db.execute("SELECT count(*) FROM outbound").fetchone()[0])
     def contains(self,message_id:str)->bool:
@@ -1367,7 +1404,41 @@ def run_http_gateway(config_path: str) -> None:
             collector_stopped.set()
             progress.complete("collector_stopped")
             progress.complete("opcua_disconnected")
-            progress.update(opcua_disconnect_fallback=bool(stats.opcua_disconnect_fallback))
+            # This checkpoint distinguishes the live-sampling queue from the later
+            # graceful-drain/final queue. Diagnostic failures must never alter shutdown.
+            try:
+                queue_after_source_stop = store.diagnostic_snapshot()
+            except Exception:
+                queue_after_source_stop = None
+            try:
+                progress.update(opcua_disconnect_fallback=bool(stats.opcua_disconnect_fallback),
+                    queue_after_source_stop=queue_after_source_stop)
+            except Exception:
+                pass
+            sender_after_source_stop = None
+            if transport == "mqtt":
+                try:
+                    transport_metrics = delivery.metrics_snapshot()
+                except Exception:
+                    transport_metrics = None
+                try:
+                    lifecycle_snapshot = {**{key:value for key,value in mqtt_sender_lifecycle.items()
+                        if key not in {"last_success_monotonic", "last_progress_monotonic"}},
+                        "seconds_since_last_success":(round(time.monotonic()-mqtt_sender_lifecycle["last_success_monotonic"],3)
+                            if mqtt_sender_lifecycle.get("last_success_monotonic") is not None else None)}
+                except Exception:
+                    lifecycle_snapshot = None
+                sender_after_source_stop = {
+                    "mqtt_transport_metrics": transport_metrics,
+                    "mqtt_sender_lifecycle": lifecycle_snapshot,
+                    "mqtt_sender_healthy": (mqtt_sender_lifecycle.get("healthy")
+                        if isinstance(mqtt_sender_lifecycle.get("healthy"), bool) else None),
+                    "mqtt_sender_fatal_exception_class": mqtt_sender_lifecycle.get("fatal_exception_class"),
+                }
+            try:
+                progress.update(sender_after_source_stop=sender_after_source_stop)
+            except Exception:
+                pass
 
             drain_started=time.monotonic()
             queue_start=store.count()
@@ -1393,11 +1464,16 @@ def run_http_gateway(config_path: str) -> None:
 
             shutdown_duration=time.monotonic()-(shutdown_started["at"] or time.monotonic())
             queue=store.metrics()
+            try:
+                queue_after_drain = store.diagnostic_snapshot()
+            except Exception:
+                queue_after_drain = None
             drain_duration=time.monotonic()-drain_started
             sender_totals=delivery.metrics.totals_snapshot() if transport!="mqtt" else {}
             mqtt_metrics=delivery.metrics_snapshot() if transport=="mqtt" else None
             status={"shutdown_reason":shutdown_reason["value"],"shutdown_duration_seconds":round(shutdown_duration,3),
                 "queue_drain_duration_seconds":round(drain_duration,3),"queue_start":queue_start,
+                "queue_after_drain":queue_after_drain,
                 "queue_end":queue["pending"],"in_flight_end":queue["in_flight"],
                 "error_queue_end":queue["error_queue"],"blocked_end":queue["blocked_pending"],
                 "sender_http_requests":sender_totals.get("http_request",0),

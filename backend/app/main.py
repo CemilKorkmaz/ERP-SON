@@ -15,7 +15,7 @@ import contextvars
 import logging
 import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import UUID
@@ -243,6 +243,26 @@ def _mqtt_gateway_config() -> tuple[dict[str, Any], dict[str, str]]:
 
 mqtt_ingestion_consumer = None
 
+
+@contextmanager
+def _mqtt_ingestion_diagnostics_context():
+    """Collect canonical batch transaction timings for the protected MQTT evidence route."""
+    stats: dict[str, Any] = {
+        "sql_statements": 0, "authentication_sql_statements": 0,
+        "ingestion_sql_statements": 0, "executemany_calls": 0, "db_execute_ms": 0.0,
+        "db_transaction_ms": 0.0, "authentication_ms": 0.0, "pool_acquisition_ms": 0.0,
+        "transaction_execution_ms": 0.0, "commit_ms": 0.0, "advisory_lock_wait_ms": 0.0,
+        "advisory_lock_query_ms": 0.0, "advisory_lock_round_trip_ms": 0.0,
+        "snapshot_lock_wait_ms": 0.0, "transaction_started": False,
+        "commit_observed": False, "sql_phase": "ingestion",
+    }
+    token = _ingest_sql_stats.set(stats)
+    try:
+        yield stats
+    finally:
+        _ingest_sql_stats.reset(token)
+
+
 def _mqtt_ingestion_worker_count() -> int:
     max_workers = min(2, max(1, POOL_SIZE - 1))
     raw = os.getenv("MQTT_INGESTION_WORKERS", str(max_workers))
@@ -326,7 +346,8 @@ async def lifespan(_app):
             worker_count=_mqtt_ingestion_worker_count(),
             on_committed=committed_to_ui,
             before_persist=(mqtt_test_faults.before_persist if mqtt_test_faults else None),
-            before_ack_publish=(mqtt_test_faults.before_ack_publish if mqtt_test_faults else None))
+            before_ack_publish=(mqtt_test_faults.before_ack_publish if mqtt_test_faults else None),
+            persist_metrics_context=_mqtt_ingestion_diagnostics_context)
         if mqtt_test_faults:
             def publish_forged_ack(message_id: str, batch_id: str) -> bool:
                 from mqtt_protocol import make_application_ack, topic_for
@@ -596,6 +617,8 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
     tx_start = time.perf_counter()
     transaction_work_start = tx_start
     sql_stats = _ingest_sql_stats.get()
+    if sql_stats is not None:
+        sql_stats["transaction_started"] = True
     stage = "pool_checkout"
     try:
         with SessionLocal() as db:
@@ -784,6 +807,8 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
                     sql_stats["transaction_execution_ms"] = (time.perf_counter() - transaction_work_start) * 1000
                 stage = "transaction_commit"
                 commit_started = time.perf_counter()
+                if sql_stats is not None:
+                    sql_stats["commit_observed"] = True
                 try:
                     db.commit()
                 finally:
@@ -910,10 +935,10 @@ def mqtt_ingestion_health(
     if consumer is None:
         return {**pool_evidence, "enabled": False, "connected": False, "queue_size": 0,
                 "unfinished_tasks": 0, "worker_count": 0, "workers_alive": 0,
-                "network_loop_alive": False, "shared_api_mqtt_engine": False, "metrics": {}}
-    with consumer._metrics_lock:
-        metrics = {key: int(value) for key, value in consumer.metrics.items()
-                   if isinstance(value, int) and not isinstance(value, bool)}
+                "network_loop_alive": False, "shared_api_mqtt_engine": False, "metrics": {},
+                "worker_activity": None, "persistence_timing": None,
+                "persistence_timing_window_batches": None}
+    diagnostics = consumer.diagnostic_snapshot()
     shared_engine = (SessionLocal.kw.get("bind") is engine
         and consumer.persist_batch is persist_batch_sync)
     return {**pool_evidence, "enabled": True, "connected": consumer.connected.is_set(),
@@ -925,7 +950,10 @@ def mqtt_ingestion_health(
             "shared_api_mqtt_engine": shared_engine,
             "connect_reason_code": consumer._connect_reason_code,
             "subscribe_reason_codes": list(consumer._subscribe_reason_codes),
-            "metrics": metrics}
+            "metrics": diagnostics["metrics"],
+            "worker_activity": diagnostics["worker_activity"],
+            "persistence_timing": diagnostics["persistence_timing"],
+            "persistence_timing_window_batches": diagnostics["persistence_timing_window_batches"]}
 
 
 class MqttEvidenceRequest(BaseModel):

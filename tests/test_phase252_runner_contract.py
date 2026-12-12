@@ -24,6 +24,12 @@ from phase252_gateway_mqtt_acceptance import (  # noqa: E402
     _gateway_database_isolation_proven,
     _gateway_paho_failure_summary,
     _gateway_sender_health_summary,
+    _gateway_sender_progress_snapshot,
+    _gateway_lifecycle_healthy,
+    _capture_initial_queue_drain,
+    _initial_drain_delay_probe,
+    _queue_drain_classification,
+    _read_gateway_shutdown_progress,
     _startup_log_diagnostic,
     _steady_window_diagnostic,
     _safe_cleanup_failure_code,
@@ -36,6 +42,268 @@ from phase252_gateway_mqtt_acceptance import (  # noqa: E402
     _read_diagnostic_sqlstates,
     write_report,
 )
+
+
+def test_sender_health_requires_application_ack_progress_not_successful_send_calls(tmp_path):
+    log_path = tmp_path / "gateway.log"
+
+    def metric_line(application_ack):
+        return "INFO gateway_metrics " + json.dumps({
+            "mqtt_scheduler": {
+                "send_calls": 10,
+                "acknowledged_messages": application_ack,
+                "sender_lifecycle": {"healthy": True, "successful_send_calls": 10,
+                    "last_ack_count": 0, "consecutive_recoverable_failures": 0},
+                "sender_tasks": [{"name": "mqtt-sender", "done": False, "cancelled": False}],
+            },
+            "mqtt_delivery": {"application_ack": application_ack, "published": 10,
+                "broker_puback": 10, "network_loop_alive": True, "transport_ready": True},
+        })
+
+    log_path.write_text(metric_line(0) + "\n", encoding="utf-8")
+    assert _gateway_sender_health_summary(log_path)["successful_send_calls"] == 10
+    assert _gateway_sender_health_summary(log_path)["application_ack_progress"] == 0
+    assert _gateway_lifecycle_healthy(log_path) is False
+
+    log_path.write_text(metric_line(1) + "\n", encoding="utf-8")
+    assert _gateway_sender_health_summary(log_path)["application_ack_progress"] == 1
+    assert _gateway_lifecycle_healthy(log_path) is True
+
+
+def test_initial_queue_drain_captures_bounded_phase_samples_and_consumer_worker_progress(tmp_path, monkeypatch):
+    import threading
+    import time
+    from uuid import uuid4
+    from gateway.core import StoreAndForward
+    from gateway_mqtt_harness import sqlite_mqtt_queue_state
+    import phase252_gateway_mqtt_acceptance as runner
+
+    sqlite_path = tmp_path / "mqtt-queue.sqlite3"
+    store = StoreAndForward(str(sqlite_path), audit_enabled=True)
+    initial_id = str(uuid4())
+    store.enqueue({"message_id": initial_id,
+        "timestamp": datetime.now(timezone.utc).isoformat(), "values": {}})
+    store._audit_locked("source_read", initial_id)
+    store.db.commit()
+    initial_claim = store.claim("live", 1, "phase252-initial-test-worker", lease_seconds=5)
+    assert store.acknowledged_batch([(initial_id, {})],
+        worker_id="phase252-initial-test-worker") == {initial_id}
+
+    message_id = str(uuid4())
+    store.enqueue({"message_id": message_id,
+        "timestamp": datetime.now(timezone.utc).isoformat(), "values": {}})
+    store._audit_locked("source_read", message_id)
+    store.db.commit()
+    claimed = store.claim("live", 1, "phase252-delayed-test-worker", lease_seconds=5)
+    assert len(initial_claim) == len(claimed) == 1
+    initial_queue = sqlite_mqtt_queue_state(sqlite_path, include_audit_counts=True)
+    assert initial_queue["pending"] == initial_queue["in_flight"] == 1
+    assert initial_queue["source_read_count"] == 2
+    assert initial_queue["application_ack_count"] == 1
+
+    release_ack = threading.Event()
+    sender_sample_count = [0]
+
+    def sender_progress(_path, _offset):
+        sender_sample_count[0] += 1
+        if sender_sample_count[0] >= 4:
+            release_ack.set()
+        acknowledged = 2 if release_ack.is_set() and sender_sample_count[0] > 4 else 1
+        return {"metric_sample_count": sender_sample_count[0], "healthy": True,
+            "send_calls": sender_sample_count[0], "successful_send_calls": sender_sample_count[0],
+            "acknowledged_messages": acknowledged, "network_loop_alive": True,
+            "sender_task_alive": True, "mqtt_transport_metrics": {
+                "published": sender_sample_count[0], "broker_puback": sender_sample_count[0],
+                "application_ack": acknowledged,
+            }}
+
+    monkeypatch.setattr(runner, "_gateway_sender_progress_snapshot", sender_progress)
+
+    class _ConsumerSample:
+        def latest_consumer_diagnostic(self, at_monotonic=None):
+            return {"sample_age_seconds": 0.05, "sample_count": 4,
+                "enabled": True, "connected": True, "network_loop_alive": True,
+                "queue_size": 0, "unfinished_tasks": 1, "worker_count": 1, "workers_alive": 1,
+                "metrics": {"worker_active": 1, "received": 1, "accepted": 0,
+                    "ack_published": 0, "queue_full": 0},
+                "worker_activity": {"active_workers": 1, "batches_started": 1,
+                    "batches_completed": 0}}
+
+    def acknowledge_after_samples():
+        assert release_ack.wait(3)
+        deleted = store.acknowledged_batch([(message_id, {})],
+            worker_id="phase252-delayed-test-worker")
+        assert deleted == {message_id}
+
+    ack_thread = threading.Thread(target=acknowledge_after_samples, daemon=True)
+    ack_thread.start()
+    evidence = _capture_initial_queue_drain(sqlite_path, timeout=2,
+        initial_source_count=1, initial_application_ack_count=1,
+        gateway_log_path=tmp_path / "gateway.log", gateway_log_offset=0,
+        api_client=_ConsumerSample(), poll_interval=.1)
+    ack_thread.join(timeout=2)
+    assert not ack_thread.is_alive()
+
+    pending_samples = [sample for sample in evidence["samples"]
+        if isinstance(sample["queue"], dict) and sample["queue"]["pending"] == 1]
+    assert len(pending_samples) >= 3
+    assert evidence["samples"][0]["sample_stage"] == "drain_start"
+    assert evidence["samples"][-1]["sample_stage"] == "drain_complete"
+    assert evidence["queue_at_drain_start"]["in_flight"] == 1
+    assert all(sample["consumer"]["worker_active"] == 1 for sample in pending_samples)
+    assert all(sample["sender"]["mqtt_transport_metrics"]["application_ack"] == 1
+        for sample in pending_samples)
+    assert evidence["classification"]["classification"] == "queue_drained"
+    assert evidence["diagnostic_collection_complete"] is True
+    assert "message_id" not in json.dumps(evidence)
+    store.close()
+
+
+def test_initial_drain_classification_uses_application_ack_delta_not_send_call_counts():
+    samples = [
+        {"elapsed_seconds": 0.0,
+            "queue": {"pending": 1, "source_read_count": 3, "application_ack_count": 3},
+            "sender": {"healthy": True, "network_loop_alive": True,
+                "successful_send_calls": 1,
+                "mqtt_transport_metrics": {"published": 1, "broker_puback": 1,
+                    "application_ack": 3}}},
+        {"elapsed_seconds": 1.0,
+            "queue": {"pending": 2, "source_read_count": 4, "application_ack_count": 3},
+            "sender": {"healthy": True, "network_loop_alive": True,
+                "successful_send_calls": 99,
+                "mqtt_transport_metrics": {"published": 10, "broker_puback": 9,
+                    "application_ack": 3}}},
+    ]
+
+    result = _queue_drain_classification(samples, drained=False)
+
+    assert result["classification"] == "application_ack_delay_or_loss"
+    assert result["published_delta"] == 9
+    assert result["broker_puback_delta"] == 8
+    assert result["application_ack_delta"] == 0
+
+
+def test_initial_queue_classifications_distinguish_small_live_growth_and_stalled_sender():
+    def sample(elapsed, pending, source, ack, *, healthy=True, published=None,
+               broker=None, application_ack=None):
+        return {"elapsed_seconds": elapsed,
+            "queue": {"pending": pending, "live_pending": pending, "history_pending": 0,
+                "in_flight": pending, "blocked_pending": 0, "failed": 0,
+                "error_queue": 0, "retry_deferred": 0,
+                "source_read_count": source, "application_ack_count": ack},
+            "sender": {"healthy": healthy, "network_loop_alive": healthy,
+                "sender_task_alive": healthy, "successful_send_calls": 999,
+                "mqtt_transport_metrics": {"published": published if published is not None else source,
+                    "broker_puback": broker if broker is not None else source,
+                    "application_ack": application_ack if application_ack is not None else ack}}}
+
+    bounded = _queue_drain_classification([
+        sample(0, 1, 10, 10, published=10, broker=10, application_ack=10),
+        sample(1, 1, 12, 13, published=13, broker=13, application_ack=13),
+    ], drained=False)
+    assert bounded["classification"] == "bounded_live_traffic"
+    assert bounded["small_queue_limit"] == 4
+    assert "bounded_live_traffic" in bounded["observed_classifications"]
+
+    growing = _queue_drain_classification([
+        sample(0, 1, 10, 10), sample(1, 2, 12, 11),
+        sample(2, 3, 14, 12), sample(3, 4, 16, 13),
+    ], drained=False)
+    assert growing["classification"] == "growing_backlog"
+    assert growing["growing_backlog_windows"] == 3
+    assert growing["source_rate_per_second"] > growing["application_ack_rate_per_second"]
+
+    stalled = _queue_drain_classification([
+        sample(0, 2, 10, 10), sample(1, 2, 10, 10, healthy=False),
+    ], drained=False)
+    assert stalled["classification"] == "sender_no_progress"
+    assert stalled["sender_healthy"] is False
+
+
+def test_initial_drain_delay_probe_summarizes_sampled_queue_without_exporting_fingerprint(tmp_path):
+    fingerprint = "a" * 64
+    (tmp_path / "persist-delay-entered.json").write_text(json.dumps({
+        "message_id_sha256": fingerprint, "requested_delay_ms": 4500,
+        "entered_unix_seconds": 100.0,
+    }), encoding="utf-8")
+    (tmp_path / "persist-delay-applied.json").write_text(json.dumps({
+        "message_id_sha256": fingerprint, "requested_delay_ms": 4500,
+        "observed_delay_ms": 4510.0, "applied_unix_seconds": 104.51,
+    }), encoding="utf-8")
+    evidence = {"samples": [
+        {"sampled_unix_seconds": stamp,
+            "queue": {"pending": 1, "in_flight": 1,
+                "oldest_pending_age_seconds": stamp - 100,
+                "source_read_count": index + 10,
+                "application_ack_count": 4},
+            "consumer": {"worker_active": 1}}
+        for index, stamp in enumerate((100.5, 101.0, 101.5, 102.0, 102.5,
+            103.0, 103.5, 104.0))]}
+
+    result = _initial_drain_delay_probe(tmp_path, evidence, enabled=True,
+        requested_delay_ms=4500)
+
+    assert result["passed"] is True
+    assert result["fault_entered"] is result["fault_applied"] is True
+    assert result["fingerprint_match"] is result["fault_delay_matches"] is True
+    assert result["sample_count_during_delay"] == 8
+    assert result["queue_peak_pending_during_delay"] == 1
+    assert result["oldest_pending_age_peak_seconds_during_delay"] == 4.0
+    assert result["active_worker_sample_count"] == 8
+    assert fingerprint not in json.dumps(result)
+
+
+def test_gateway_shutdown_queue_diagnostics_are_phase_distinguished_and_bounded(tmp_path):
+    import math
+    from uuid import uuid4
+    from gateway.core import StoreAndForward
+
+    store = StoreAndForward(str(tmp_path / "gateway.sqlite3"), audit_enabled=True)
+    message_id = str(uuid4())
+    store.enqueue({"message_id": message_id,
+        "timestamp": datetime.now(timezone.utc).isoformat(), "values": {"private": "not-exported"}})
+    assert len(store.claim("live", 1, "snapshot-owner", lease_seconds=5)) == 1
+    snapshot = store.diagnostic_snapshot()
+    assert snapshot["pending"] == snapshot["live_pending"] == 1
+    assert snapshot["in_flight"] == snapshot["lease_owned"] == snapshot["active_leases"] == 1
+    assert snapshot["eligible_pending"] == 0
+    assert isinstance(snapshot["oldest_pending_age_seconds"], (int, float))
+    assert math.isfinite(snapshot["oldest_pending_age_seconds"])
+    assert message_id not in json.dumps(snapshot)
+    store.close()
+
+
+def test_shutdown_progress_reader_keeps_failure_and_post_source_stop_phases_separate(tmp_path):
+    path = tmp_path / "gateway-shutdown.json"
+    path.write_text(json.dumps({
+        "shutdown_reason": "normal_exit",
+        "queue_after_source_stop": {"pending": 3, "live_pending": 2,
+            "in_flight": 1, "oldest_pending_age_seconds": 4.25,
+            "retry_categories": {"mqtt_publish_conn_lost": 1,
+                "private exception text": 10}},
+        "queue_after_drain": {"pending": 1, "blocked_pending": 1},
+        "sender_after_source_stop": {"mqtt_transport_metrics": {
+            "published": 5, "broker_puback": 4, "application_ack": 2,
+            "application_ack_latency_ms": {"count": 0, "p50": None,
+                "p95": None, "max": None}},
+            "mqtt_sender_lifecycle": {"healthy": True, "successful_send_calls": 7,
+                "last_ack_count": 0}, "mqtt_sender_healthy": True},
+        "mqtt_transport_metrics": {"published": 8, "broker_puback": 7,
+            "application_ack": 6},
+        "mqtt_sender_lifecycle": {"healthy": True, "successful_send_calls": 9},
+        "mqtt_sender_healthy": True, "drain_timed_out": True,
+    }), encoding="utf-8")
+
+    result = _read_gateway_shutdown_progress(path)
+
+    assert result["queue_after_source_stop"]["pending"] == 3
+    assert result["queue_after_source_stop"]["retry_categories"] == {"mqtt_publish_conn_lost": 1}
+    assert result["queue_after_drain"]["pending"] == 1
+    assert result["queue_after_drain"]["oldest_pending_age_seconds"] is None
+    assert result["sender_after_source_stop"]["mqtt_transport_metrics"]["application_ack"] == 2
+    assert result["mqtt_transport_metrics"]["application_ack"] == 6
+    assert result["drain_timed_out"] is True
+    assert "private exception text" not in json.dumps(result)
 
 
 def test_disposable_postgres_cleanup_imports_text_for_count_verification():

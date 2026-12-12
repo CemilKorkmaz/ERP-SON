@@ -16,6 +16,7 @@ from typing import Any
 PLAN_NAME = "fault-plan.json"
 MAX_PLAN_BYTES = 4096
 MAX_HOLD_SECONDS = 90.0
+MAX_DELAY_MS = 10_000
 
 
 class MqttTestFaults:
@@ -98,11 +99,10 @@ class MqttTestFaults:
                 os.fsync(stream.fileno())
             return fingerprint
 
-    def _claim_once(self, action: str, key: str, message_id: str) -> str | None:
-        fingerprint = self.fingerprint(message_id)
+    def _claim_fingerprint_once(self, action: str, fingerprint: str) -> str | None:
         with self._lock:
             claimed = self.control_dir / f"{action}.claimed"
-            if claimed.exists() or self._load_target(key) != fingerprint:
+            if claimed.exists():
                 return None
             try:
                 descriptor = os.open(claimed, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -113,6 +113,70 @@ class MqttTestFaults:
                 stream.flush()
                 os.fsync(stream.fileno())
             return fingerprint
+
+    def _claim_once(self, action: str, key: str, message_id: str) -> str | None:
+        fingerprint = self.fingerprint(message_id)
+        if self._load_target(key) != fingerprint:
+            return None
+        return self._claim_fingerprint_once(action, fingerprint)
+
+    def _delay_target(self, message_id: str) -> tuple[str | None, int | None]:
+        plan = self._load_plan()
+        delay_ms = plan.get("delay_before_persist_ms") if isinstance(plan, dict) else None
+        if type(delay_ms) is not int or not 1 <= delay_ms <= MAX_DELAY_MS:
+            return None, None
+        target = self._load_target("delay_before_persist_sha256")
+        if target is not None:
+            return target, delay_ms
+        if not isinstance(plan, dict) or plan.get("delay_before_persist_next") is not True:
+            return None, None
+        target_path = self.control_dir / "persist-delay-target.json"
+        with self._lock:
+            try:
+                value = json.loads(target_path.read_text(encoding="utf-8"))
+                target = value.get("message_id_sha256") if isinstance(value, dict) else None
+                if isinstance(target, str) and len(target) == 64 and all(
+                        char in "0123456789abcdef" for char in target):
+                    return target, delay_ms
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                pass
+            fingerprint = self.fingerprint(message_id)
+            try:
+                descriptor = os.open(target_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                try:
+                    value = json.loads(target_path.read_text(encoding="utf-8"))
+                    target = value.get("message_id_sha256") if isinstance(value, dict) else None
+                    return (target, delay_ms) if isinstance(target, str) else (None, None)
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    return None, None
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                json.dump({"message_id_sha256": fingerprint}, stream, sort_keys=True)
+                stream.flush()
+                os.fsync(stream.fileno())
+            return fingerprint, delay_ms
+
+    def delay_before_persist(self, message_id: str) -> None:
+        """Inject one bounded delay immediately before canonical persistence, for cloud-test only."""
+        fingerprint = self.fingerprint(message_id)
+        target, delay_ms = self._delay_target(message_id)
+        if target != fingerprint or delay_ms is None:
+            return
+        if self._claim_fingerprint_once("persist-delay", fingerprint) is None:
+            return
+        started = time.monotonic()
+        self._write_evidence("persist-delay-entered.json", {
+            "message_id_sha256": fingerprint,
+            "requested_delay_ms": delay_ms,
+            "entered_unix_seconds": round(time.time(), 3),
+        })
+        time.sleep(delay_ms / 1000)
+        self._write_evidence("persist-delay-applied.json", {
+            "message_id_sha256": fingerprint,
+            "requested_delay_ms": delay_ms,
+            "observed_delay_ms": round((time.monotonic() - started) * 1000, 3),
+            "applied_unix_seconds": round(time.time(), 3),
+        })
 
     def _write_evidence(self, name: str, value: dict[str, Any]) -> None:
         path = self.control_dir / name
@@ -125,12 +189,13 @@ class MqttTestFaults:
         temp.replace(path)
 
     def before_persist(self, message_id: str, batch_id: str) -> None:
-        """Hold every delivery of one targeted ID before DB persistence until runner release.
+        """Apply an optional one-shot delay, then hold a targeted ID until runner release.
 
         Repeated deliveries stay held too. Otherwise a Gateway retry could bypass the first
         one-shot hook on another bounded worker and accidentally commit before the test observes
-        broker PUBACK without persistence.
+        broker PUBACK without persistence. Delay injection is independently one-shot and bounded.
         """
+        self.delay_before_persist(message_id)
         fingerprint = self.fingerprint(message_id)
         if self._persist_target(message_id) != fingerprint:
             return

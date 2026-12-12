@@ -56,6 +56,18 @@ def test_mqtt_health_route_is_cloud_test_only_and_reports_bounded_consumer(monke
         _connect_reason_code=0,
         _subscribe_reason_codes=(0,),
         persist_batch=main.persist_batch_sync,
+        diagnostic_snapshot=lambda: {
+            "metrics": {"received": 4, "accepted": 3, "worker_count": 2,
+                "worker_active": 0, "worker_batches_started": 0,
+                "worker_batches_completed": 0, "persist_batch_count": 0,
+                "persist_message_count": 0, "persist_failure_count": 0},
+            "worker_activity": {"batches_started": 0, "batches_completed": 0,
+                "active_workers": 0, "seconds_since_last_batch_started": None,
+                "seconds_since_last_batch_completed": None},
+            "persistence_timing": {"batch_wall_ms": {"count": 0,
+                "total": None, "p50": None, "p95": None, "max": None}},
+            "persistence_timing_window_batches": 0,
+        },
     )
     consumer.connected.set()
     monkeypatch.setattr(main, "mqtt_ingestion_consumer", consumer)
@@ -74,7 +86,13 @@ def test_mqtt_health_route_is_cloud_test_only_and_reports_bounded_consumer(monke
     assert evidence["current_runtime_role_sessions"] == 2
     assert evidence["pool_size"] == main.POOL_SIZE
     assert evidence["max_overflow"] == main.MAX_OVERFLOW
-    assert evidence["metrics"] == {"received": 4, "accepted": 3, "worker_count": 2}
+    assert evidence["metrics"] == {"received": 4, "accepted": 3, "worker_count": 2,
+        "worker_active": 0, "worker_batches_started": 0,
+        "worker_batches_completed": 0, "persist_batch_count": 0,
+        "persist_message_count": 0, "persist_failure_count": 0}
+    assert evidence["worker_activity"]["active_workers"] == 0
+    assert evidence["persistence_timing"]["batch_wall_ms"]["p50"] is None
+    assert evidence["persistence_timing_window_batches"] == 0
 
 
 def test_mqtt_evidence_route_gates_access_and_returns_scoped_hash_only_evidence(monkeypatch):
