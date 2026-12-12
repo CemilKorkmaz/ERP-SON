@@ -312,6 +312,25 @@ def test_gateway_backlog_report_is_in_general_report_and_duration_is_selected(tm
 
 def test_phase252_mqtt_cloud_report_sanitizes_runtime_pool_evidence_and_raw_ids(tmp_path):
     mqtt = tmp_path / "gateway-mqtt.json"
+    phase_cohorts = {}
+    for index, (phase, count, require_source_read) in enumerate((
+            ("historical_backlog", 3500, False),
+            ("mqtt_comparison", 8, True),
+            ("broker_recovery", 9, True),
+            ("http_comparison", 7, True))):
+        phase_cohorts[phase] = {
+            "cohort_id_set_sha256": f"{index + 1:x}" * 64,
+            "cohort_count": count, "generated_count": count,
+            "source_read_count": count if require_source_read else 0,
+            "attempted_count": count, "gateway_application_ack_count": count,
+            "gateway_acknowledged_count": count, "persisted_telemetry_count": count,
+            "receipt_count": count, "duplicate_telemetry_rows": 0,
+            "duplicate_receipt_rows": 0, "cohort_pending_count": 0,
+            "cohort_error_count": 0, "queue_pending_count": 2,
+            "require_source_read": require_source_read, "elapsed_seconds": 3.5,
+            "deadline_seconds": 180, "passed": True,
+            "private_message_id": "RAW_PHASE_COHORT_ID",
+        }
     mqtt.write_text(json.dumps({
         "schema_version": 2, "test": "phase252_gateway_mqtt",
         "profile": "phase252_gateway_mqtt", "status": "blocked", "passed": False,
@@ -320,6 +339,7 @@ def test_phase252_mqtt_cloud_report_sanitizes_runtime_pool_evidence_and_raw_ids(
         "github_run_id": "123456789", "github_run_attempt": "2",
         "real_supabase_validation_status": "unverified_pending_owner_run",
         "failure_category": "preflight_blocked", "failed_conditions": ["preflight_blocked"],
+        "phase_cohort_reconciliation": phase_cohorts,
         "database_sqlstate_summary": {"failure_event_count": 1,
             "sqlstate_counts": {"53300": 1, "NOT_A_CODE": 5},
             "error_category_counts": {"postgres_connection_limit": 1, "private": 3}},
@@ -390,6 +410,8 @@ def test_phase252_mqtt_cloud_report_sanitizes_runtime_pool_evidence_and_raw_ids(
                 "source_rate_per_second": 1, "application_ack_rate_per_second": 0,
                 "message_id": "PRIVATE_INITIAL_DRAIN_ID"},
             "delay_probe": {"enabled": True, "requested_delay_ms": 4500,
+                "requested_delay_count": 1, "entered_count": 1, "applied_count": 1,
+                "total_observed_delay_ms": 4510,
                 "fault_entered": True, "fault_applied": True,
                 "fingerprint_match": True, "fault_delay_matches": True,
                 "observed_delay_ms": 4510, "sample_count_during_delay": 8,
@@ -456,8 +478,8 @@ def test_phase252_mqtt_cloud_report_sanitizes_runtime_pool_evidence_and_raw_ids(
     assert result.returncode != 0
     rendered = (output / "cloud-integration-report.json").read_text()
     markdown = (output / "cloud-integration-report.md").read_text()
-    for forbidden in ("REPORT_SECRET", "JWT", "RAW_PHASE252_ID", "PRIVATE_INITIAL_DRAIN_ID",
-                      "PRIVATE_INITIAL_WITNESS_ID", "postgresql://",
+    for forbidden in ("REPORT_SECRET", "JWT", "RAW_PHASE252_ID", "RAW_PHASE_COHORT_ID",
+                      "PRIVATE_INITIAL_DRAIN_ID", "PRIVATE_INITIAL_WITNESS_ID", "postgresql://",
                       "private diagnostic details", "raw secret"):
         assert forbidden not in rendered + markdown
     report = json.loads(rendered)
@@ -479,6 +501,12 @@ def test_phase252_mqtt_cloud_report_sanitizes_runtime_pool_evidence_and_raw_ids(
     assert witness["persisted_telemetry_count"] == witness["persisted_receipt_count"] == 3
     assert witness["all_gateway_application_acked"] is True
     assert witness["all_persisted"] is witness["all_receipts_present"] is True
+    cohorts = clean_mqtt["phase_cohort_reconciliation"]
+    assert set(cohorts) == {"historical_backlog", "mqtt_comparison", "broker_recovery", "http_comparison"}
+    assert cohorts["historical_backlog"]["cohort_count"] == 3500
+    assert cohorts["historical_backlog"]["source_read_count"] == 0
+    assert cohorts["mqtt_comparison"]["queue_pending_count"] == 2
+    assert cohorts["broker_recovery"]["passed"] is True
     drain = clean_mqtt["initial_queue_drain_evidence"]
     assert drain["timed_out"] is True
     assert drain["queue_at_drain_start"]["pending"] == 1
@@ -498,6 +526,8 @@ def test_phase252_mqtt_cloud_report_sanitizes_runtime_pool_evidence_and_raw_ids(
         "application_ack_delay_or_loss"]
     assert drain["delay_probe"]["passed"] is True
     assert drain["delay_probe"]["observed_delay_ms"] == 4510
+    assert drain["delay_probe"]["applied_count"] == drain["delay_probe"]["requested_delay_count"] == 1
+    assert drain["delay_probe"]["total_observed_delay_ms"] == 4510
     assert drain["paho_failure_summary"]["paho_return_codes"] == [
         {"code": 7, "symbol": "CONN_LOST", "count": 1}]
     assert drain["queue_at_drain_start"]["retry_categories"] == {"mqtt_publish_conn_lost": 1}
@@ -506,7 +536,7 @@ def test_phase252_mqtt_cloud_report_sanitizes_runtime_pool_evidence_and_raw_ids(
     assert clean_mqtt["queue_after_drain"]["pending"] == 0
     assert clean_mqtt["gateway_shutdown_progress"]["shutdown_reason"] == "normal_exit"
     assert clean_mqtt["sender_after_source_stop"]["mqtt_transport_metrics"]["application_ack"] == 8
-    assert "application_ack_delay_or_loss" in markdown
+    assert "Initial readiness / classification" in markdown
     assert "Initial witness count / Gateway application ACK / persisted telemetry" in markdown
     assert "Controlled persistence-delay probe" in markdown
     assert "Failure-time pending / in-flight / application-ACK progress" in markdown
@@ -515,3 +545,230 @@ def test_phase252_mqtt_cloud_report_sanitizes_runtime_pool_evidence_and_raw_ids(
     assert "mqtts://private" not in rendered + markdown
     assert "private" not in clean_mqtt["database_sqlstate_summary"]["error_category_counts"]
     assert "Phase 2.5.2 protected Gateway MQTT transport" in markdown
+
+
+def test_phase252_cohort_report_schema_exports_only_allowlisted_count_evidence():
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from cloud_integration_report import sanitize_gateway_mqtt
+
+    phases = {}
+    for index, (name, count, require_source_read) in enumerate((
+            ("historical_backlog", 3500, False),
+            ("mqtt_comparison", 12, True),
+            ("broker_recovery", 21, True),
+            ("http_comparison", 11, True))):
+        phases[name] = {
+            "cohort_id_set_sha256": f"{index + 1:x}" * 64,
+            "cohort_count": count,
+            "generated_count": count,
+            "source_read_count": count if require_source_read else 0,
+            "attempted_count": count,
+            "gateway_application_ack_count": count,
+            "gateway_acknowledged_count": count,
+            "persisted_telemetry_count": count,
+            "receipt_count": count,
+            "duplicate_telemetry_rows": 0,
+            "duplicate_receipt_rows": 0,
+            "cohort_pending_count": 0,
+            "cohort_error_count": 0,
+            "queue_pending_count": 3,
+            "require_source_read": require_source_read,
+            "elapsed_seconds": 7.5,
+            "deadline_seconds": 180,
+            "passed": True,
+            "message_ids": ["PRIVATE_COHORT_MESSAGE_ID"],
+            "database_url": "postgresql://private",
+        }
+    clean = sanitize_gateway_mqtt({"phase_cohort_reconciliation": phases}, requested=True)
+    cohorts = clean["phase_cohort_reconciliation"]
+    assert set(cohorts) == set(phases)
+    assert cohorts["historical_backlog"]["cohort_count"] == 3500
+    assert cohorts["historical_backlog"]["source_read_count"] == 0
+    assert cohorts["mqtt_comparison"]["queue_pending_count"] == 3
+    assert cohorts["broker_recovery"]["passed"] is True
+    rendered = json.dumps(clean, sort_keys=True)
+    assert "PRIVATE_COHORT_MESSAGE_ID" not in rendered
+    assert "postgresql://" not in rendered
+    assert "message_ids" not in rendered
+
+
+def test_phase252_forged_ack_probe_diagnostic_is_allowlisted_and_secret_free():
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from cloud_integration_report import sanitize_gateway_mqtt
+
+    clean = sanitize_gateway_mqtt({
+        "failure_code": "mqtt_forged_ack_probe_publish_failed",
+        "forged_ack_probe_diagnostic": {
+            "status": "failed", "broker_puback_observed": False,
+            "failure_reason": "publisher_exception",
+            "publisher_exception_class": "RuntimeError", "waited_seconds": 0.25,
+            "message_id": "PRIVATE_ID", "exception_message": "PRIVATE_PAYLOAD",
+        },
+    }, requested=True)
+
+    assert clean["failure_code"] == "mqtt_forged_ack_probe_publish_failed"
+    assert clean["forged_ack_probe_diagnostic"] == {
+        "status": "failed", "broker_puback_observed": False,
+        "failure_reason": "publisher_exception",
+        "publisher_exception_class": "RuntimeError", "waited_seconds": 0.25,
+    }
+    assert "PRIVATE_ID" not in json.dumps(clean)
+    assert "PRIVATE_PAYLOAD" not in json.dumps(clean)
+
+
+def test_phase252_initial_delivery_readiness_is_allowlisted_and_keeps_freshness_evidence():
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from cloud_integration_report import sanitize_gateway_mqtt
+
+    clean = sanitize_gateway_mqtt({
+        "initial_delivery_readiness": {
+            "readiness_passed": True, "timed_out": False,
+            "classification": "bounded_live_progress",
+            "reason_codes": [], "initial_witnesses_verified": True,
+            "timeout_seconds": 20, "waited_seconds": 15,
+            "sampling_interval_seconds": 0.5, "sample_count": 1,
+            "queue_samples_unavailable": 0, "progress_window_count": 3,
+            "successive_progress_windows_required": 3,
+            "progress_windows": [{"start_elapsed_seconds": 0, "end_elapsed_seconds": 5,
+                "source_delta": 6, "minimum_source_delta": 6,
+                "application_ack_delta": 5, "publish_attempt_delta": 6,
+                "broker_puback_delta": 6, "consumer_received_delta": 6,
+                "consumer_accepted_delta": 5, "consumer_ack_published_delta": 5,
+                "consumer_batches_completed_delta": 2, "live_backlog_delta": 1,
+                "progress": True, "message_id": "PRIVATE_ID"}],
+            "source_delta": 6, "application_ack_delta": 5,
+            "net_backlog_growth": 1, "source_rate_per_second": 1.2,
+            "application_ack_rate_per_second": 1.0,
+            "initial_live_inflight": 3, "final_live_inflight": 4,
+            "peak_pending": 4, "peak_live_pending": 4,
+            "max_live_pending_bound": 12,
+            "peak_oldest_live_pending_age_seconds": 2.0,
+            "max_oldest_live_pending_age_seconds": 5.0,
+            "bounds": {"source_messages_per_poll_batch": 3,
+                "source_poll_interval_seconds": 2, "nominal_source_rate_per_second": 1.5,
+                "application_ack_latency_objective_seconds": 5,
+                "progress_window_seconds": 5,
+                "required_successive_progress_windows": 3},
+            "diagnostic_collection_complete": True,
+            "sender_healthy_sample_count": 1, "consumer_healthy_sample_count": 1,
+            "queue_at_start": {"pending": 3, "live_pending": 3,
+                "oldest_live_pending_age_seconds": 1},
+            "queue_at_readiness": {"pending": 4, "live_pending": 4,
+                "oldest_live_pending_age_seconds": 2},
+            "samples": [{"sample_stage": "readiness_complete", "elapsed_seconds": 0,
+                "sampled_unix_seconds": 1_800_000_000,
+                "sample_completed_unix_seconds": 1_800_000_001,
+                "queue_sampled_unix_seconds": 1_800_000_000,
+                "sender_sampled_unix_seconds": 1_800_000_000,
+                "observation_duration_ms": 10,
+                "queue": {"pending": 3, "live_pending": 3, "history_pending": 0,
+                    "live_source_count": 6, "live_application_ack_count": 3,
+                    "live_publish_attempt_count": 6, "live_broker_puback_count": 6,
+                    "live_inflight_count": 3, "oldest_live_pending_age_seconds": 1},
+                "sender": {"healthy": True, "sample_age_seconds": 0.1,
+                    "sampled_unix_seconds": 1_800_000_000,
+                    "network_loop_alive": True, "transport_ready": True,
+                    "sender_task_alive": True,
+                    "mqtt_transport_metrics": {"published": 6, "broker_puback": 6,
+                        "application_ack": 3, "password": "DROP_ME"}},
+                "consumer": {"sample_age_seconds": 0.1, "enabled": True,
+                    "connected": True, "network_loop_alive": True,
+                    "worker_count": 2, "workers_alive": 2,
+                    "metrics": {"worker_active": 1, "received": 6, "accepted": 5,
+                        "ack_published": 5, "ack_publish_error": 0},
+                    "worker_activity": {"active_workers": 1,
+                        "batches_started": 6, "batches_completed": 5,
+                        "private": "DROP_ME"}, "access_token": "DROP_ME"}}],
+            "private": "DROP_ME",
+        },
+    }, requested=True)
+    readiness = clean["initial_delivery_readiness"]
+    assert readiness["classification"] == "bounded_live_progress"
+    assert readiness["progress_windows"][0]["consumer_ack_published_delta"] == 5
+    assert readiness["samples"][0]["sender"]["sample_age_seconds"] == 0.1
+    assert readiness["samples"][0]["queue"]["oldest_live_pending_age_seconds"] == 1
+    encoded = json.dumps(readiness)
+    assert "DROP_ME" not in encoded
+    assert "PRIVATE_ID" not in encoded
+    assert "access_token" not in encoded
+
+
+def test_phase252_initial_readiness_report_renders_bounds_progress_and_live_age(tmp_path):
+    mqtt = tmp_path / "gateway-readiness.json"
+    mqtt.write_text(json.dumps({
+        "schema_version": 2, "test": "phase252_gateway_mqtt",
+        "profile": "phase252_gateway_mqtt", "status": "failed", "passed": False,
+        "workload_started": True, "secret_free": True,
+        "failure_category": "mqtt_initial_delivery_readiness_timeout",
+        "failed_conditions": ["mqtt_initial_delivery_readiness_timeout"],
+        "initial_delivery_readiness": {
+            "readiness_passed": True, "timed_out": False,
+            "classification": "bounded_live_progress", "reason_codes": [],
+            "initial_witnesses_verified": True,
+            "timeout_seconds": 20, "waited_seconds": 15,
+            "sampling_interval_seconds": 0.5, "sample_count": 41,
+            "queue_samples_unavailable": 0, "progress_window_count": 3,
+            "successive_progress_windows_required": 3,
+            "source_delta": 36, "application_ack_delta": 30,
+            "net_backlog_growth": 6,
+            "source_rate_per_second": 1.5,
+            "application_ack_rate_per_second": 1.35,
+            "peak_pending": 9, "peak_live_pending": 9,
+            "max_live_pending_bound": 12,
+            "peak_oldest_live_pending_age_seconds": 4.832,
+            "max_oldest_live_pending_age_seconds": 5,
+            "bounds": {"source_messages_per_poll_batch": 3,
+                "source_poll_interval_seconds": 2,
+                "nominal_source_rate_per_second": 1.5,
+                "application_ack_latency_objective_seconds": 5,
+                "max_oldest_live_pending_age_seconds": 5,
+                "progress_window_seconds": 5,
+                "required_successive_progress_windows": 3},
+            "diagnostic_collection_complete": True,
+            "sender_healthy_sample_count": 41,
+            "consumer_healthy_sample_count": 41,
+            "queue_at_start": {"pending": 3, "live_pending": 3,
+                "oldest_live_pending_age_seconds": 0},
+            "queue_at_readiness": {"pending": 6, "live_pending": 6,
+                "oldest_live_pending_age_seconds": 3.717},
+            "progress_windows": [{"start_elapsed_seconds": 0,
+                "end_elapsed_seconds": 5, "source_delta": 9,
+                "minimum_source_delta": 6, "application_ack_delta": 7,
+                "publish_attempt_delta": 9, "broker_puback_delta": 9,
+                "consumer_received_delta": 9, "consumer_accepted_delta": 8,
+                "consumer_ack_published_delta": 8,
+                "consumer_batches_completed_delta": 4,
+                "live_backlog_delta": 1, "progress": True}],
+            "samples": [{"sample_stage": "readiness_sample",
+                "elapsed_seconds": 15, "queue": {"pending": 9,
+                    "live_pending": 9, "history_pending": 0,
+                    "oldest_live_pending_age_seconds": 4.832},
+                "sender": {"healthy": True, "network_loop_alive": True,
+                    "sender_task_alive": True,
+                    "mqtt_transport_metrics": {"published": 36,
+                        "broker_puback": 36, "application_ack": 30}},
+                "consumer": {"sample_age_seconds": 0.1,
+                    "worker_count": 2, "workers_alive": 2,
+                    "metrics": {"worker_active": 1, "received": 36,
+                        "accepted": 30, "ack_published": 30}}}],
+        },
+    }))
+    output = tmp_path / "readiness-report"
+    result = subprocess.run([
+        sys.executable, str(ROOT / "scripts/cloud_integration_report.py"),
+        "--gateway-mqtt", str(mqtt), "--gateway-mqtt-requested",
+        "--workflow-status", "failure", "--output-dir", str(output),
+    ], capture_output=True, text=True, check=False)
+    assert result.returncode != 0
+
+    report = json.loads((output / "cloud-integration-report.json").read_text())
+    readiness = report["gateway_mqtt_phase252"]["initial_delivery_readiness"]
+    assert readiness["sample_count"] == 41
+    assert readiness["max_live_pending_bound"] == 12
+    assert readiness["progress_windows"][0]["minimum_source_delta"] == 6
+    markdown = (output / "cloud-integration-report.md").read_text()
+    assert "bounded_live_progress" in markdown
+    assert "36 / 30 / 6" in markdown
+    assert "Readiness sampling / source batch / source poll interval" in markdown
+    assert "Gateway / consumer diagnostic stale limits" in markdown
+    assert "12 / 9 / 5 / 4.832 s" in markdown

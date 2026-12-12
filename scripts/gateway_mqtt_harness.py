@@ -170,13 +170,22 @@ def _safe_retry_category(value: Any) -> str:
 
 def sqlite_mqtt_queue_state(path: Path, *, include_audit_counts: bool = False,
                             timeout_seconds: float = 0.35) -> dict[str, Any] | None:
-    """Take a bounded count-only queue sample; optional audit counts provide source/ACK rates."""
+    """Take a bounded queue/age sample with cumulative SQLite application-ACK flow counts.
+
+    ``source_read_count`` and ``application_ack_count`` retain their original all-audit,
+    distinct-ID meaning for compatibility. The ``live_*`` counters are independently joined
+    through source-read IDs, so history-seed ACKs can never inflate live-source throughput.
+    Every flow count is cut off at a local monotonic timestamp captured inside this read.
+    """
     if not path.is_file():
         return None
     try:
         with sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True,
                              timeout=max(0.05, min(float(timeout_seconds), 1.0))) as db:
             db.execute("PRAGMA query_only=ON")
+            # Keep queue counts, age rows and audit flow counters on one WAL read snapshot;
+            # the monotonic cutoff still excludes audit events recorded after sampling starts.
+            db.execute("BEGIN")
             now = time.time()
             row = db.execute("""
                 SELECT count(*),
@@ -195,7 +204,8 @@ def sqlite_mqtt_queue_state(path: Path, *, include_audit_counts: bool = False,
                   coalesce(sum(CASE WHEN lease_owner IS NOT NULL AND lease_until>? THEN 1 ELSE 0 END),0),
                   coalesce(sum(CASE WHEN lease_owner IS NOT NULL AND
                     (lease_until IS NULL OR lease_until<=?) THEN 1 ELSE 0 END),0),
-                  min(created_at)
+                  min(created_at),
+                  min(CASE WHEN lane='live' AND error_blocked=0 THEN created_at END)
                 FROM outbound
             """, (now, now, now, now, now, now, now, now, now, now)).fetchone()
             failed = int(db.execute("SELECT count(*) FROM error_queue").fetchone()[0])
@@ -212,17 +222,25 @@ def sqlite_mqtt_queue_state(path: Path, *, include_audit_counts: bool = False,
                 "eligible_history": int(row[8]), "lease_owned": int(row[9]),
                 "active_leases": int(row[10]), "expired_leases": int(row[11]),
                 "oldest_pending_age_seconds": None,
+                "oldest_live_pending_age_seconds": None,
                 "retry_categories": {}, "blocked_categories": {},
                 "source_read_count": None, "application_ack_count": None,
+                "live_source_count": None, "live_application_ack_count": None,
+                "live_publish_attempt_count": None, "live_broker_puback_count": None,
+                "live_inflight_count": None, "audit_cutoff_monotonic_ns": None,
             }
-            if row[12] is not None:
-                try:
-                    created = datetime.fromisoformat(str(row[12]))
-                    created = created.replace(tzinfo=timezone.utc) if created.tzinfo is None else created.astimezone(timezone.utc)
-                    result["oldest_pending_age_seconds"] = round(max(0.0,
-                        datetime.now(timezone.utc).timestamp() - created.timestamp()), 3)
-                except (TypeError, ValueError, OverflowError):
-                    pass
+            for created_at, result_key in (
+                    (row[12], "oldest_pending_age_seconds"),
+                    (row[13], "oldest_live_pending_age_seconds")):
+                if created_at is not None:
+                    try:
+                        created = datetime.fromisoformat(str(created_at))
+                        created = (created.replace(tzinfo=timezone.utc) if created.tzinfo is None
+                                   else created.astimezone(timezone.utc))
+                        result[result_key] = round(max(0.0,
+                            datetime.now(timezone.utc).timestamp() - created.timestamp()), 3)
+                    except (TypeError, ValueError, OverflowError):
+                        pass
             from collections import Counter
             retry_categories: Counter[str] = Counter()
             blocked_categories: Counter[str] = Counter()
@@ -234,14 +252,54 @@ def sqlite_mqtt_queue_state(path: Path, *, include_audit_counts: bool = False,
             result["blocked_categories"] = dict(sorted(blocked_categories.items())[:16])
             if include_audit_counts:
                 try:
+                    cutoff_ns = time.monotonic_ns()
                     counts = db.execute("""SELECT
                         count(DISTINCT CASE WHEN event='source_read' THEN message_id END),
                         count(DISTINCT CASE WHEN event='mqtt_application_ack_received' THEN message_id END)
                         FROM gateway_audit""").fetchone()
-                    result["source_read_count"] = int(counts[0])
-                    result["application_ack_count"] = int(counts[1])
+                    live = db.execute("""
+                        WITH source_ids AS (
+                            SELECT message_id, min(monotonic_ns) AS source_ns
+                            FROM gateway_audit
+                            WHERE event='source_read' AND monotonic_ns IS NOT NULL
+                              AND monotonic_ns<=?
+                            GROUP BY message_id
+                        ), first_ack AS (
+                            SELECT message_id, min(monotonic_ns) AS ack_ns
+                            FROM gateway_audit
+                            WHERE event='mqtt_application_ack_received' AND monotonic_ns IS NOT NULL
+                              AND monotonic_ns<=?
+                            GROUP BY message_id
+                        )
+                        SELECT count(*),
+                            coalesce(sum(CASE WHEN first_ack.ack_ns IS NOT NULL THEN 1 ELSE 0 END),0),
+                            coalesce(sum(CASE WHEN first_ack.ack_ns IS NULL THEN 1 ELSE 0 END),0)
+                        FROM source_ids LEFT JOIN first_ack USING(message_id)
+                    """, (cutoff_ns, cutoff_ns)).fetchone()
+                    attempts = db.execute("""
+                        WITH source_ids AS (
+                            SELECT DISTINCT message_id FROM gateway_audit
+                            WHERE event='source_read' AND monotonic_ns IS NOT NULL
+                              AND monotonic_ns<=?
+                        )
+                        SELECT
+                            coalesce(sum(CASE WHEN event='mqtt_publish_started' THEN 1 ELSE 0 END),0),
+                            coalesce(sum(CASE WHEN event='mqtt_broker_puback' THEN 1 ELSE 0 END),0)
+                        FROM gateway_audit JOIN source_ids USING(message_id)
+                        WHERE monotonic_ns IS NOT NULL AND monotonic_ns<=?
+                    """, (cutoff_ns, cutoff_ns)).fetchone()
+                    result.update({
+                        "source_read_count": int(counts[0]),
+                        "application_ack_count": int(counts[1]),
+                        "live_source_count": int(live[0]),
+                        "live_application_ack_count": int(live[1]),
+                        "live_inflight_count": int(live[2]),
+                        "live_publish_attempt_count": int(attempts[0]),
+                        "live_broker_puback_count": int(attempts[1]),
+                        "audit_cutoff_monotonic_ns": cutoff_ns,
+                    })
                 except sqlite3.Error:
-                    # Queue state remains usable when audit instrumentation is absent.
+                    # Missing audit evidence remains null; it is never fabricated as zero.
                     pass
             return result
     except (sqlite3.Error, OSError, ValueError, TypeError):
@@ -349,7 +407,7 @@ class MqttGatewayProcess:
         self.startup_offset = self.log_path.stat().st_size
         stream = self.log_path.open("ab")
         self.process = subprocess.Popen(
-            [sys.executable, str(ROOT / "gateway/core.py"), "--config", str(self.config_path)],
+            [sys.executable, "-X", "faulthandler", str(ROOT / "gateway/core.py"), "--config", str(self.config_path)],
             cwd=ROOT, env=self.env, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
             close_fds=True, start_new_session=True,
         )

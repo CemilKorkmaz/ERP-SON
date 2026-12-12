@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import inspect
 import json
 import os
 import subprocess
 import sys
 import textwrap
+import threading
+import time
 
 import pytest
 from datetime import datetime, timedelta, timezone
@@ -15,8 +18,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from cloud_integration_report import PHASE252_MQTT_FAILURE_CODES  # noqa: E402
+from mqtt_acceptance import _initial_delivery_readiness_failures  # noqa: E402
 from phase252_gateway_mqtt_acceptance import (  # noqa: E402
     PHASE252_BROKER_CONTAINER,
+    INITIAL_READINESS_TIMEOUT_SECONDS,
     MACHINES,
     _DisposablePostgresFixtureCleanup,
     _GATEWAY_ENV_KEYS_TO_STRIP,
@@ -26,9 +32,19 @@ from phase252_gateway_mqtt_acceptance import (  # noqa: E402
     _gateway_sender_health_summary,
     _gateway_sender_progress_snapshot,
     _gateway_lifecycle_healthy,
-    _capture_initial_queue_drain,
+    _capture_initial_delivery_readiness,
+    _capture_initial_drain_delay_samples,
+    _wait_for_forged_ack_probe_evidence,
+    _evaluate_initial_delivery_readiness,
+    _initial_readiness_bounds,
     _initial_drain_delay_probe,
     _queue_drain_classification,
+    HISTORICAL_BACKLOG_DRAIN_TIMEOUT_SECONDS,
+    MQTT_COMPARISON_DRAIN_TIMEOUT_SECONDS,
+    BROKER_RECOVERY_BACKLOG_DRAIN_TIMEOUT_SECONDS,
+    HTTP_COMPARISON_DRAIN_TIMEOUT_SECONDS,
+    _wait_id_cohort_reconciled,
+    _queue_is_empty,
     _read_gateway_shutdown_progress,
     _startup_log_diagnostic,
     _steady_window_diagnostic,
@@ -49,6 +65,7 @@ def test_sender_health_requires_application_ack_progress_not_successful_send_cal
 
     def metric_line(application_ack):
         return "INFO gateway_metrics " + json.dumps({
+            "sampled_unix_seconds": time.time() - 0.01,
             "mqtt_scheduler": {
                 "send_calls": 10,
                 "acknowledged_messages": application_ack,
@@ -60,104 +77,574 @@ def test_sender_health_requires_application_ack_progress_not_successful_send_cal
                 "broker_puback": 10, "network_loop_alive": True, "transport_ready": True},
         })
 
+    class _RunningProcess:
+        def poll(self):
+            return None
+
+    process = _RunningProcess()
     log_path.write_text(metric_line(0) + "\n", encoding="utf-8")
     assert _gateway_sender_health_summary(log_path)["successful_send_calls"] == 10
     assert _gateway_sender_health_summary(log_path)["application_ack_progress"] == 0
-    assert _gateway_lifecycle_healthy(log_path) is False
+    assert _gateway_lifecycle_healthy(log_path, process=process) is False
 
     log_path.write_text(metric_line(1) + "\n", encoding="utf-8")
     assert _gateway_sender_health_summary(log_path)["application_ack_progress"] == 1
-    assert _gateway_lifecycle_healthy(log_path) is True
+    assert _gateway_lifecycle_healthy(log_path, process=process) is True
+
+    class _ExitedProcess:
+        def poll(self):
+            return 17
+
+    assert _gateway_lifecycle_healthy(log_path, process=_ExitedProcess()) is False
 
 
-def test_initial_queue_drain_captures_bounded_phase_samples_and_consumer_worker_progress(tmp_path, monkeypatch):
-    import threading
-    import time
+def test_sqlite_live_flow_counts_exclude_history_only_application_acks(tmp_path):
     from uuid import uuid4
     from gateway.core import StoreAndForward
     from gateway_mqtt_harness import sqlite_mqtt_queue_state
+
+    path = tmp_path / "flow-audit.sqlite3"
+    store = StoreAndForward(str(path), audit_enabled=True)
+    now = datetime.now(timezone.utc)
+    live_acked = str(uuid4())
+    live_pending = str(uuid4())
+    history_ack_only = str(uuid4())
+    for message_id, timestamp in (
+            (live_acked, now.isoformat()), (live_pending, now.isoformat()),
+            (history_ack_only, (now - timedelta(hours=1)).isoformat())):
+        store.enqueue({"message_id": message_id, "timestamp": timestamp, "values": {}})
+    for message_id in (live_acked, live_pending):
+        store._audit_locked("source_read", message_id)
+    store._audit_locked("mqtt_application_ack_received", history_ack_only)
+    store._audit_locked("mqtt_application_ack_received", live_acked)
+    store.db.executemany("DELETE FROM outbound WHERE message_id=?",
+        ((history_ack_only,), (live_acked,)))
+    store.db.commit()
+
+    state = sqlite_mqtt_queue_state(path, include_audit_counts=True)
+
+    assert state["source_read_count"] == 2
+    assert state["application_ack_count"] == 2
+    assert state["live_source_count"] == 2
+    assert state["live_application_ack_count"] == 1
+    assert state["live_inflight_count"] == state["live_pending"] == 1
+    assert state["live_publish_attempt_count"] == 0
+    assert state["live_broker_puback_count"] == 0
+    assert state["pending"] == 1
+    assert state["live_pending"] == 1
+    assert state["history_pending"] == 0
+    assert isinstance(state["oldest_live_pending_age_seconds"], (int, float))
+    store.close()
+
+
+def test_live_phase_reconciliation_deadlines_and_final_zero_predicate_remain_strict():
+    assert HISTORICAL_BACKLOG_DRAIN_TIMEOUT_SECONDS == 180
+    assert MQTT_COMPARISON_DRAIN_TIMEOUT_SECONDS == 180
+    assert BROKER_RECOVERY_BACKLOG_DRAIN_TIMEOUT_SECONDS == 240
+    assert HTTP_COMPARISON_DRAIN_TIMEOUT_SECONDS == 180
+
+    import phase252_gateway_mqtt_acceptance as runner
+    run_source = inspect.getsource(runner.run)
+    assert "timeout=HISTORICAL_BACKLOG_DRAIN_TIMEOUT_SECONDS" in run_source
+    assert "timeout=MQTT_COMPARISON_DRAIN_TIMEOUT_SECONDS" in run_source
+    assert "timeout=BROKER_RECOVERY_BACKLOG_DRAIN_TIMEOUT_SECONDS" in run_source
+    assert "_wait_queue_empty" not in run_source
+
+    from mqtt_acceptance import PHASE252_QUEUE_KEYS
+    empty = {key: 0 for key in PHASE252_QUEUE_KEYS}
+    assert _queue_is_empty(empty)
+    for key in PHASE252_QUEUE_KEYS:
+        nonempty = dict(empty)
+        nonempty[key] = 1
+        assert not _queue_is_empty(nonempty), key
+    false_is_not_a_zero_measurement = dict(empty)
+    false_is_not_a_zero_measurement["pending"] = False
+    assert not _queue_is_empty(false_is_not_a_zero_measurement)
+    assert not _queue_is_empty(None)
+
+
+
+def test_transient_global_zero_does_not_complete_live_source_phase_cohort(tmp_path, monkeypatch):
     import phase252_gateway_mqtt_acceptance as runner
 
-    sqlite_path = tmp_path / "mqtt-queue.sqlite3"
-    store = StoreAndForward(str(sqlite_path), audit_enabled=True)
-    initial_id = str(uuid4())
-    store.enqueue({"message_id": initial_id,
-        "timestamp": datetime.now(timezone.utc).isoformat(), "values": {}})
-    store._audit_locked("source_read", initial_id)
-    store.db.commit()
-    initial_claim = store.claim("live", 1, "phase252-initial-test-worker", lease_seconds=5)
-    assert store.acknowledged_batch([(initial_id, {})],
-        worker_id="phase252-initial-test-worker") == {initial_id}
+    message_id = "00000000-0000-4000-8000-000000000251"
+    unrelated_id = "00000000-0000-4000-8000-000000000252"
+    calls = {"snapshot": 0, "api": 0}
 
-    message_id = str(uuid4())
-    store.enqueue({"message_id": message_id,
-        "timestamp": datetime.now(timezone.utc).isoformat(), "values": {}})
-    store._audit_locked("source_read", message_id)
-    store.db.commit()
-    claimed = store.claim("live", 1, "phase252-delayed-test-worker", lease_seconds=5)
-    assert len(initial_claim) == len(claimed) == 1
-    initial_queue = sqlite_mqtt_queue_state(sqlite_path, include_audit_counts=True)
-    assert initial_queue["pending"] == initial_queue["in_flight"] == 1
-    assert initial_queue["source_read_count"] == 2
-    assert initial_queue["application_ack_count"] == 1
+    def snapshot(_path):
+        calls["snapshot"] += 1
+        if calls["snapshot"] == 1:
+            # A transient all-zero reading is not evidence that this phase's ID was reconciled.
+            return {
+                "available": True,
+                "generated_ids": set(), "source_read_ids": set(),
+                "attempted_ids": set(), "application_ack_ids": set(),
+                "acknowledged_ids": set(), "outbound_ids": set(), "error_ids": set(),
+                "queue": {"pending": 0},
+            }
+        return {
+            "available": True,
+            "generated_ids": {message_id, unrelated_id},
+            "source_read_ids": {message_id},
+            "attempted_ids": {message_id},
+            "application_ack_ids": {message_id},
+            "acknowledged_ids": {message_id},
+            "outbound_ids": {unrelated_id}, "error_ids": set(),
+            "queue": {"pending": 1},
+        }
 
-    release_ack = threading.Event()
-    sender_sample_count = [0]
+    monkeypatch.setattr(runner, "sqlite_mqtt_snapshot", snapshot)
+
+    class _ApiClient:
+        def query_evidence(self, ids):
+            calls["api"] += 1
+            assert ids == {message_id}
+            return {"records": {runner._sha256(message_id): {
+                "telemetry_rows": 1, "receipt_rows": 1}}}
+
+    result = _wait_id_cohort_reconciled(tmp_path / "unused.sqlite3", _ApiClient(),
+        {message_id}, timeout=0.5, require_source_read=True, poll_interval=0.001)
+
+    assert result["passed"] is True
+    assert result["cohort_count"] == 1
+    assert result["gateway_application_ack_count"] == 1
+    assert result["persisted_telemetry_count"] == 1
+    assert result["receipt_count"] == 1
+    assert result["cohort_pending_count"] == 0
+    assert result["queue_pending_count"] == 1
+    assert result["cohort_id_set_sha256"] == runner._sha256(message_id)
+    assert calls == {"snapshot": 2, "api": 1}
+
+
+def test_http_phase_cohort_uses_http_receipts_and_tolerates_unrelated_live_queue(tmp_path, monkeypatch):
+    import phase252_gateway_mqtt_acceptance as runner
+
+    message_id = "00000000-0000-4000-8000-000000000254"
+    events = [
+        ("generated", message_id),
+        ("source_read", message_id),
+        ("http_request_started", message_id),
+        ("http_response_received", message_id),
+        ("acknowledged", message_id),
+    ]
+    monkeypatch.setattr(runner, "sqlite_mqtt_snapshot", lambda _path: {
+        "available": True,
+        "generated_ids": {message_id}, "source_read_ids": {message_id},
+        "attempted_ids": set(), "application_ack_ids": set(),
+        "acknowledged_ids": {message_id}, "outbound_ids": set(), "error_ids": set(),
+        "event_rows": events, "queue": {"pending": 7},
+    })
+
+    class _ApiClient:
+        calls = 0
+
+        def query_evidence(self, ids):
+            self.calls += 1
+            assert ids == {message_id}
+            return {"records": {runner._sha256(message_id): {
+                "telemetry_rows": 1, "receipt_rows": 1}}}
+
+    api = _ApiClient()
+    result = _wait_id_cohort_reconciled(tmp_path / "unused-http.sqlite3", api,
+        {message_id}, timeout=0.5, require_source_read=True, poll_interval=0.001,
+        transport="http")
+
+    assert result["passed"] is True
+    assert result["transport"] == "http"
+    assert result["generated_count"] == 1
+    assert result["source_read_count"] == 1
+    assert result["attempted_count"] == 1
+    assert result["gateway_application_ack_count"] == 1
+    assert result["gateway_acknowledged_count"] == 1
+    assert result["persisted_telemetry_count"] == result["receipt_count"] == 1
+    assert result["cohort_pending_count"] == result["cohort_error_count"] == 0
+    assert result["queue_pending_count"] == 7
+    assert api.calls == 1
+
+
+def test_phase_cohort_reconciliation_cannot_pass_after_its_deadline(tmp_path, monkeypatch):
+    import phase252_gateway_mqtt_acceptance as runner
+
+    message_id = "00000000-0000-4000-8000-000000000253"
+    monkeypatch.setattr(runner, "sqlite_mqtt_snapshot", lambda _path: {
+        "available": True,
+        "generated_ids": {message_id}, "source_read_ids": {message_id},
+        "attempted_ids": {message_id}, "application_ack_ids": {message_id},
+        "acknowledged_ids": {message_id}, "outbound_ids": set(), "error_ids": set(),
+        "queue": {"pending": 0},
+    })
+    clock = iter((10.0, 11.1))
+    monkeypatch.setattr(runner.time, "monotonic", lambda: next(clock))
+
+    class _ApiClient:
+        def query_evidence(self, ids):
+            assert ids == {message_id}
+            return {"records": {runner._sha256(message_id): {
+                "telemetry_rows": 1, "receipt_rows": 1}}}
+
+    result = _wait_id_cohort_reconciled(tmp_path / "unused.sqlite3", _ApiClient(),
+        {message_id}, timeout=1.0, require_source_read=True)
+    assert result["passed"] is False
+    assert result["elapsed_seconds"] == 1.1
+    assert result["deadline_seconds"] == 1.0
+
+
+def test_initial_delivery_readiness_capture_accepts_bounded_nonempty_queue(tmp_path, monkeypatch):
+    import phase252_gateway_mqtt_acceptance as runner
+
+    monkeypatch.setattr(runner, "SAMPLE_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(runner, "INITIAL_PROGRESS_WINDOW_SECONDS", 0.02)
+    monkeypatch.setattr(runner, "INITIAL_REQUIRED_PROGRESS_WINDOWS", 3)
+    sample_index = [0]
+
+    def queue_snapshot(_path, *, include_audit_counts, timeout_seconds):
+        assert include_audit_counts is True
+        assert timeout_seconds <= 0.35
+        step = sample_index[0]
+        sample_index[0] += 1
+        source, ack = 6 + 6 * step, 3 + 6 * step
+        pending = 3
+        return {
+            "pending": pending, "live_pending": pending, "history_pending": 0,
+            "in_flight": pending, "blocked_pending": 0, "failed": 0,
+            "error_queue": 0, "retry_deferred": 0, "expired_leases": 0,
+            "oldest_pending_age_seconds": 1.0 + step * 0.02,
+            "oldest_live_pending_age_seconds": 1.0 + step * 0.02,
+            "live_source_count": source, "live_application_ack_count": ack,
+            "live_publish_attempt_count": source, "live_broker_puback_count": source,
+            "live_inflight_count": source - ack,
+            "source_read_count": source, "application_ack_count": ack,
+            "retry_categories": {}, "blocked_categories": {},
+        }
+
+    monkeypatch.setattr(runner, "sqlite_mqtt_queue_state", queue_snapshot)
 
     def sender_progress(_path, _offset):
-        sender_sample_count[0] += 1
-        if sender_sample_count[0] >= 4:
-            release_ack.set()
-        acknowledged = 2 if release_ack.is_set() and sender_sample_count[0] > 4 else 1
-        return {"metric_sample_count": sender_sample_count[0], "healthy": True,
-            "send_calls": sender_sample_count[0], "successful_send_calls": sender_sample_count[0],
-            "acknowledged_messages": acknowledged, "network_loop_alive": True,
-            "sender_task_alive": True, "mqtt_transport_metrics": {
-                "published": sender_sample_count[0], "broker_puback": sender_sample_count[0],
-                "application_ack": acknowledged,
-            }}
+        return {"sampled_unix_seconds": time.time(), "healthy": True,
+            "network_loop_alive": True, "transport_ready": True,
+            "sender_task_alive": True, "consecutive_recoverable_failures": 0,
+            "mqtt_transport_metrics": {"published": sample_index[0],
+                "broker_puback": sample_index[0], "application_ack": sample_index[0]}}
 
     monkeypatch.setattr(runner, "_gateway_sender_progress_snapshot", sender_progress)
 
     class _ConsumerSample:
         def latest_consumer_diagnostic(self, at_monotonic=None):
-            return {"sample_age_seconds": 0.05, "sample_count": 4,
+            step = max(0, sample_index[0] - 1)
+            source, ack = 6 + 6 * step, 3 + 6 * step
+            return {"sample_age_seconds": 0.05, "sample_count": step + 1,
                 "enabled": True, "connected": True, "network_loop_alive": True,
-                "queue_size": 0, "unfinished_tasks": 1, "worker_count": 1, "workers_alive": 1,
-                "metrics": {"worker_active": 1, "received": 1, "accepted": 0,
-                    "ack_published": 0, "queue_full": 0},
-                "worker_activity": {"active_workers": 1, "batches_started": 1,
-                    "batches_completed": 0}}
+                "queue_size": 0, "unfinished_tasks": 0,
+                "worker_count": 2, "workers_alive": 2,
+                "metrics": {"worker_active": 0, "received": source, "accepted": ack,
+                    "rejected": 0, "ack_published": ack, "queue_full": 0,
+                    "ack_publish_error": 0, "persist_failure_count": 0},
+                "worker_activity": {"active_workers": 0, "batches_started": source,
+                    "batches_completed": source}}
 
-    def acknowledge_after_samples():
-        assert release_ack.wait(3)
-        deleted = store.acknowledged_batch([(message_id, {})],
-            worker_id="phase252-delayed-test-worker")
-        assert deleted == {message_id}
+    class _RunningGatewayProcess:
+        def poll(self):
+            return None
 
-    ack_thread = threading.Thread(target=acknowledge_after_samples, daemon=True)
-    ack_thread.start()
-    evidence = _capture_initial_queue_drain(sqlite_path, timeout=2,
-        initial_source_count=1, initial_application_ack_count=1,
+    evidence = _capture_initial_delivery_readiness(tmp_path / "queue.sqlite3", timeout=1,
+        initial_source_count=3, initial_application_ack_count=3,
+        initial_witnesses_verified=True,
         gateway_log_path=tmp_path / "gateway.log", gateway_log_offset=0,
-        api_client=_ConsumerSample(), poll_interval=.1)
-    ack_thread.join(timeout=2)
-    assert not ack_thread.is_alive()
+        gateway_process=_RunningGatewayProcess(),
+        api_client=_ConsumerSample(), poll_interval=0.01)
 
-    pending_samples = [sample for sample in evidence["samples"]
-        if isinstance(sample["queue"], dict) and sample["queue"]["pending"] == 1]
-    assert len(pending_samples) >= 3
-    assert evidence["samples"][0]["sample_stage"] == "drain_start"
-    assert evidence["samples"][-1]["sample_stage"] == "drain_complete"
-    assert evidence["queue_at_drain_start"]["in_flight"] == 1
-    assert all(sample["consumer"]["worker_active"] == 1 for sample in pending_samples)
-    assert all(sample["sender"]["mqtt_transport_metrics"]["application_ack"] == 1
-        for sample in pending_samples)
-    assert evidence["classification"]["classification"] == "queue_drained"
+    assert evidence["readiness_passed"] is True
+    assert evidence["classification"] == "bounded_live_progress"
     assert evidence["diagnostic_collection_complete"] is True
+    assert evidence["progress_window_count"] >= 3
+    assert evidence["queue_at_start"]["pending"] > 0
+    assert evidence["queue_at_readiness"]["pending"] > 0
+    assert evidence["timeout_seconds"] == 1
+    assert evidence["timed_out"] is False
+    assert len(evidence["samples"]) >= 4
     assert "message_id" not in json.dumps(evidence)
-    store.close()
 
+
+
+def _map_original_trace_samples(trace):
+    """Bridge the supplied old-schema observations without manufacturing missing values."""
+    mapped = []
+    raw_samples = trace["initial_queue_drain_evidence"]["samples"]
+    for raw in raw_samples:
+        raw_queue = raw.get("queue")
+        raw_sender = raw.get("sender")
+        raw_consumer = raw.get("consumer")
+        transport = (raw_sender.get("mqtt_transport_metrics")
+            if isinstance(raw_sender, dict)
+                and isinstance(raw_sender.get("mqtt_transport_metrics"), dict) else {})
+        queue = None
+        if isinstance(raw_queue, dict):
+            source = raw_queue.get("source_read_count")
+            application_ack = raw_queue.get("application_ack_count")
+            outstanding = (source - application_ack
+                if type(source) is int and type(application_ack) is int
+                    and source >= application_ack else None)
+            queue = {
+                **raw_queue,
+                "live_source_count": source,
+                "live_application_ack_count": application_ack,
+                "live_publish_attempt_count": transport.get("published"),
+                "live_broker_puback_count": transport.get("broker_puback"),
+                "live_inflight_count": outstanding,
+                "oldest_live_pending_age_seconds": (
+                    raw_queue.get("oldest_pending_age_seconds")
+                    if raw_queue.get("history_pending") == 0 else None),
+            }
+        mapped.append({
+            "sample_stage": raw.get("sample_stage"),
+            "elapsed_seconds": raw.get("elapsed_seconds"),
+            "sampled_unix_seconds": raw.get("sampled_unix_seconds"),
+            "observation_duration_ms": raw.get("observation_duration_ms"),
+            # The original run did not record the Gateway process handle or sender metric age.
+            # Keep both facts unverified rather than equating send-recency with metric freshness.
+            "gateway_process_alive": None,
+            "queue": queue,
+            "sender": dict(raw_sender) if isinstance(raw_sender, dict) else None,
+            "consumer": raw_consumer,
+        })
+    return mapped
+
+
+def test_original_supplied_trace_fails_closed_without_reconstructing_missing_sender_samples():
+    fixture = ROOT / "tests/fixtures/phase252-original-readiness-trace-48938672875.json"
+    original_bytes = fixture.read_bytes()
+    assert hashlib.sha256(original_bytes).hexdigest() == (
+        "b8f6ee3478d032bba499f658b5cee876551f5126b9de0677c4aa7227f58e5a14")
+    trace = json.loads(original_bytes)
+    original_serialized = json.dumps(trace, sort_keys=True, separators=(",", ":"))
+    original_samples = trace["initial_queue_drain_evidence"]["samples"]
+    assert len(original_samples) == 41
+    assert [index for index, sample in enumerate(original_samples)
+        if not isinstance(sample.get("sender"), dict)] == [0, 1, 2]
+    assert sum(isinstance(sample.get("consumer"), dict) for sample in original_samples) == 41
+
+    samples = _map_original_trace_samples(trace)
+    assert [sample["elapsed_seconds"] for sample in samples] == [
+        sample["elapsed_seconds"] for sample in original_samples]
+    assert [sample["sampled_unix_seconds"] for sample in samples] == [
+        sample["sampled_unix_seconds"] for sample in original_samples]
+    assert [sample["observation_duration_ms"] for sample in samples] == [
+        sample["observation_duration_ms"] for sample in original_samples]
+    assert [index for index, sample in enumerate(samples) if sample["sender"] is None] == [0, 1, 2]
+    assert all(sample["gateway_process_alive"] is None for sample in samples)
+    assert all(sample["sender"].get("sample_age_seconds") is None
+        for sample in samples if isinstance(sample["sender"], dict))
+    assert json.dumps(trace, sort_keys=True, separators=(",", ":")) == original_serialized
+
+    evidence = _evaluate_initial_delivery_readiness(
+        samples, initial_witnesses_verified=True, timeout_seconds=20)
+
+    assert evidence["readiness_passed"] is False
+    assert evidence["timed_out"] is True
+    assert evidence["classification"] == "diagnostics_unavailable_or_stale"
+    assert evidence["waited_seconds"] == 20.0
+    assert evidence["sample_count"] == 41
+    assert evidence["progress_window_count"] == 3
+    assert evidence["source_delta"] == 30
+    assert evidence["application_ack_delta"] == 27
+    assert evidence["net_backlog_growth"] == 3
+    assert evidence["source_rate_per_second"] == 1.5
+    assert evidence["application_ack_rate_per_second"] == 1.35
+    assert evidence["peak_pending"] == 9
+    assert evidence["peak_oldest_live_pending_age_seconds"] == 4.832
+    assert evidence["queue_at_readiness"]["pending"] == 6
+    assert evidence["sender_observation_count"] == 38
+    assert evidence["gateway_process_alive_sample_count"] == 0
+    assert evidence["sender_healthy_sample_count"] == 0
+    assert evidence["consumer_healthy_sample_count"] == 41
+    assert evidence["diagnostic_collection_complete"] is False
+    assert evidence["reason_codes"] == [
+        "gateway_sender_unhealthy_or_stale",
+        "consumer_diagnostic_missing_stale_or_unhealthy",
+        "queue_diagnostics_missing",
+        "sender_diagnostics_missing_or_stale",
+        "consumer_diagnostics_missing_or_stale",
+        "progress_window_incomplete",
+        "successive_application_ack_progress_not_proven",
+    ]
+    assert evidence["progress_windows"] == [
+        {"start_elapsed_seconds": 0.0, "end_elapsed_seconds": 5.012,
+            "source_delta": 9, "minimum_source_delta": 6,
+            "application_ack_delta": 6, "publish_attempt_delta": None,
+            "broker_puback_delta": None, "consumer_received_delta": 6,
+            "consumer_accepted_delta": 6, "consumer_ack_published_delta": 6,
+            "consumer_batches_completed_delta": 4, "live_backlog_delta": 3,
+            "progress": False},
+        {"start_elapsed_seconds": 5.012, "end_elapsed_seconds": 10.028,
+            "source_delta": 6, "minimum_source_delta": 6,
+            "application_ack_delta": 9, "publish_attempt_delta": 9,
+            "broker_puback_delta": 9, "consumer_received_delta": 6,
+            "consumer_accepted_delta": 6, "consumer_ack_published_delta": 6,
+            "consumer_batches_completed_delta": 4, "live_backlog_delta": -3,
+            "progress": True},
+        {"start_elapsed_seconds": 10.028, "end_elapsed_seconds": 15.042,
+            "source_delta": 9, "minimum_source_delta": 6,
+            "application_ack_delta": 3, "publish_attempt_delta": 6,
+            "broker_puback_delta": 6, "consumer_received_delta": 9,
+            "consumer_accepted_delta": 9, "consumer_ack_published_delta": 9,
+            "consumer_batches_completed_delta": 5, "live_backlog_delta": 6,
+            "progress": True},
+    ]
+    independent = _initial_delivery_readiness_failures({
+        "machine_count": 3,
+        "configured_sample_interval_seconds": 2,
+        "initial_delivery_readiness": evidence,
+    })
+    assert independent == ["initial_delivery_readiness_unverified"]
+
+
+def _synthetic_bounded_readiness_samples():
+    """Create explicit contract-only samples; this is not reconstructed run evidence."""
+    samples = []
+    for index in range(41):
+        elapsed = index * 0.5
+        source = 6 + 3 * int(elapsed // 2)
+        application_ack = source - 3
+        pending = source - application_ack
+        age = 1.0 + elapsed * 0.19
+        queue = {
+            "pending": pending, "live_pending": pending, "history_pending": 0,
+            "failed": 0, "error_queue": 0, "blocked_pending": 0,
+            "expired_leases": 0, "retry_deferred": 0,
+            "live_source_count": source,
+            "live_application_ack_count": application_ack,
+            "live_publish_attempt_count": source,
+            "live_broker_puback_count": source,
+            "live_inflight_count": pending,
+            "oldest_live_pending_age_seconds": age,
+        }
+        sender = {
+            "sample_age_seconds": 0.1, "healthy": True,
+            "network_loop_alive": True, "transport_ready": True,
+            "sender_task_alive": True, "consecutive_recoverable_failures": 0,
+            "mqtt_transport_metrics": {
+                "published": source, "broker_puback": source,
+                "application_ack": application_ack,
+            },
+        }
+        consumer = {
+            "sample_age_seconds": 0.1, "enabled": True,
+            "connected": True, "network_loop_alive": True,
+            "worker_count": 2, "workers_alive": 2,
+            "metrics": {
+                "worker_active": 0, "received": source,
+                "accepted": application_ack, "rejected": 0,
+                "queue_full": 0, "ack_published": application_ack,
+                "ack_publish_error": 0, "persist_failure_count": 0,
+            },
+            "worker_activity": {
+                "active_workers": 0, "batches_started": source // 3,
+                "batches_completed": source // 3,
+            },
+        }
+        samples.append({
+            "sample_stage": "readiness_sample",
+            "elapsed_seconds": elapsed,
+            "sampled_unix_seconds": 1_800_000_000.0 + elapsed,
+            "gateway_process_alive": True,
+            "queue": queue, "sender": sender, "consumer": consumer,
+        })
+    samples[-1]["sample_stage"] = "readiness_complete"
+    return samples
+
+
+def _set_synthetic_flow_counts(sample, *, source, application_ack):
+    queue = sample["queue"]
+    pending = source - application_ack
+    queue.update({
+        "pending": pending, "live_pending": pending,
+        "live_source_count": source,
+        "live_application_ack_count": application_ack,
+        "live_publish_attempt_count": source,
+        "live_broker_puback_count": source,
+        "live_inflight_count": pending,
+    })
+    metrics = sample["sender"]["mqtt_transport_metrics"]
+    metrics.update({"published": source, "broker_puback": source,
+        "application_ack": application_ack})
+    consumer_metrics = sample["consumer"]["metrics"]
+    consumer_metrics.update({"received": source, "accepted": application_ack,
+        "ack_published": application_ack})
+    activity = sample["consumer"]["worker_activity"]
+    activity.update({"batches_started": source // 3,
+        "batches_completed": source // 3})
+
+
+def test_initial_readiness_rejects_insufficient_source_throughput_and_stalled_application_acks():
+    slow_source = _synthetic_bounded_readiness_samples()
+    for sample in slow_source:
+        if 5.0 <= sample["elapsed_seconds"] <= 10.0:
+            _set_synthetic_flow_counts(sample, source=12, application_ack=9)
+    insufficient = _evaluate_initial_delivery_readiness(
+        slow_source, initial_witnesses_verified=True, timeout_seconds=20)
+    assert insufficient["readiness_passed"] is False
+    assert "source_progress_stalled" in insufficient["reason_codes"]
+    assert "successive_application_ack_progress_not_proven" in insufficient["reason_codes"]
+
+    stalled_acks = _synthetic_bounded_readiness_samples()
+    for sample in stalled_acks:
+        if 5.0 <= sample["elapsed_seconds"] <= 10.0:
+            _set_synthetic_flow_counts(sample,
+                source=sample["queue"]["live_source_count"], application_ack=9)
+    stalled = _evaluate_initial_delivery_readiness(
+        stalled_acks, initial_witnesses_verified=True, timeout_seconds=20)
+    assert stalled["readiness_passed"] is False
+    assert "application_ack_progress_stalled" in stalled["reason_codes"]
+
+
+def test_initial_readiness_rejects_increasing_age_resets_flow_mismatch_and_stale_diagnostics():
+    increasing_age = _synthetic_bounded_readiness_samples()
+    for sample in increasing_age:
+        sample["queue"]["oldest_live_pending_age_seconds"] = (
+            1.0 + sample["elapsed_seconds"] * 0.25)
+    assert increasing_age[-1]["queue"]["oldest_live_pending_age_seconds"] > 5.0
+    aged = _evaluate_initial_delivery_readiness(
+        increasing_age, initial_witnesses_verified=True, timeout_seconds=20)
+    assert aged["readiness_passed"] is False
+    assert "oldest_live_pending_exceeds_age_bound" in aged["reason_codes"]
+
+    reset = _synthetic_bounded_readiness_samples()
+    reset[10]["consumer"]["metrics"]["received"] -= 1
+    reset_evidence = _evaluate_initial_delivery_readiness(
+        reset, initial_witnesses_verified=True, timeout_seconds=20)
+    assert reset_evidence["readiness_passed"] is False
+    assert "consumer_progress_counters_not_monotonic" in reset_evidence["reason_codes"]
+
+    inconsistent = _synthetic_bounded_readiness_samples()
+    inconsistent[10]["queue"]["live_inflight_count"] += 1
+    flow_evidence = _evaluate_initial_delivery_readiness(
+        inconsistent, initial_witnesses_verified=True, timeout_seconds=20)
+    assert flow_evidence["readiness_passed"] is False
+    assert "sqlite_live_flow_balance_unverified" in flow_evidence["reason_codes"]
+
+    stale_sender = _synthetic_bounded_readiness_samples()
+    stale_sender[10]["sender"]["sample_age_seconds"] = 13.0
+    sender_evidence = _evaluate_initial_delivery_readiness(
+        stale_sender, initial_witnesses_verified=True, timeout_seconds=20)
+    assert sender_evidence["readiness_passed"] is False
+    assert "gateway_sender_unhealthy_or_stale" in sender_evidence["reason_codes"]
+
+    stale_consumer = _synthetic_bounded_readiness_samples()
+    stale_consumer[10]["consumer"]["sample_age_seconds"] = 3.0
+    consumer_evidence = _evaluate_initial_delivery_readiness(
+        stale_consumer, initial_witnesses_verified=True, timeout_seconds=20)
+    assert consumer_evidence["readiness_passed"] is False
+    assert "consumer_diagnostic_missing_stale_or_unhealthy" in consumer_evidence["reason_codes"]
+
+
+def test_recent_sender_metrics_cannot_mask_gateway_process_termination():
+    samples = _synthetic_bounded_readiness_samples()
+    samples[10]["gateway_process_alive"] = False
+    evidence = _evaluate_initial_delivery_readiness(
+        samples, initial_witnesses_verified=True, timeout_seconds=20)
+    assert evidence["readiness_passed"] is False
+    assert evidence["gateway_process_alive_sample_count"] == 40
+    assert "gateway_sender_unhealthy_or_stale" in evidence["reason_codes"]
 
 def test_initial_drain_classification_uses_application_ack_delta_not_send_call_counts():
     samples = [
@@ -236,7 +723,7 @@ def test_initial_drain_delay_probe_summarizes_sampled_queue_without_exporting_fi
                 "oldest_pending_age_seconds": stamp - 100,
                 "source_read_count": index + 10,
                 "application_ack_count": 4},
-            "consumer": {"worker_active": 1}}
+            "consumer": {"metrics": {"worker_active": 1}}}
         for index, stamp in enumerate((100.5, 101.0, 101.5, 102.0, 102.5,
             103.0, 103.5, 104.0))]}
 
@@ -246,11 +733,170 @@ def test_initial_drain_delay_probe_summarizes_sampled_queue_without_exporting_fi
     assert result["passed"] is True
     assert result["fault_entered"] is result["fault_applied"] is True
     assert result["fingerprint_match"] is result["fault_delay_matches"] is True
+    assert result["entered_count"] == result["applied_count"] == 1
+    assert result["total_observed_delay_ms"] == 4510
     assert result["sample_count_during_delay"] == 8
     assert result["queue_peak_pending_during_delay"] == 1
     assert result["oldest_pending_age_peak_seconds_during_delay"] == 4.0
     assert result["active_worker_sample_count"] == 8
     assert fingerprint not in json.dumps(result)
+
+
+def test_initial_delay_probe_samples_only_its_fault_window_and_keeps_bounded_queue_evidence(
+        monkeypatch, tmp_path):
+    import time as time_module
+    import phase252_gateway_mqtt_acceptance as runner
+
+    control_dir = tmp_path / "delay-control"
+    control_dir.mkdir()
+    fingerprint = "b" * 64
+    started = time_module.time()
+    (control_dir / "persist-delay-entered.json").write_text(json.dumps({
+        "message_id_sha256": fingerprint, "message_id_sha256s": [fingerprint],
+        "requested_delay_ms": 2500, "requested_delay_count": 1,
+        "entered_count": 1, "entered_unix_seconds": started + 0.03,
+    }))
+    (control_dir / "persist-delay-applied.json").write_text(json.dumps({
+        "message_id_sha256": fingerprint, "message_id_sha256s": [fingerprint],
+        "requested_delay_ms": 2500, "requested_delay_count": 1,
+        "applied_count": 1, "observed_delay_ms": 2510.0,
+        "total_observed_delay_ms": 2510.0, "applied_unix_seconds": started + 0.15,
+    }))
+    queue = {"pending": 1, "live_pending": 1, "history_pending": 0,
+        "failed": 0, "error_queue": 0, "blocked_pending": 0,
+        "expired_leases": 0, "retry_deferred": 0,
+        "in_flight": 1, "eligible_pending": 0, "eligible_live": 0,
+        "eligible_history": 0, "lease_owned": 1, "active_leases": 1,
+        "oldest_pending_age_seconds": 2.4, "oldest_live_pending_age_seconds": 2.4,
+        "retry_categories": {}, "blocked_categories": {},
+        "source_read_count": 9, "application_ack_count": 8,
+        "live_source_count": 9, "live_application_ack_count": 8,
+        "live_publish_attempt_count": 9, "live_broker_puback_count": 9,
+        "live_inflight_count": 1}
+    monkeypatch.setattr(runner, "sqlite_mqtt_queue_state", lambda *_args, **_kwargs: dict(queue))
+
+    class ApiClient:
+        def latest_consumer_diagnostic(self):
+            return {"metrics": {"worker_active": 1}}
+
+    samples = _capture_initial_drain_delay_samples(tmp_path / "gateway.sqlite3",
+        control_dir, ApiClient(), timeout_seconds=1, poll_interval=0.01)
+    evidence = _initial_drain_delay_probe(control_dir, {"samples": samples},
+        enabled=True, requested_delay_ms=2500)
+
+    assert len(samples) >= 10
+    assert evidence["passed"] is True
+    assert evidence["sample_count_during_delay"] >= 3
+    assert evidence["queue_peak_pending_during_delay"] == 1
+    assert evidence["oldest_pending_age_peak_seconds_during_delay"] == 2.4
+    assert evidence["active_worker_sample_count"] >= 3
+    assert fingerprint not in json.dumps(evidence)
+
+
+def test_forged_ack_probe_waits_for_terminal_publish_evidence(tmp_path):
+    control_dir = tmp_path / "control"
+    control_dir.mkdir()
+    fingerprint = hashlib.sha256(b"private-message-id").hexdigest()
+
+    def publish_after_hold_marker():
+        time.sleep(0.12)
+        (control_dir / "forged-ack-published.json").write_text(json.dumps({
+            "message_id_sha256": fingerprint,
+            "broker_puback_observed": True,
+        }), encoding="utf-8")
+
+    publisher = threading.Thread(target=publish_after_hold_marker)
+    publisher.start()
+    evidence = _wait_for_forged_ack_probe_evidence(control_dir, fingerprint,
+        timeout=1.0, interval=0.01)
+    publisher.join(timeout=1)
+
+    assert evidence["status"] == "passed"
+    assert evidence["broker_puback_observed"] is True
+    assert evidence["waited_seconds"] >= 0.08
+    assert fingerprint not in json.dumps(evidence)
+
+
+def test_forged_ack_probe_returns_safe_publisher_failure_evidence(tmp_path):
+    fingerprint = hashlib.sha256(b"private-message-id").hexdigest()
+    (tmp_path / "forged-ack-publish-failed.json").write_text(json.dumps({
+        "message_id_sha256": fingerprint,
+        "failure_reason": "publisher_exception",
+        "publisher_exception_class": "RuntimeError",
+        "exception_message": "private payload must not escape",
+    }), encoding="utf-8")
+
+    evidence = _wait_for_forged_ack_probe_evidence(tmp_path, fingerprint,
+        timeout=0.1, interval=0.01)
+
+    assert evidence == {
+        "status": "failed", "broker_puback_observed": False,
+        "failure_reason": "publisher_exception",
+        "publisher_exception_class": "RuntimeError", "waited_seconds": 0.0,
+    }
+    assert "private payload" not in json.dumps(evidence)
+    assert fingerprint not in json.dumps(evidence)
+
+
+def test_runner_samples_initial_delay_after_readiness_without_weakening_the_fixed_bounds():
+    source = (ROOT / "scripts/phase252_gateway_mqtt_acceptance.py").read_text(encoding="utf-8")
+    run_body = ast.get_source_segment(source, next(node for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.FunctionDef) and node.name == "run"))
+    assert run_body is not None
+    readiness = run_body.index("_capture_initial_delivery_readiness(")
+    fault_plan = run_body.index("_write_fault_plan(control_dir, {", readiness)
+    delay_samples = run_body.index("_capture_initial_drain_delay_samples(", fault_plan)
+    assert readiness < fault_plan < delay_samples
+    assert INITIAL_READINESS_TIMEOUT_SECONDS == 20.0
+    assert _initial_readiness_bounds()["max_oldest_live_pending_age_seconds"] == 5.0
+
+
+def test_sustained_delay_probe_requires_matching_bounded_event_cohorts_and_reports_aggregate_time(tmp_path):
+    from phase252_gateway_mqtt_acceptance import _initial_drain_delay_probe
+
+    hashes = [f"{index:x}" * 64 for index in (1, 2, 3)]
+    (tmp_path / "persist-delay-entered.json").write_text(json.dumps({
+        "message_id_sha256": hashes[0], "message_id_sha256s": hashes,
+        "requested_delay_ms": 2500, "requested_delay_count": 3,
+        "entered_count": 3, "entered_unix_seconds": 100.0,
+        "latest_entered_unix_seconds": 105.0,
+    }), encoding="utf-8")
+    (tmp_path / "persist-delay-applied.json").write_text(json.dumps({
+        "message_id_sha256": hashes[0], "message_id_sha256s": hashes,
+        "requested_delay_ms": 2500, "requested_delay_count": 3,
+        "applied_count": 3, "observed_delay_ms": 2510,
+        "total_observed_delay_ms": 7530, "applied_unix_seconds": 107.53,
+        "first_applied_unix_seconds": 102.51,
+    }), encoding="utf-8")
+    evidence = {"samples": [
+        {"sampled_unix_seconds": stamp,
+            "queue": {"pending": 1, "oldest_pending_age_seconds": stamp - 100,
+                "source_read_count": int(stamp - 100),
+                "application_ack_count": int((stamp - 100) // 2)},
+            "consumer": {"metrics": {"worker_active": 1}}}
+        for stamp in (100.5, 101.0, 101.5, 102.0, 102.5, 103.0,
+            103.5, 104.0, 104.5, 105.0, 105.5, 106.0, 106.5,
+            107.0, 107.5)]}
+
+    result = _initial_drain_delay_probe(tmp_path, evidence, enabled=True,
+        requested_delay_ms=2500, requested_delay_count=3)
+
+    assert result["passed"] is True
+    assert result["fingerprint_match"] is result["fault_delay_matches"] is True
+    assert result["entered_count"] == result["applied_count"] == 3
+    assert result["observed_delay_ms"] == 2510
+    assert result["total_observed_delay_ms"] == 7530
+    assert result["sample_count_during_delay"] == 15
+    assert all(fingerprint not in json.dumps(result) for fingerprint in hashes)
+
+    incomplete = json.loads((tmp_path / "persist-delay-applied.json").read_text())
+    incomplete["message_id_sha256s"] = hashes[:2]
+    incomplete["applied_count"] = 2
+    (tmp_path / "persist-delay-applied.json").write_text(json.dumps(incomplete), encoding="utf-8")
+    failed = _initial_drain_delay_probe(tmp_path, evidence, enabled=True,
+        requested_delay_ms=1500, requested_delay_count=3)
+    assert failed["passed"] is False
+    assert failed["fingerprint_match"] is False
 
 
 def test_gateway_shutdown_queue_diagnostics_are_phase_distinguished_and_bounded(tmp_path):
@@ -720,6 +1366,26 @@ def test_api_startup_log_summary_exports_only_safe_failure_classes(tmp_path):
     assert "PRIVATE" not in json.dumps(result)
 
 
+def test_gateway_faulthandler_diagnostic_keeps_native_crash_frames_path_free(tmp_path):
+    log = tmp_path / "gateway-native-crash.log"
+    log.write_text(
+        "Fatal Python error: Segmentation fault\n"
+        "Current thread 0x000000000000 (most recent call first):\n"
+        '  File "/private/worktree/gateway/core.py", line 612 in _send_batch_once\n',
+        encoding="utf-8")
+    result = _startup_log_diagnostic(log)
+    assert result == {
+        "category": None,
+        "stage": None,
+        "exception_class": "SegmentationFault",
+        "traceback_seen": True,
+        "error_line_seen": True,
+        "line_count": 3,
+        "traceback_frames": [{"function": "_send_batch_once", "line": 612}],
+    }
+    assert "/private" not in json.dumps(result)
+
+
 def test_runner_rejects_timezone_naive_timestamps():
     assert _parse_time("2026-12-11T12:00:00") is None
     parsed = _parse_time("2026-12-11T12:00:00+03:00")
@@ -837,6 +1503,23 @@ def test_sanitized_report_writer_accepts_its_safe_secret_free_boolean(tmp_path):
     assert "preflight_blocked" in rendered
     assert "password" not in rendered.lower()
     assert path.with_suffix(".md").is_file()
+
+
+def test_static_runner_failure_codes_are_safely_allowlisted():
+    source = (ROOT / "scripts" / "phase252_gateway_mqtt_acceptance.py").read_text(encoding="utf-8")
+    failure_codes = {
+        node.args[0].value
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"RuntimeError", "TimeoutError", "AssertionError"}
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+    }
+    assert failure_codes <= PHASE252_MQTT_FAILURE_CODES
+    assert all(code.isascii() and code.islower() and code.replace("_", "").isalnum()
+        for code in failure_codes)
 
 
 def test_failure_diagnostics_are_exactly_allowlisted_and_secret_free(tmp_path):

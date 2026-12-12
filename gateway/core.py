@@ -1334,31 +1334,49 @@ def run_http_gateway(config_path: str) -> None:
                 if not stop_event.is_set():await asyncio.to_thread(delivery.heartbeat,store.metrics())
         async def report_loop():
             interval=max(5.0,float(config.get("metrics_interval_seconds",10)))
+            async def emit_snapshot():
+                snapshot=stats.snapshot(store,float(config.get("poll_interval_seconds",2)),bool(stats.opcua_connected))
+                if transport=="mqtt":
+                    task_health=[]
+                    for task in sender_tasks:
+                        error_class=None
+                        if task.done() and not task.cancelled():
+                            try:
+                                error=task.exception()
+                                error_class=type(error).__name__ if error is not None else None
+                            except Exception as exc:
+                                error_class=type(exc).__name__
+                        task_health.append({"name":task.get_name(),"done":task.done(),
+                            "cancelled":task.cancelled(),"exception_class":error_class})
+                    snapshot["sampled_unix_seconds"]=round(time.time(),3)
+                    snapshot["mqtt_delivery"]=delivery.metrics_snapshot()
+                    snapshot["mqtt_scheduler"]={**mqtt_scheduler,
+                        "sender_tasks":task_health,
+                        "sender_task_count":len(sender_tasks),
+                        "sender_lifecycle":{**{key:value for key,value in mqtt_sender_lifecycle.items()
+                            if key not in {"last_success_monotonic", "last_progress_monotonic"}},
+                            "seconds_since_last_success":(round(time.monotonic()-mqtt_sender_lifecycle["last_success_monotonic"],3)
+                                if mqtt_sender_lifecycle.get("last_success_monotonic") is not None else None)}}
+                logging.info("gateway_metrics %s",json.dumps(snapshot,sort_keys=True,separators=(",",":")))
+
+            if transport=="mqtt":
+                # Publish the first sender sample as soon as a real broker connection is
+                # available. Waiting a full metrics interval can leave the first readiness
+                # observations unverified for the entire fixed 20-second gate.
+                while not stop_event.is_set():
+                    try:
+                        transport_state=delivery.metrics_snapshot()
+                    except Exception:
+                        transport_state={}
+                    if (transport_state.get("transport_ready") is True
+                            and transport_state.get("network_loop_alive") is True):
+                        await emit_snapshot()
+                        break
+                    await sleep_or_stop(min(0.1,interval))
             while not stop_event.is_set():
                 await sleep_or_stop(interval)
                 if not stop_event.is_set():
-                    snapshot=stats.snapshot(store,float(config.get("poll_interval_seconds",2)),bool(stats.opcua_connected))
-                    if transport=="mqtt":
-                        task_health=[]
-                        for task in sender_tasks:
-                            error_class=None
-                            if task.done() and not task.cancelled():
-                                try:
-                                    error=task.exception()
-                                    error_class=type(error).__name__ if error is not None else None
-                                except Exception as exc:
-                                    error_class=type(exc).__name__
-                            task_health.append({"name":task.get_name(),"done":task.done(),
-                                "cancelled":task.cancelled(),"exception_class":error_class})
-                        snapshot["mqtt_delivery"]=delivery.metrics_snapshot()
-                        snapshot["mqtt_scheduler"]={**mqtt_scheduler,
-                            "sender_tasks":task_health,
-                            "sender_task_count":len(sender_tasks),
-                            "sender_lifecycle":{**{key:value for key,value in mqtt_sender_lifecycle.items()
-                                if key not in {"last_success_monotonic", "last_progress_monotonic"}},
-                                "seconds_since_last_success":(round(time.monotonic()-mqtt_sender_lifecycle["last_success_monotonic"],3)
-                                    if mqtt_sender_lifecycle.get("last_success_monotonic") is not None else None)}}
-                    logging.info("gateway_metrics %s",json.dumps(snapshot,sort_keys=True,separators=(",",":")))
+                    await emit_snapshot()
         def mqtt_drain_complete():
             return collector_stopped.is_set() and (store.count()==0
                 or time.monotonic()>=drain_deadline["at"])

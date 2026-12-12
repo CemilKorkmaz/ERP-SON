@@ -78,6 +78,27 @@ MACHINE_TAGS = (
 )
 SAMPLE_INTERVAL_SECONDS = 2
 INITIAL_DRAIN_DELAY_TEST_MS = 4_500
+INITIAL_DRAIN_DELAY_TEST_COUNT = 1
+INITIAL_READINESS_TIMEOUT_SECONDS = 20.0
+INITIAL_READINESS_SAMPLE_INTERVAL_SECONDS = 0.5
+INITIAL_PROGRESS_WINDOW_SECONDS = 5.0
+INITIAL_REQUIRED_PROGRESS_WINDOWS = 3
+INITIAL_MAX_LIVE_PENDING_AGE_SECONDS = 5.0
+FORGED_ACK_PROBE_EVIDENCE_TIMEOUT_SECONDS = 15.0
+STEADY_SAMPLE_INTERVAL_SECONDS = 5.0
+STEADY_PROGRESS_WINDOW_SECONDS = 10.0
+HISTORICAL_BACKLOG_DRAIN_TIMEOUT_SECONDS = 180.0
+MQTT_COMPARISON_DRAIN_TIMEOUT_SECONDS = 180.0
+BROKER_RECOVERY_BACKLOG_DRAIN_TIMEOUT_SECONDS = 240.0
+HTTP_COMPARISON_DRAIN_TIMEOUT_SECONDS = 180.0
+GATEWAY_METRICS_INTERVAL_SECONDS = 5.0
+CONSUMER_HEALTH_SAMPLE_INTERVAL_SECONDS = 0.5
+MQTT_APPLICATION_ACK_TIMEOUT_SECONDS = 5.0
+MQTT_MAX_INFLIGHT = 32
+MQTT_MAX_QUEUED = 64
+MQTT_CONSUMER_QUEUE_SIZE = 32
+MQTT_CONSUMER_WORKERS = 2
+MQTT_CONSUMER_BATCH_SIZE = 32
 DEFAULT_DURATION_SECONDS = 120
 DEFAULT_BROKER_OUTAGE_SECONDS = 120
 PHASE252_BROKER_CONTAINER = "erp-son-phase252-mqtt"
@@ -423,7 +444,7 @@ def _gateway_config(work: Path, sqlite_path: Path, manifest_path: Path, *,
         "live_flush_interval_seconds": 0.2,
         "flush_interval_seconds": 0.25,
         "heartbeat_interval_seconds": 600,
-        "metrics_interval_seconds": 5,
+        "metrics_interval_seconds": GATEWAY_METRICS_INTERVAL_SECONDS,
         "sqlite_path": str(sqlite_path),
         "e2e_audit_enabled": True,
         "e2e_live_manifest_path": str(manifest_path),
@@ -441,10 +462,10 @@ def _gateway_config(work: Path, sqlite_path: Path, manifest_path: Path, *,
             "mqtt_username": mqtt["ERPSON_MQTT_GATEWAY_USERNAME"],
             "mqtt_password": mqtt["ERPSON_MQTT_GATEWAY_PASSWORD"],
             "mqtt_tls_ca_file": mqtt["MQTT_TLS_CA"],
-            "mqtt_max_inflight": 32,
-            "mqtt_max_queued": 64,
+            "mqtt_max_inflight": MQTT_MAX_INFLIGHT,
+            "mqtt_max_queued": MQTT_MAX_QUEUED,
             "mqtt_puback_timeout_seconds": 2,
-            "mqtt_application_ack_timeout_seconds": 5,
+            "mqtt_application_ack_timeout_seconds": MQTT_APPLICATION_ACK_TIMEOUT_SECONDS,
             "mqtt_lease_seconds": 12,
             "ack_secret": mqtt["ERPSON_MQTT_ACK_SECRET"],
         })
@@ -1172,17 +1193,25 @@ def _gateway_ready(log_path: Path, offset: int = 0) -> bool:
     return isinstance(delivery, dict) and delivery.get("transport_ready") is True
 
 
-def _gateway_lifecycle_healthy(log_path: Path, offset: int = 0) -> bool:
-    """Require actual application-ACK progress, not merely a completed sender call."""
+def _gateway_lifecycle_healthy(log_path: Path, offset: int = 0, *, process=None) -> bool:
+    """Require a live Gateway process plus fresh application-ACK progress evidence."""
+    poll = getattr(process, "poll", None)
+    if not callable(poll) or poll() is not None:
+        return False
     progress = _gateway_sender_progress_snapshot(log_path, offset)
     if not isinstance(progress, dict):
         return False
     metrics = progress.get("mqtt_transport_metrics")
     application_acks = metrics.get("application_ack") if isinstance(metrics, dict) else None
+    sender_age = _finite_nonnegative(progress.get("sample_age_seconds"))
     return (progress.get("healthy") is True
         and type(application_acks) is int and application_acks > 0
         and progress.get("network_loop_alive") is True
-        and progress.get("sender_task_alive") is True)
+        and progress.get("transport_ready") is True
+        and progress.get("sender_task_alive") is True
+        and sender_age is not None
+        and sender_age <= 2 * GATEWAY_METRICS_INTERVAL_SECONDS + SAMPLE_INTERVAL_SECONDS
+        and process.poll() is None)
 
 
 def _gateway_sender_health_summary(log_path: Path, offset: int = 0) -> dict[str, Any]:
@@ -1193,6 +1222,7 @@ def _gateway_sender_health_summary(log_path: Path, offset: int = 0) -> dict[str,
             "send_calls": None, "successful_send_calls": None,
             "application_ack_progress": None, "acknowledged_messages": None,
             "network_loop_alive": None, "sender_task_alive": None,
+            "sampled_unix_seconds": None, "sample_age_seconds": None,
             "last_exception_class": None}
     transport = progress.get("mqtt_transport_metrics")
     transport = transport if isinstance(transport, dict) else {}
@@ -1205,6 +1235,8 @@ def _gateway_sender_health_summary(log_path: Path, offset: int = 0) -> dict[str,
         "acknowledged_messages": progress.get("acknowledged_messages"),
         "network_loop_alive": progress.get("network_loop_alive"),
         "sender_task_alive": progress.get("sender_task_alive"),
+        "sampled_unix_seconds": progress.get("sampled_unix_seconds"),
+        "sample_age_seconds": progress.get("sample_age_seconds"),
         "last_exception_class": progress.get("last_exception_class"),
     }
 
@@ -1251,8 +1283,14 @@ def _gateway_sender_progress_snapshot(log_path: Path, offset: int = 0) -> dict[s
             "transport_ready", "network_loop_alive", "send_lock_busy")})
         delivery_metrics["transport_latency_ms"] = latency(delivery, "transport_latency_ms")
         delivery_metrics["application_ack_latency_ms"] = latency(delivery, "application_ack_latency_ms")
+        sampled_unix = number(item, "sampled_unix_seconds")
+        sampled_now = time.time()
+        sample_age = (round(max(0.0, sampled_now - sampled_unix), 3)
+            if sampled_unix is not None and sampled_unix <= sampled_now + 0.01 else None)
         return {
             "metric_sample_count": len(samples),
+            "sampled_unix_seconds": sampled_unix,
+            "sample_age_seconds": sample_age,
             "healthy": flag(lifecycle, "healthy"),
             "send_calls": count(scheduler, "send_calls"),
             "loop_iterations": count(scheduler, "loop_iterations"),
@@ -1337,13 +1375,19 @@ def _safe_queue_snapshot(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         return None
     count_keys = set(PHASE252_QUEUE_KEYS) | {"eligible_pending", "eligible_live", "eligible_history",
-        "lease_owned", "active_leases", "expired_leases", "source_read_count", "application_ack_count"}
+        "lease_owned", "active_leases", "expired_leases", "source_read_count", "application_ack_count",
+        "live_source_count", "live_application_ack_count", "live_publish_attempt_count",
+        "live_broker_puback_count", "live_inflight_count"}
     clean: dict[str, Any] = {key: (value.get(key) if type(value.get(key)) is int
         and 0 <= value[key] <= 1_000_000_000 else None) for key in count_keys}
     age = value.get("oldest_pending_age_seconds")
     clean["oldest_pending_age_seconds"] = (round(float(age), 3)
         if isinstance(age, (int, float)) and not isinstance(age, bool)
         and math.isfinite(float(age)) and age >= 0 else None)
+    live_age = value.get("oldest_live_pending_age_seconds")
+    clean["oldest_live_pending_age_seconds"] = (round(float(live_age), 3)
+        if isinstance(live_age, (int, float)) and not isinstance(live_age, bool)
+        and math.isfinite(float(live_age)) and live_age >= 0 else None)
     retry_categories = value.get("retry_categories")
     blocked_categories = value.get("blocked_categories")
     safe_categories = {"application_ack_timeout", "connectionerror", "connectionreseterror",
@@ -1462,7 +1506,8 @@ def _wait_for(predicate, timeout: float, interval: float = 0.25) -> bool:
 
 
 def _queue_is_empty(state: dict[str, Any] | None) -> bool:
-    return isinstance(state, dict) and all(state.get(key) == 0 for key in PHASE252_QUEUE_KEYS)
+    return (isinstance(state, dict)
+        and all(type(state.get(key)) is int and state[key] == 0 for key in PHASE252_QUEUE_KEYS))
 
 
 def _queue_drain_classification(samples: list[dict[str, Any]], drained: bool) -> dict[str, Any]:
@@ -1562,16 +1607,461 @@ def _queue_drain_classification(samples: list[dict[str, Any]], drained: bool) ->
             if isinstance(last_sender, dict) and isinstance(last_sender.get("healthy"), bool) else None}
 
 
-def _capture_initial_queue_drain(sqlite_path: Path, *, timeout: float,
+
+def _initial_readiness_bounds() -> dict[str, Any]:
+    """Derive queue and freshness bounds from the acceptance workload/configuration.
+
+    Three source reads arrive as one two-second furnace poll batch. Four source batches
+    cover the configured five-second application-ACK timeout plus one full poll boundary;
+    that yields a 12-message live-pending allowance, capped by configured Gateway and
+    consumer capacities. The five-second oldest-live-age limit is an independent
+    operational acceptance guard, retained as configured; it is neither inferred from
+    latency percentiles nor a claim that every message is globally guaranteed to ACK
+    within five seconds. Three five-second progress windows provide 15 seconds of evidence,
+    leaving five seconds inside the unchanged
+    20-second readiness deadline. These values are configuration-derived, never fitted to
+    a run's observed queue peak.
+    """
+    source_batch = len(MACHINES)
+    poll_interval = SAMPLE_INTERVAL_SECONDS
+    ack_timeout = MQTT_APPLICATION_ACK_TIMEOUT_SECONDS
+    polls_in_timeout_plus_boundary = math.ceil((ack_timeout + poll_interval) / poll_interval)
+    timeout_source_bound = polls_in_timeout_plus_boundary * source_batch
+    oldest_age_bound = INITIAL_MAX_LIVE_PENDING_AGE_SECONDS
+    gateway_capacity = MQTT_MAX_INFLIGHT + MQTT_MAX_QUEUED
+    consumer_capacity = MQTT_CONSUMER_QUEUE_SIZE + MQTT_CONSUMER_WORKERS * MQTT_CONSUMER_BATCH_SIZE
+    capacity_bound = min(gateway_capacity, consumer_capacity)
+    min_poll_batches_per_window = math.floor(INITIAL_PROGRESS_WINDOW_SECONDS / poll_interval)
+    min_source_messages_per_window = min_poll_batches_per_window * source_batch
+    return {
+        "source_messages_per_poll_batch": source_batch,
+        "source_poll_interval_seconds": poll_interval,
+        "nominal_source_rate_per_second": round(source_batch / poll_interval, 3),
+        "application_ack_timeout_seconds": ack_timeout,
+        "poll_batches_in_ack_timeout_plus_boundary": polls_in_timeout_plus_boundary,
+        "ack_timeout_plus_boundary_source_bound": timeout_source_bound,
+        "gateway_max_inflight": MQTT_MAX_INFLIGHT,
+        "gateway_max_queued": MQTT_MAX_QUEUED,
+        "gateway_outstanding_capacity": gateway_capacity,
+        "consumer_queue_capacity": MQTT_CONSUMER_QUEUE_SIZE,
+        "consumer_workers": MQTT_CONSUMER_WORKERS,
+        "consumer_batch_size": MQTT_CONSUMER_BATCH_SIZE,
+        "consumer_processing_capacity": consumer_capacity,
+        "capacity_bound": capacity_bound,
+        "max_live_pending": min(timeout_source_bound, capacity_bound),
+        "max_oldest_live_pending_age_seconds": oldest_age_bound,
+        "boundary_batch_allowance": source_batch,
+        "minimum_poll_batches_per_progress_window": min_poll_batches_per_window,
+        "minimum_source_messages_per_progress_window": min_source_messages_per_window,
+        "minimum_source_rate_per_progress_window": round(
+            min_source_messages_per_window / INITIAL_PROGRESS_WINDOW_SECONDS, 3),
+        "progress_window_seconds": INITIAL_PROGRESS_WINDOW_SECONDS,
+        "required_successive_progress_windows": INITIAL_REQUIRED_PROGRESS_WINDOWS,
+        "readiness_sample_interval_seconds": INITIAL_READINESS_SAMPLE_INTERVAL_SECONDS,
+        "gateway_metrics_interval_seconds": GATEWAY_METRICS_INTERVAL_SECONDS,
+        "gateway_metric_stale_after_seconds": (2 * GATEWAY_METRICS_INTERVAL_SECONDS + poll_interval),
+        "consumer_health_interval_seconds": CONSUMER_HEALTH_SAMPLE_INTERVAL_SECONDS,
+        "consumer_metric_stale_after_seconds": (5 * CONSUMER_HEALTH_SAMPLE_INTERVAL_SECONDS),
+    }
+
+
+def _strict_counter(source: Any, key: str) -> int | None:
+    if not isinstance(source, dict):
+        return None
+    value = source.get(key)
+    return value if type(value) is int and 0 <= value <= 1_000_000_000 else None
+
+
+def _initial_readiness_window_samples(
+    samples: list[dict[str, Any]], window_seconds: float
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Select contiguous, cumulative-counter endpoints without mixing async component snapshots."""
+    if len(samples) < 2:
+        return []
+    ordered = sorted((item for item in samples if isinstance(item, dict)
+        and _finite_nonnegative(item.get("elapsed_seconds")) is not None),
+        key=lambda item: float(item["elapsed_seconds"]))
+    if not ordered:
+        return []
+    windows: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    left = ordered[0]
+    target = float(left["elapsed_seconds"]) + window_seconds
+    for right in ordered[1:]:
+        elapsed = float(right["elapsed_seconds"])
+        if elapsed + 1e-9 < target:
+            continue
+        windows.append((left, right))
+        left = right
+        target = elapsed + window_seconds
+    return windows
+
+
+def _evaluate_initial_delivery_readiness(samples: list[dict[str, Any]], *,
+        initial_witnesses_verified: bool, timeout_seconds: float = INITIAL_READINESS_TIMEOUT_SECONDS,
+        bounds: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Evaluate nonempty-but-progressing live delivery separately from a final empty drain."""
+    limits = bounds or _initial_readiness_bounds()
+    reasons: list[str] = []
+    valid_samples = [item for item in samples if isinstance(item, dict)]
+    queue_samples = [item.get("queue") for item in valid_samples if isinstance(item.get("queue"), dict)]
+    sender_samples = [item.get("sender") for item in valid_samples if isinstance(item.get("sender"), dict)]
+    consumer_samples = [item.get("consumer") for item in valid_samples if isinstance(item.get("consumer"), dict)]
+    if initial_witnesses_verified is not True:
+        reasons.append("initial_witnesses_unverified")
+    if len(valid_samples) != len(samples) or not valid_samples:
+        reasons.append("readiness_samples_missing")
+
+    sample_elapsed = [_finite_nonnegative(item.get("elapsed_seconds")) for item in valid_samples]
+    sample_timing_complete = len(sample_elapsed) == len(samples) and all(
+        elapsed is not None for elapsed in sample_elapsed)
+    if sample_timing_complete:
+        elapsed_values = [elapsed for elapsed in sample_elapsed if elapsed is not None]
+        sample_gaps = [right - left for left, right in zip(elapsed_values, elapsed_values[1:])]
+        sample_interval = _finite_nonnegative(limits.get("readiness_sample_interval_seconds"))
+        sample_interval = sample_interval if sample_interval is not None else 0.5
+        sample_gap_limit = max(1.1, sample_interval * 2.2)
+        sample_span = elapsed_values[-1] - elapsed_values[0] if len(elapsed_values) > 1 else 0.0
+        required_span = (float(limits["progress_window_seconds"])
+            * int(limits["required_successive_progress_windows"]))
+        if (not elapsed_values or elapsed_values[0] > sample_interval
+                or any(gap <= 0 or gap > sample_gap_limit for gap in sample_gaps)
+                or sample_span < required_span
+                or sample_span > max(0.0, float(timeout_seconds)) + 0.001):
+            reasons.append("readiness_sampling_gap_or_timing_invalid")
+    else:
+        reasons.append("readiness_sampling_gap_or_timing_invalid")
+
+    peak_pending: int | None = None
+    peak_live_pending: int | None = None
+    peak_oldest_live_age: float | None = None
+    queue_checks_complete = bool(valid_samples)
+    sender_checks_complete = bool(valid_samples)
+    consumer_checks_complete = bool(valid_samples)
+    for item in valid_samples:
+        queue = item.get("queue")
+        sender = item.get("sender")
+        consumer = item.get("consumer")
+        gateway_process_alive = item.get("gateway_process_alive")
+        if gateway_process_alive is not True:
+            if not isinstance(gateway_process_alive, bool):
+                sender_checks_complete = False
+            reasons.append("gateway_sender_unhealthy_or_stale")
+        if not isinstance(queue, dict):
+            queue_checks_complete = False
+            continue
+        required_counts = ("pending", "live_pending", "history_pending", "failed", "error_queue",
+            "blocked_pending", "expired_leases", "retry_deferred", "live_source_count",
+            "live_application_ack_count", "live_publish_attempt_count", "live_broker_puback_count",
+            "live_inflight_count")
+        if any(_strict_counter(queue, key) is None for key in required_counts):
+            queue_checks_complete = False
+            continue
+        pending = _strict_counter(queue, "pending")
+        live_pending = _strict_counter(queue, "live_pending")
+        peak_pending = pending if peak_pending is None else max(peak_pending, pending)
+        peak_live_pending = live_pending if peak_live_pending is None else max(peak_live_pending, live_pending)
+        age = _finite_nonnegative(queue.get("oldest_live_pending_age_seconds"))
+        if live_pending > 0 and age is None:
+            queue_checks_complete = False
+        elif age is not None:
+            peak_oldest_live_age = age if peak_oldest_live_age is None else max(peak_oldest_live_age, age)
+        if (_strict_counter(queue, "history_pending") != 0
+                or _strict_counter(queue, "failed") != 0
+                or _strict_counter(queue, "error_queue") != 0
+                or _strict_counter(queue, "blocked_pending") != 0
+                or _strict_counter(queue, "expired_leases") != 0
+                or _strict_counter(queue, "retry_deferred") != 0):
+            reasons.append("queue_has_failed_or_deferred_records")
+        if pending > limits["max_live_pending"] or live_pending > limits["max_live_pending"]:
+            reasons.append("live_queue_depth_exceeds_derived_bound")
+        if age is not None and age > limits["max_oldest_live_pending_age_seconds"]:
+            reasons.append("oldest_live_pending_exceeds_age_bound")
+        if (pending != live_pending + _strict_counter(queue, "history_pending")
+                + _strict_counter(queue, "blocked_pending")
+                or _strict_counter(queue, "failed") != _strict_counter(queue, "error_queue")):
+            reasons.append("sqlite_live_flow_balance_unverified")
+        audit_inflight = _strict_counter(queue, "live_inflight_count")
+        source_count = _strict_counter(queue, "live_source_count")
+        application_ack_count = _strict_counter(queue, "live_application_ack_count")
+        publish_count = _strict_counter(queue, "live_publish_attempt_count")
+        broker_puback_count = _strict_counter(queue, "live_broker_puback_count")
+        if (abs(audit_inflight - live_pending) > limits["boundary_batch_allowance"]
+                or application_ack_count > source_count
+                or audit_inflight != source_count - application_ack_count
+                or broker_puback_count > publish_count):
+            reasons.append("sqlite_live_flow_balance_unverified")
+
+        if not isinstance(sender, dict):
+            sender_checks_complete = False
+        else:
+            sender_age = _finite_nonnegative(sender.get("sample_age_seconds"))
+            if (sender_age is None
+                    or sender_age > limits["gateway_metric_stale_after_seconds"]
+                    or sender.get("healthy") is not True
+                    or sender.get("network_loop_alive") is not True
+                    or sender.get("transport_ready") is not True
+                    or sender.get("sender_task_alive") is not True
+                    or type(sender.get("consecutive_recoverable_failures")) is not int
+                    or sender.get("consecutive_recoverable_failures") != 0):
+                sender_checks_complete = sender_checks_complete and sender_age is not None
+                if sender_age is None or sender_age > limits["gateway_metric_stale_after_seconds"]:
+                    sender_checks_complete = False
+                reasons.append("gateway_sender_unhealthy_or_stale")
+
+        if not isinstance(consumer, dict):
+            consumer_checks_complete = False
+        else:
+            consumer_age = _finite_nonnegative(consumer.get("sample_age_seconds"))
+            metrics = consumer.get("metrics") if isinstance(consumer.get("metrics"), dict) else {}
+            activity = consumer.get("worker_activity") if isinstance(consumer.get("worker_activity"), dict) else {}
+            required_consumer_counts = ("worker_active", "received", "accepted", "rejected",
+                "queue_full", "ack_published", "ack_publish_error", "persist_failure_count")
+            required_activity = ("active_workers", "batches_started", "batches_completed")
+            if (consumer_age is None or consumer_age > limits["consumer_metric_stale_after_seconds"]
+                    or consumer.get("enabled") is not True or consumer.get("connected") is not True
+                    or consumer.get("network_loop_alive") is not True
+                    or consumer.get("worker_count") != MQTT_CONSUMER_WORKERS
+                    or consumer.get("workers_alive") != MQTT_CONSUMER_WORKERS
+                    or any(_strict_counter(metrics, key) is None for key in required_consumer_counts)
+                    or any(_strict_counter(activity, key) is None for key in required_activity)):
+                consumer_checks_complete = False
+                reasons.append("consumer_diagnostic_missing_stale_or_unhealthy")
+            elif any(_strict_counter(metrics, key) != 0 for key in (
+                    "rejected", "queue_full", "ack_publish_error", "persist_failure_count")):
+                reasons.append("consumer_reported_delivery_failure")
+
+    queue_cumulative_keys = ("live_source_count", "live_application_ack_count",
+        "live_publish_attempt_count", "live_broker_puback_count")
+    consumer_metric_cumulative_keys = ("received", "accepted", "ack_published")
+    consumer_activity_cumulative_keys = ("batches_started", "batches_completed")
+    for before_sample, after_sample in zip(valid_samples, valid_samples[1:]):
+        before_queue = before_sample.get("queue") if isinstance(before_sample.get("queue"), dict) else {}
+        after_queue = after_sample.get("queue") if isinstance(after_sample.get("queue"), dict) else {}
+        if any(_strict_counter(after_queue, key) < _strict_counter(before_queue, key)
+                for key in queue_cumulative_keys
+                if _strict_counter(before_queue, key) is not None
+                    and _strict_counter(after_queue, key) is not None):
+            reasons.append("sqlite_live_flow_counters_not_monotonic")
+        before_consumer = before_sample.get("consumer") if isinstance(before_sample.get("consumer"), dict) else {}
+        after_consumer = after_sample.get("consumer") if isinstance(after_sample.get("consumer"), dict) else {}
+        before_metrics = before_consumer.get("metrics") if isinstance(before_consumer.get("metrics"), dict) else {}
+        after_metrics = after_consumer.get("metrics") if isinstance(after_consumer.get("metrics"), dict) else {}
+        before_activity = before_consumer.get("worker_activity") if isinstance(before_consumer.get("worker_activity"), dict) else {}
+        after_activity = after_consumer.get("worker_activity") if isinstance(after_consumer.get("worker_activity"), dict) else {}
+        metric_reset = any(_strict_counter(after_metrics, key) < _strict_counter(before_metrics, key)
+            for key in consumer_metric_cumulative_keys
+            if _strict_counter(before_metrics, key) is not None
+                and _strict_counter(after_metrics, key) is not None)
+        activity_reset = any(_strict_counter(after_activity, key) < _strict_counter(before_activity, key)
+            for key in consumer_activity_cumulative_keys
+            if _strict_counter(before_activity, key) is not None
+                and _strict_counter(after_activity, key) is not None)
+        if metric_reset or activity_reset:
+            reasons.append("consumer_progress_counters_not_monotonic")
+
+    if not queue_checks_complete:
+        reasons.append("queue_diagnostics_missing")
+    if not sender_checks_complete:
+        reasons.append("sender_diagnostics_missing_or_stale")
+    if not consumer_checks_complete:
+        reasons.append("consumer_diagnostics_missing_or_stale")
+
+    progress_windows = []
+    progress_window_ok = []
+    for left, right in _initial_readiness_window_samples(valid_samples,
+            float(limits["progress_window_seconds"])):
+        before, after = left.get("queue"), right.get("queue")
+        if not isinstance(before, dict) or not isinstance(after, dict):
+            progress_window_ok.append(False)
+            progress_windows.append({"elapsed_seconds": _finite_nonnegative(right.get("elapsed_seconds")),
+                "source_delta": None, "application_ack_delta": None,
+                "publish_attempt_delta": None, "broker_puback_delta": None,
+                "live_backlog_delta": None, "progress": False})
+            continue
+        deltas: dict[str, int | None] = {}
+        for key in ("live_source_count", "live_application_ack_count", "live_publish_attempt_count",
+                    "live_broker_puback_count", "live_inflight_count"):
+            start_count = _strict_counter(before, key)
+            end_count = _strict_counter(after, key)
+            deltas[key] = (end_count - start_count
+                if start_count is not None and end_count is not None
+                    and (key == "live_inflight_count" or end_count >= start_count) else None)
+        source_delta = deltas["live_source_count"]
+        ack_delta = deltas["live_application_ack_count"]
+        publish_delta = deltas["live_publish_attempt_count"]
+        broker_delta = deltas["live_broker_puback_count"]
+        backlog_delta = (deltas["live_inflight_count"]
+            if type(deltas["live_inflight_count"]) is int else None)
+        before_consumer = left.get("consumer") if isinstance(left.get("consumer"), dict) else {}
+        after_consumer = right.get("consumer") if isinstance(right.get("consumer"), dict) else {}
+        before_metrics = before_consumer.get("metrics") if isinstance(before_consumer.get("metrics"), dict) else {}
+        after_metrics = after_consumer.get("metrics") if isinstance(after_consumer.get("metrics"), dict) else {}
+        before_activity = before_consumer.get("worker_activity") if isinstance(before_consumer.get("worker_activity"), dict) else {}
+        after_activity = after_consumer.get("worker_activity") if isinstance(after_consumer.get("worker_activity"), dict) else {}
+        def consumer_delta(before: dict[str, Any], after: dict[str, Any], key: str) -> int | None:
+            start_count = _strict_counter(before, key)
+            end_count = _strict_counter(after, key)
+            return (end_count - start_count if start_count is not None
+                and end_count is not None and end_count >= start_count else None)
+        consumer_received_delta = consumer_delta(before_metrics, after_metrics, "received")
+        consumer_accepted_delta = consumer_delta(before_metrics, after_metrics, "accepted")
+        consumer_ack_published_delta = consumer_delta(before_metrics, after_metrics, "ack_published")
+        consumer_batches_completed_delta = consumer_delta(before_activity, after_activity, "batches_completed")
+        elapsed = float(right.get("elapsed_seconds", 0)) - float(left.get("elapsed_seconds", 0))
+        minimum_source = (limits["minimum_source_messages_per_progress_window"]
+            if elapsed >= limits["progress_window_seconds"] else None)
+        progress = (minimum_source is not None and source_delta is not None and source_delta >= minimum_source
+            and ack_delta is not None and ack_delta > 0
+            and publish_delta is not None and publish_delta > 0
+            and broker_delta is not None and broker_delta > 0
+            and consumer_received_delta is not None and consumer_received_delta > 0
+            and consumer_accepted_delta is not None and consumer_accepted_delta > 0
+            and consumer_ack_published_delta is not None and consumer_ack_published_delta > 0
+            and consumer_batches_completed_delta is not None and consumer_batches_completed_delta > 0
+            and elapsed >= limits["progress_window_seconds"])
+        progress_window_ok.append(progress)
+        progress_windows.append({
+            "start_elapsed_seconds": _finite_nonnegative(left.get("elapsed_seconds")),
+            "end_elapsed_seconds": _finite_nonnegative(right.get("elapsed_seconds")),
+            "source_delta": source_delta,
+            "minimum_source_delta": minimum_source,
+            "application_ack_delta": ack_delta,
+            "publish_attempt_delta": publish_delta,
+            "broker_puback_delta": broker_delta,
+            "consumer_received_delta": consumer_received_delta,
+            "consumer_accepted_delta": consumer_accepted_delta,
+            "consumer_ack_published_delta": consumer_ack_published_delta,
+            "consumer_batches_completed_delta": consumer_batches_completed_delta,
+            "live_backlog_delta": backlog_delta,
+            "progress": progress,
+        })
+    required_successive_windows = limits["required_successive_progress_windows"]
+    if len(progress_windows) < required_successive_windows:
+        reasons.append("successive_progress_windows_unavailable")
+    recent_progress_windows = progress_windows[-required_successive_windows:]
+    if recent_progress_windows and not all(
+            window.get("progress") is True for window in recent_progress_windows):
+        for window in recent_progress_windows:
+            if window.get("progress") is True:
+                continue
+            source_delta = window.get("source_delta")
+            minimum_source = window.get("minimum_source_delta")
+            if source_delta == 0:
+                reasons.append("source_progress_stalled")
+            elif (type(source_delta) is int and type(minimum_source) is int
+                    and source_delta < minimum_source):
+                reasons.append("source_cadence_below_minimum")
+            elif window.get("publish_attempt_delta") == 0:
+                reasons.append("sender_publish_progress_stalled")
+            elif window.get("broker_puback_delta") == 0:
+                reasons.append("broker_puback_progress_stalled")
+            elif window.get("application_ack_delta") == 0:
+                reasons.append("application_ack_progress_stalled")
+            elif (window.get("consumer_received_delta") == 0
+                    or window.get("consumer_accepted_delta") == 0
+                    or window.get("consumer_ack_published_delta") == 0
+                    or window.get("consumer_batches_completed_delta") == 0):
+                reasons.append("consumer_progress_stalled")
+            else:
+                reasons.append("progress_window_incomplete")
+    if progress_window_ok and len(progress_window_ok) >= limits["required_successive_progress_windows"]:
+        if not all(progress_window_ok[-limits["required_successive_progress_windows"]:]):
+            reasons.append("successive_application_ack_progress_not_proven")
+
+    first_queue = queue_samples[0] if queue_samples else {}
+    last_queue = queue_samples[-1] if queue_samples else {}
+    source_first = _strict_counter(first_queue, "live_source_count")
+    source_last = _strict_counter(last_queue, "live_source_count")
+    ack_first = _strict_counter(first_queue, "live_application_ack_count")
+    ack_last = _strict_counter(last_queue, "live_application_ack_count")
+    pending_first = _strict_counter(first_queue, "live_inflight_count")
+    pending_last = _strict_counter(last_queue, "live_inflight_count")
+    elapsed = (float(valid_samples[-1].get("elapsed_seconds", 0))
+        - float(valid_samples[0].get("elapsed_seconds", 0))) if len(valid_samples) >= 2 else 0.0
+    source_delta = source_last - source_first if source_first is not None and source_last is not None and source_last >= source_first else None
+    ack_delta = ack_last - ack_first if ack_first is not None and ack_last is not None and ack_last >= ack_first else None
+    backlog_delta = pending_last - pending_first if pending_first is not None and pending_last is not None else None
+    source_rate = round(source_delta / elapsed, 3) if source_delta is not None and elapsed > 0 else None
+    ack_rate = round(ack_delta / elapsed, 3) if ack_delta is not None and elapsed > 0 else None
+    if backlog_delta is None or (source_delta is not None and ack_delta is not None
+            and backlog_delta != source_delta - ack_delta):
+        reasons.append("sqlite_live_flow_balance_unverified")
+    if backlog_delta is not None and backlog_delta > limits["boundary_batch_allowance"]:
+        reasons.append("growing_live_backlog_exceeds_batch_boundary")
+
+    unique_reasons = list(dict.fromkeys(reasons))
+    passed = (not unique_reasons and initial_witnesses_verified is True
+        and len(progress_window_ok) >= limits["required_successive_progress_windows"]
+        and all(progress_window_ok[-limits["required_successive_progress_windows"]:]))
+    if passed:
+        classification = "bounded_live_progress"
+    elif "queue_diagnostics_missing" in unique_reasons or "consumer_diagnostics_missing_or_stale" in unique_reasons or "sender_diagnostics_missing_or_stale" in unique_reasons:
+        classification = "diagnostics_unavailable_or_stale"
+    elif any("sender" in reason or "broker_puback" in reason for reason in unique_reasons):
+        classification = "sender_stalled"
+    elif any("application_ack" in reason for reason in unique_reasons):
+        classification = "application_ack_stalled"
+    elif any("growing" in reason or "bound" in reason or "latency_objective" in reason for reason in unique_reasons):
+        classification = "live_backlog_out_of_bounds"
+    elif "queue_has_failed_or_deferred_records" in unique_reasons:
+        classification = "queue_has_failed_or_deferred_records"
+    else:
+        classification = "insufficient_evidence"
+    return {
+        "readiness_passed": passed,
+        "timed_out": not passed and elapsed >= max(0.0, timeout_seconds),
+        "classification": classification,
+        "reason_codes": unique_reasons,
+        "initial_witnesses_verified": initial_witnesses_verified is True,
+        "timeout_seconds": round(max(0.0, timeout_seconds), 3),
+        "waited_seconds": round(max(0.0, elapsed), 3),
+        "sample_count": len(valid_samples),
+        "progress_window_count": len(progress_windows),
+        "successive_progress_windows_required": limits["required_successive_progress_windows"],
+        "progress_windows": progress_windows,
+        "source_delta": source_delta,
+        "application_ack_delta": ack_delta,
+        "net_backlog_growth": backlog_delta,
+        "source_rate_per_second": source_rate,
+        "application_ack_rate_per_second": ack_rate,
+        "initial_live_inflight": pending_first,
+        "final_live_inflight": pending_last,
+        "peak_pending": peak_pending,
+        "peak_live_pending": peak_live_pending,
+        "max_live_pending_bound": limits["max_live_pending"],
+        "peak_oldest_live_pending_age_seconds": peak_oldest_live_age,
+        "max_oldest_live_pending_age_seconds": limits["max_oldest_live_pending_age_seconds"],
+        "bounds": limits,
+        "diagnostic_collection_complete": bool(queue_checks_complete and sender_checks_complete
+            and consumer_checks_complete and len(valid_samples) == len(samples)),
+        "sender_observation_count": len(sender_samples),
+        "gateway_process_alive_sample_count": sum(1 for item in valid_samples
+            if item.get("gateway_process_alive") is True),
+        "sender_healthy_sample_count": sum(1 for item in valid_samples
+            if item.get("gateway_process_alive") is True
+            and isinstance(item.get("sender"), dict)
+            and item["sender"].get("healthy") is True
+            and item["sender"].get("network_loop_alive") is True
+            and item["sender"].get("sender_task_alive") is True),
+        "consumer_healthy_sample_count": sum(1 for item in consumer_samples
+            if item.get("enabled") is True and item.get("connected") is True
+                and item.get("workers_alive") == MQTT_CONSUMER_WORKERS),
+        "queue_at_start": _safe_queue_snapshot(first_queue),
+        "queue_at_readiness": _safe_queue_snapshot(last_queue),
+    }
+
+
+def _capture_initial_delivery_readiness(sqlite_path: Path, *, timeout: float,
         initial_source_count: int, initial_application_ack_count: int,
-        gateway_log_path: Path, gateway_log_offset: int,
-        api_client: _ApiClient | None, poll_interval: float = 0.5) -> dict[str, Any]:
-    """Observe, but do not relax, the existing all-categories-empty acceptance predicate."""
+        initial_witnesses_verified: bool,
+        gateway_log_path: Path, gateway_log_offset: int, gateway_process,
+        api_client: _ApiClient | None, poll_interval: float = INITIAL_READINESS_SAMPLE_INTERVAL_SECONDS) -> dict[str, Any]:
+    """Prove bounded, fresh initial delivery progress; do not require an instantaneous zero queue."""
     started = time.monotonic()
     deadline = started + max(0.0, timeout)
     samples: list[dict[str, Any]] = []
-    previous: dict[str, Any] | None = None
     diagnostic_error_classes: list[str] = []
+    bounds = _initial_readiness_bounds()
 
     def safely_collect(callback):
         try:
@@ -1583,142 +2073,212 @@ def _capture_initial_queue_drain(sqlite_path: Path, *, timeout: float,
             return None
 
     def take_sample(sample_stage: str) -> dict[str, Any]:
-        nonlocal previous
         sample_started = time.monotonic()
+        sampled_unix = time.time()
+        process_poll = getattr(gateway_process, "poll", None)
+        process_alive_before = bool(callable(process_poll) and process_poll() is None)
         queue = safely_collect(lambda: sqlite_mqtt_queue_state(sqlite_path, include_audit_counts=True,
             timeout_seconds=min(0.35, max(0.05, poll_interval))))
+        queue_sampled_unix = time.time()
         sender = safely_collect(lambda: _gateway_sender_progress_snapshot(
             gateway_log_path, gateway_log_offset))
-        consumer = safely_collect(lambda: api_client.latest_consumer_diagnostic(sample_started)) \
-            if api_client is not None else None
+        sender_sampled_unix = time.time()
+        process_alive_after = bool(callable(process_poll) and process_poll() is None)
+        process_alive = process_alive_before and process_alive_after
+        if isinstance(sender, dict):
+            sender_stamp = _finite_nonnegative(sender.get("sampled_unix_seconds"))
+            sender["sample_age_seconds"] = (round(max(0.0, sender_sampled_unix - sender_stamp), 3)
+                if sender_stamp is not None and sender_stamp <= sender_sampled_unix + 0.01 else None)
+        consumer_raw = (safely_collect(lambda: api_client.latest_consumer_diagnostic())
+            if api_client is not None else None)
+        consumer = None
+        if isinstance(consumer_raw, dict):
+            metrics = consumer_raw.get("metrics") if isinstance(consumer_raw.get("metrics"), dict) else {}
+            activity = consumer_raw.get("worker_activity") if isinstance(consumer_raw.get("worker_activity"), dict) else {}
+            consumer = {
+                "sample_age_seconds": consumer_raw.get("sample_age_seconds"),
+                "sample_count": consumer_raw.get("sample_count"),
+                "enabled": consumer_raw.get("enabled"),
+                "connected": consumer_raw.get("connected"),
+                "network_loop_alive": consumer_raw.get("network_loop_alive"),
+                "queue_size": consumer_raw.get("queue_size"),
+                "unfinished_tasks": consumer_raw.get("unfinished_tasks"),
+                "worker_count": consumer_raw.get("worker_count"),
+                "workers_alive": consumer_raw.get("workers_alive"),
+                "metrics": {key: metrics.get(key) for key in (
+                    "worker_active", "received", "accepted", "rejected", "queue_full",
+                    "ack_published", "ack_publish_error", "persist_failure_count")},
+                "worker_activity": {key: activity.get(key) for key in (
+                    "active_workers", "batches_started", "batches_completed",
+                    "seconds_since_last_batch_started", "seconds_since_last_batch_completed")},
+                "persistence_timing": consumer_raw.get("persistence_timing"),
+                "persistence_timing_window_batches": consumer_raw.get("persistence_timing_window_batches"),
+            }
         item: dict[str, Any] = {
             "sample_stage": sample_stage,
             "elapsed_seconds": round(max(0.0, sample_started - started), 3),
-            "sampled_unix_seconds": round(time.time(), 3),
+            "sampled_unix_seconds": round(sampled_unix, 3),
+            "sample_completed_unix_seconds": round(time.time(), 3),
+            "queue_sampled_unix_seconds": round(queue_sampled_unix, 3),
+            "sender_sampled_unix_seconds": round(sender_sampled_unix, 3),
             "observation_duration_ms": None,
+            "gateway_process_alive": process_alive,
             "queue": queue,
             "sender": sender,
-            "consumer": None,
-            "source_rate_per_second": None,
-            "application_ack_rate_per_second": None,
+            "consumer": consumer,
         }
-        if consumer is not None:
-            metrics = consumer.get("metrics") if isinstance(consumer.get("metrics"), dict) else {}
-            activity = consumer.get("worker_activity") if isinstance(consumer.get("worker_activity"), dict) else {}
-            item["consumer"] = {
-                "sample_age_seconds": consumer.get("sample_age_seconds"),
-                "sample_count": consumer.get("sample_count"),
-                "enabled": consumer.get("enabled"),
-                "connected": consumer.get("connected"),
-                "network_loop_alive": consumer.get("network_loop_alive"),
-                "queue_size": consumer.get("queue_size"),
-                "unfinished_tasks": consumer.get("unfinished_tasks"),
-                "worker_count": consumer.get("worker_count"),
-                "workers_alive": consumer.get("workers_alive"),
-                "worker_active": metrics.get("worker_active"),
-                "worker_batches_started": metrics.get("worker_batches_started"),
-                "worker_batches_completed": metrics.get("worker_batches_completed"),
-                "persist_batch_count": metrics.get("persist_batch_count"),
-                "persist_message_count": metrics.get("persist_message_count"),
-                "persist_failure_count": metrics.get("persist_failure_count"),
-                "received": metrics.get("received"),
-                "accepted": metrics.get("accepted"),
-                "ack_published": metrics.get("ack_published"),
-                "queue_full": metrics.get("queue_full"),
-                "active_workers": activity.get("active_workers"),
-                "batches_started": activity.get("batches_started"),
-                "batches_completed": activity.get("batches_completed"),
-                "seconds_since_last_batch_started": activity.get("seconds_since_last_batch_started"),
-                "seconds_since_last_batch_completed": activity.get("seconds_since_last_batch_completed"),
-                "persistence_timing": consumer.get("persistence_timing"),
-                "persistence_timing_window_batches": consumer.get("persistence_timing_window_batches"),
-            }
-        if queue is not None and previous is not None:
-            previous_queue = previous.get("queue")
-            elapsed = sample_started - float(previous.get("sampled_monotonic", sample_started))
-            if elapsed > 0 and isinstance(previous_queue, dict):
-                for queue_key, rate_key in (("source_read_count", "source_rate_per_second"),
-                                            ("application_ack_count", "application_ack_rate_per_second")):
-                    current, before = queue.get(queue_key), previous_queue.get(queue_key)
-                    if type(current) is int and type(before) is int and current >= before:
-                        item[rate_key] = round((current - before) / elapsed, 3)
         item["observation_duration_ms"] = round(max(0.0, (time.monotonic() - sample_started) * 1000), 3)
-        item["sampled_monotonic"] = sample_started
         samples.append(item)
         if len(samples) > 48:
             del samples[:len(samples) - 48]
-        previous = item
         return item
 
-    start_sample = take_sample("drain_start")
-    drained = _queue_is_empty(start_sample.get("queue"))
-    timed_out = False
-    while not drained:
+    final_evaluation: dict[str, Any] | None = None
+    while True:
+        item = take_sample("readiness_sample")
+        final_evaluation = _evaluate_initial_delivery_readiness(samples,
+            initial_witnesses_verified=initial_witnesses_verified,
+            timeout_seconds=timeout, bounds=bounds)
+        if final_evaluation.get("readiness_passed") is True:
+            break
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            timeout_sample = take_sample("timeout")
-            drained = _queue_is_empty(timeout_sample.get("queue"))
-            timed_out = not drained
+            final_evaluation["timed_out"] = True
             break
         time.sleep(min(max(0.01, poll_interval), remaining))
-        if time.monotonic() >= deadline:
-            timeout_sample = take_sample("timeout")
-            drained = _queue_is_empty(timeout_sample.get("queue"))
-            timed_out = not drained
-            break
-        sample = take_sample("periodic")
-        drained = _queue_is_empty(sample.get("queue"))
-    if drained and samples:
-        samples[-1]["sample_stage"] = "drain_complete" if len(samples) > 1 else "drain_start"
 
+    if samples:
+        samples[-1]["sample_stage"] = ("readiness_complete"
+            if final_evaluation and final_evaluation.get("readiness_passed") is True else "timeout")
+    paho_summary = safely_collect(lambda: _gateway_paho_failure_summary(
+        gateway_log_path, gateway_log_offset)) if gateway_log_path.is_file() else None
     clean_samples = []
     for sample in samples:
-        sample = dict(sample)
-        sample.pop("sampled_monotonic", None)
-        clean_samples.append(sample)
-    last = clean_samples[-1] if clean_samples else None
-    valid_queue_samples = [item for item in clean_samples if isinstance(item.get("queue"), dict)]
-    duration = (float(clean_samples[-1]["elapsed_seconds"]) if clean_samples else None)
-    classification = _queue_drain_classification(clean_samples, drained)
-    paho_summary = (safely_collect(lambda: _gateway_paho_failure_summary(
-        gateway_log_path, gateway_log_offset)) if gateway_log_path.is_file() else None)
-    failure_consumer = (safely_collect(lambda: api_client.latest_consumer_diagnostic())
-        if timed_out and api_client is not None else None)
-    diagnostic_collection_complete = (bool(clean_samples) and not diagnostic_error_classes
-        and all(isinstance(item.get("queue"), dict)
-            and isinstance(item.get("sender"), dict)
-            and isinstance(item.get("consumer"), dict) for item in clean_samples))
-    evidence: dict[str, Any] = {
-        "drain_timeout_seconds": round(max(0.0, timeout), 3),
+        value = dict(sample)
+        queue = value.get("queue")
+        sender = value.get("sender")
+        consumer = value.get("consumer")
+        value["queue"] = _safe_queue_snapshot(queue)
+        value["sender"] = sender if isinstance(sender, dict) else None
+        value["consumer"] = consumer if isinstance(consumer, dict) else None
+        clean_samples.append(value)
+    final_sample = samples[-1] if samples else None
+    readiness = final_evaluation or _evaluate_initial_delivery_readiness(
+        [], initial_witnesses_verified=initial_witnesses_verified,
+        timeout_seconds=timeout, bounds=bounds)
+    return {
+        **readiness,
         "sampling_interval_seconds": round(max(0.01, poll_interval), 3),
         "initial_source_count": max(0, int(initial_source_count)),
         "initial_application_ack_count": max(0, int(initial_application_ack_count)),
-        "drained": drained,
-        "timed_out": timed_out,
-        "waited_seconds": duration,
-        "sample_count": len(clean_samples),
-        "queue_samples_unavailable": sum(1 for item in clean_samples if item.get("queue") is None),
-        "queue_at_drain_start": (valid_queue_samples[0].get("queue") if valid_queue_samples else None),
-        "queue_at_timeout": (last.get("queue") if timed_out and isinstance(last, dict) else None),
         "samples": clean_samples,
-        "classification": classification,
-        "failure_time_sender_progress": (last.get("sender") if timed_out and isinstance(last, dict) else None),
-        "failure_time_consumer_state": failure_consumer,
-        "failure_time_paho_summary": paho_summary if timed_out else None,
+        "queue_samples_unavailable": sum(1 for item in samples if not isinstance(item.get("queue"), dict)),
+        "failure_time_queue_measurements": (_safe_queue_snapshot(final_sample.get("queue"))
+            if final_sample and isinstance(final_sample.get("queue"), dict) else None),
+        "failure_time_sender_progress": (final_sample.get("sender")
+            if final_sample and isinstance(final_sample.get("sender"), dict) else None),
+        "failure_time_consumer_state": (final_sample.get("consumer")
+            if final_sample and isinstance(final_sample.get("consumer"), dict) else None),
+        "failure_time_paho_summary": paho_summary if readiness.get("readiness_passed") is not True else None,
         "paho_failure_summary": paho_summary,
-        "delay_probe": None,
-        "failure_time_retry_categories": (last.get("queue", {}).get("retry_categories")
-            if timed_out and isinstance(last, dict) and isinstance(last.get("queue"), dict) else None),
-        "source_rate_per_second": classification.get("source_rate_per_second"),
-        "application_ack_rate_per_second": classification.get("application_ack_rate_per_second"),
-        "diagnostic_collection_complete": diagnostic_collection_complete,
         "diagnostic_collection_error_class": diagnostic_error_classes[0]
             if diagnostic_error_classes else None,
+        "diagnostic_collection_complete": (readiness.get("diagnostic_collection_complete") is True
+            and not diagnostic_error_classes),
+        "delay_probe": None,
     }
-    return evidence
+
+
+def _wait_id_cohort_reconciled(sqlite_path: Path, api_client: _ApiClient,
+        message_ids: set[str], *, timeout: float, require_source_read: bool,
+        poll_interval: float = 5.0, transport: str = "mqtt") -> dict[str, Any]:
+    """Reconcile one closed phase cohort while unrelated live source generation continues.
+
+    A point-in-time global zero queue is not a completion watermark while OPC UA polling
+    remains active: it can become zero between polls and says nothing about which cohort
+    reached the database. This gate retains its caller's deadline and requires each target
+    ID to be generated, attempted, application-ACKed, durably acknowledged, persisted once,
+    receipted once, and absent from both outbox and error queue. It reports (but does not
+    mistake for failure) unrelated live work still queued at the observation point.
+    """
+    if not message_ids:
+        raise RuntimeError("mqtt_phase_reconciliation_cohort_empty")
+    started = time.monotonic()
+    deadline = started + max(0.0, timeout)
+    cohort = set(message_ids)
+    fingerprint = _sha256("\n".join(sorted(cohort)))
+    result: dict[str, Any] = {}
+    while True:
+        snapshot = sqlite_mqtt_snapshot(sqlite_path)
+        if snapshot.get("available") is not True:
+            raise RuntimeError("mqtt_phase_reconciliation_sqlite_unavailable")
+        generated_ids = snapshot.get("generated_ids") if isinstance(snapshot.get("generated_ids"), set) else set()
+        source_ids = snapshot.get("source_read_ids") if isinstance(snapshot.get("source_read_ids"), set) else set()
+        attempted_ids = snapshot.get("attempted_ids") if isinstance(snapshot.get("attempted_ids"), set) else set()
+        app_ack_ids = snapshot.get("application_ack_ids") if isinstance(snapshot.get("application_ack_ids"), set) else set()
+        if transport == "http":
+            # HTTP control traffic has its own request/response audit events; MQTT publish and
+            # application-ACK events are intentionally absent from this independent transport.
+            event_rows = snapshot.get("event_rows")
+            if isinstance(event_rows, list):
+                attempted_ids = {row[1] for row in event_rows
+                    if isinstance(row, (tuple, list)) and len(row) >= 2
+                    and row[0] == "http_request_started" and isinstance(row[1], str)}
+                app_ack_ids = {row[1] for row in event_rows
+                    if isinstance(row, (tuple, list)) and len(row) >= 2
+                    and row[0] == "http_response_received" and isinstance(row[1], str)}
+        acknowledged_ids = snapshot.get("acknowledged_ids") if isinstance(snapshot.get("acknowledged_ids"), set) else set()
+        outbound_ids = snapshot.get("outbound_ids") if isinstance(snapshot.get("outbound_ids"), set) else set()
+        error_ids = snapshot.get("error_ids") if isinstance(snapshot.get("error_ids"), set) else set()
+        api_query_performed = cohort <= app_ack_ids
+        telemetry_ids: set[str] = set()
+        receipt_ids: set[str] = set()
+        duplicate_telemetry = duplicate_receipts = 0
+        if api_query_performed:
+            api_evidence = api_client.query_evidence(cohort)
+            telemetry_ids, receipt_ids, duplicate_telemetry, duplicate_receipts = (
+                _api_records_to_sets(cohort, api_evidence))
+        queue = snapshot.get("queue") if isinstance(snapshot.get("queue"), dict) else {}
+        queue_pending = queue.get("pending")
+        result = {
+            "transport": transport,
+            "cohort_id_set_sha256": fingerprint,
+            "cohort_count": len(cohort),
+            "require_source_read": require_source_read,
+            "generated_count": len(cohort & generated_ids),
+            "source_read_count": len(cohort & source_ids),
+            "attempted_count": len(cohort & attempted_ids),
+            "gateway_application_ack_count": len(cohort & app_ack_ids),
+            "gateway_acknowledged_count": len(cohort & acknowledged_ids),
+            "persisted_telemetry_count": len(telemetry_ids),
+            "receipt_count": len(receipt_ids),
+            "duplicate_telemetry_rows": duplicate_telemetry,
+            "duplicate_receipt_rows": duplicate_receipts,
+            "cohort_pending_count": len(cohort & outbound_ids),
+            "cohort_error_count": len(cohort & error_ids),
+            "queue_pending_count": queue_pending if type(queue_pending) is int and queue_pending >= 0 else None,
+            "deadline_seconds": round(max(0.0, timeout), 3),
+            "passed": False,
+        }
+        source_complete = not require_source_read or cohort <= source_ids
+        reconciled = (cohort <= generated_ids and source_complete and cohort <= attempted_ids
+            and cohort <= app_ack_ids and cohort <= acknowledged_ids
+            and telemetry_ids == cohort and receipt_ids == cohort
+            and duplicate_telemetry == 0 and duplicate_receipts == 0
+            and not (cohort & outbound_ids) and not (cohort & error_ids))
+        observed_at = time.monotonic()
+        result["elapsed_seconds"] = round(max(0.0, observed_at - started), 3)
+        if reconciled and observed_at <= deadline:
+            result["passed"] = True
+            return result
+        remaining = deadline - observed_at
+        if remaining <= 0:
+            return result
+        time.sleep(min(max(0.01, poll_interval), remaining))
 
 
 def _wait_queue_empty(sqlite_path: Path, timeout: float) -> bool:
+    """Require every strict queue category to reach zero at a source-stopped checkpoint."""
     return _wait_for(lambda: _queue_is_empty(sqlite_mqtt_queue_state(sqlite_path)),
         timeout, interval=0.5)
 
@@ -1735,12 +2295,69 @@ def _evidence_file(path: Path) -> dict[str, Any] | None:
     return raw if isinstance(raw, dict) else None
 
 
+def _wait_for_forged_ack_probe_evidence(control_dir: Path, expected_fingerprint: str, *,
+                                        timeout: float = FORGED_ACK_PROBE_EVIDENCE_TIMEOUT_SECONDS,
+                                        interval: float = 0.05) -> dict[str, Any]:
+    """Wait for the API worker's publish result, which is written after hold-entered evidence.
+
+    The hold marker intentionally precedes MQTT publication. Observing that marker therefore
+    does not imply that PUBACK evidence is already on disk; poll for the terminal result rather
+    than turning ordinary worker scheduling into an intermittent acceptance failure.
+    """
+    if (not isinstance(expected_fingerprint, str)
+            or re.fullmatch(r"[0-9a-f]{64}", expected_fingerprint) is None
+            or not math.isfinite(timeout) or timeout < 0
+            or not math.isfinite(interval) or interval <= 0):
+        return {"status": "invalid", "broker_puback_observed": None,
+            "failure_reason": None, "publisher_exception_class": None,
+            "waited_seconds": 0.0}
+    started = time.monotonic()
+    deadline = started + timeout
+    success_path = control_dir / "forged-ack-published.json"
+    failure_path = control_dir / "forged-ack-publish-failed.json"
+    while True:
+        failure = _evidence_file(failure_path)
+        if failure is not None:
+            reason = failure.get("failure_reason")
+            exception_class = failure.get("publisher_exception_class")
+            valid_failure = (failure.get("message_id_sha256") == expected_fingerprint
+                and isinstance(reason, str)
+                and reason in {"publisher_returned_false", "publisher_exception"}
+                and (reason != "publisher_exception" or isinstance(exception_class, str)
+                    and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", exception_class)))
+            return {"status": "failed" if valid_failure else "invalid",
+                "broker_puback_observed": False if valid_failure else None,
+                "failure_reason": reason if valid_failure else None,
+                "publisher_exception_class": exception_class if valid_failure
+                    and reason == "publisher_exception" else None,
+                "waited_seconds": round(max(0.0, time.monotonic() - started), 3)}
+        published = _evidence_file(success_path)
+        if published is not None:
+            valid_success = (published.get("message_id_sha256") == expected_fingerprint
+                and published.get("broker_puback_observed") is True)
+            return {"status": "passed" if valid_success else "invalid",
+                "broker_puback_observed": True if valid_success else None,
+                "failure_reason": None, "publisher_exception_class": None,
+                "waited_seconds": round(max(0.0, time.monotonic() - started), 3)}
+        now = time.monotonic()
+        if now >= deadline:
+            return {"status": "timeout", "broker_puback_observed": None,
+                "failure_reason": None, "publisher_exception_class": None,
+                "waited_seconds": round(max(0.0, now - started), 3)}
+        time.sleep(min(interval, max(0.0, deadline - now)))
+
+
 def _initial_drain_delay_probe(control_dir: Path, drain_evidence: dict[str, Any], *,
-                               enabled: bool, requested_delay_ms: int) -> dict[str, Any]:
+                               enabled: bool, requested_delay_ms: int,
+                               requested_delay_count: int = 1) -> dict[str, Any]:
     """Summarize the runner-local persistence delay without exporting its message fingerprint."""
     result: dict[str, Any] = {
         "enabled": enabled,
         "requested_delay_ms": requested_delay_ms if enabled else None,
+        "requested_delay_count": requested_delay_count if enabled else None,
+        "entered_count": None,
+        "applied_count": None,
+        "total_observed_delay_ms": None,
         "fault_entered": None,
         "fault_applied": None,
         "fingerprint_match": None,
@@ -1761,19 +2378,47 @@ def _initial_drain_delay_probe(control_dir: Path, drain_evidence: dict[str, Any]
     applied = _evidence_file(control_dir / "persist-delay-applied.json")
     result["fault_entered"] = isinstance(entered, dict)
     result["fault_applied"] = isinstance(applied, dict)
-    entered_fingerprint = entered.get("message_id_sha256") if isinstance(entered, dict) else None
-    applied_fingerprint = applied.get("message_id_sha256") if isinstance(applied, dict) else None
-    result["fingerprint_match"] = (entered_fingerprint == applied_fingerprint
-        and isinstance(entered_fingerprint, str)
-        and re.fullmatch(r"[0-9a-f]{64}", entered_fingerprint) is not None)
+    def evidence_fingerprints(value):
+        raw = value.get("message_id_sha256s") if isinstance(value, dict) else None
+        if raw is None and isinstance(value, dict):
+            raw = [value.get("message_id_sha256")]
+        if (not isinstance(raw, list) or not raw
+                or any(not isinstance(item, str) or re.fullmatch(r"[0-9a-f]{64}", item) is None
+                    for item in raw)
+                or len(set(raw)) != len(raw)):
+            return None
+        return raw
+
+    entered_fingerprints = evidence_fingerprints(entered)
+    applied_fingerprints = evidence_fingerprints(applied)
+    result["fingerprint_match"] = bool(
+        entered_fingerprints is not None and applied_fingerprints is not None
+        and set(entered_fingerprints) == set(applied_fingerprints)
+        and len(entered_fingerprints) == requested_delay_count)
+    entered_count = entered.get("entered_count", 1) if isinstance(entered, dict) else None
+    applied_count = applied.get("applied_count", 1) if isinstance(applied, dict) else None
+    result["entered_count"] = (entered_count if type(entered_count) is int
+        and 0 <= entered_count <= 8 else None)
+    result["applied_count"] = (applied_count if type(applied_count) is int
+        and 0 <= applied_count <= 8 else None)
+    total_observed = applied.get("total_observed_delay_ms") if isinstance(applied, dict) else None
+    if (isinstance(total_observed, (int, float)) and not isinstance(total_observed, bool)
+            and math.isfinite(float(total_observed)) and total_observed >= 0):
+        result["total_observed_delay_ms"] = round(float(total_observed), 3)
     result["fault_delay_matches"] = bool(
         isinstance(entered, dict) and isinstance(applied, dict)
         and entered.get("requested_delay_ms") == requested_delay_ms
-        and applied.get("requested_delay_ms") == requested_delay_ms)
+        and applied.get("requested_delay_ms") == requested_delay_ms
+        and entered.get("requested_delay_count", 1) == requested_delay_count
+        and applied.get("requested_delay_count", 1) == requested_delay_count
+        and result["entered_count"] == requested_delay_count
+        and result["applied_count"] == requested_delay_count)
     observed = applied.get("observed_delay_ms") if isinstance(applied, dict) else None
     if (isinstance(observed, (int, float)) and not isinstance(observed, bool)
             and math.isfinite(float(observed)) and observed >= 0):
         result["observed_delay_ms"] = round(float(observed), 3)
+        if requested_delay_count == 1 and result["total_observed_delay_ms"] is None:
+            result["total_observed_delay_ms"] = round(float(observed), 3)
     entered_at = entered.get("entered_unix_seconds") if isinstance(entered, dict) else None
     applied_at = applied.get("applied_unix_seconds") if isinstance(applied, dict) else None
     if (isinstance(entered_at, (int, float)) and not isinstance(entered_at, bool)
@@ -1798,7 +2443,8 @@ def _initial_drain_delay_probe(control_dir: Path, drain_evidence: dict[str, Any]
         active_workers = []
         for item in samples:
             consumer = item.get("consumer")
-            worker_active = consumer.get("worker_active") if isinstance(consumer, dict) else None
+            metrics = consumer.get("metrics") if isinstance(consumer, dict) else None
+            worker_active = metrics.get("worker_active") if isinstance(metrics, dict) else None
             if type(worker_active) is int:
                 active_workers.append(worker_active > 0)
         result["active_worker_sample_count"] = sum(active_workers) if active_workers else None
@@ -1821,6 +2467,9 @@ def _initial_drain_delay_probe(control_dir: Path, drain_evidence: dict[str, Any]
         and result["fault_delay_matches"] is True
         and result["observed_delay_ms"] is not None
         and result["observed_delay_ms"] >= requested_delay_ms
+        and result["total_observed_delay_ms"] is not None
+        and result["total_observed_delay_ms"] >= requested_delay_ms * requested_delay_count
+        and requested_delay_count >= 1
         and requested_delay_ms > SAMPLE_INTERVAL_SECONDS * 1000
         and type(result["sample_count_during_delay"]) is int
         and result["sample_count_during_delay"] >= 3
@@ -1832,6 +2481,50 @@ def _initial_drain_delay_probe(control_dir: Path, drain_evidence: dict[str, Any]
         and result["active_worker_sample_count"] >= 1
     )
     return result
+
+
+def _capture_initial_drain_delay_samples(sqlite_path: Path, control_dir: Path,
+        api_client: _ApiClient, *, timeout_seconds: float,
+        poll_interval: float = INITIAL_READINESS_SAMPLE_INTERVAL_SECONDS) -> list[dict[str, Any]]:
+    """Sample only the deliberate persistence-delay interval, separate from readiness gating."""
+    started = time.monotonic()
+    deadline = started + max(0.0, timeout_seconds)
+    samples: list[dict[str, Any]] = []
+    while True:
+        sampled_unix = time.time()
+        try:
+            queue = sqlite_mqtt_queue_state(sqlite_path, include_audit_counts=True,
+                timeout_seconds=min(0.35, max(0.05, poll_interval)))
+        except Exception:
+            queue = None
+        try:
+            raw_consumer = api_client.latest_consumer_diagnostic()
+        except Exception:
+            raw_consumer = None
+        metrics = raw_consumer.get("metrics") if isinstance(raw_consumer, dict) else None
+        samples.append({
+            "elapsed_seconds": round(max(0.0, time.monotonic() - started), 3),
+            "sampled_unix_seconds": round(sampled_unix, 3),
+            "source_read_count": (queue.get("source_read_count")
+                if isinstance(queue, dict) else None),
+            "application_ack_count": (queue.get("application_ack_count")
+                if isinstance(queue, dict) else None),
+            "queue": _safe_queue_snapshot(queue),
+            "consumer": {"metrics": {"worker_active": metrics.get("worker_active")}}
+                if isinstance(metrics, dict) else None,
+        })
+        entered = _evidence_file(control_dir / "persist-delay-entered.json")
+        applied = _evidence_file(control_dir / "persist-delay-applied.json")
+        applied_at = _finite_nonnegative(
+            applied.get("applied_unix_seconds") if isinstance(applied, dict) else None)
+        if (isinstance(entered, dict) and applied_at is not None
+                and sampled_unix >= applied_at + max(0.01, poll_interval)):
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(max(0.01, poll_interval), remaining))
+    return samples
 
 
 def _initial_drain_delay_test_enabled() -> bool:
@@ -2077,7 +2770,10 @@ def _startup_log_diagnostic(log_path: Path) -> dict[str, Any] | None:
         stripped = bounded_line.strip()
         if "Traceback (most recent call last):" in stripped:
             result["traceback_seen"] = True
-        frame = re.search(r"""\bFile\s+['\"]([^'\"]+)['\"],\s+line\s+(\d+),\s+in\s+([A-Za-z_][A-Za-z0-9_]*)""", stripped)
+        if re.search(r"Fatal Python error: Segmentation fault", stripped, re.IGNORECASE):
+            result["traceback_seen"] = True
+            result["exception_class"] = "SegmentationFault"
+        frame = re.search(r"""\bFile\s+['\"]([^'\"]+)['\"],\s+line\s+(\d+),?\s+in\s+([A-Za-z_][A-Za-z0-9_]*)""", stripped)
         if frame and len(result["traceback_frames"]) < 8:
             result["traceback_frames"].append({
                 "function": frame.group(3), "line": int(frame.group(2))})
@@ -2480,6 +3176,12 @@ def _new_report(args) -> dict[str, Any]:
         "scenario_results": _blocked_scenarios("blocked"),
         "final_queue_measurements": {key: None for key in PHASE252_QUEUE_KEYS},
         "initial_witness_evidence": None,
+        "initial_delivery_readiness": None,
+        "forged_ack_probe_diagnostic": None,
+        "phase_cohort_reconciliation": {
+            "historical_backlog": None, "mqtt_comparison": None,
+            "broker_recovery": None, "http_comparison": None,
+        },
         "initial_queue_drain_evidence": None,
         "failure_time_queue_measurements": None,
         "failure_time_sender_health": None,
@@ -2645,7 +3347,7 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
         api_process = _start_api(api_env, api_port, api_log, runner_temp)
         api_client = _ApiClient(base_url, api_evidence_token)
         initial_api_state = api_client.wait_ready(process=api_process)
-        api_client.start_session_monitor(interval_seconds=0.5)
+        api_client.start_session_monitor(interval_seconds=CONSUMER_HEALTH_SAMPLE_INTERVAL_SECONDS)
         preflight_passed = runner_temp / "cloud-preflight-passed"
         preflight_passed.touch(mode=0o600, exist_ok=True)
         preflight_passed.chmod(0o600)
@@ -2725,61 +3427,88 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
                 duplicate_initial_telemetry != 0 or duplicate_initial_receipts != 0):
             raise RuntimeError("mqtt_initial_witness_persistence_incomplete")
 
-        stage = "initial_queue_drain"
-        # The preceding gate proves the exact initial witness IDs were app-ACKed and persisted.
+        stage = "initial_delivery_readiness"
+        # The preceding witness query independently proves every initial ID's signed
+        # application ACK and persisted telemetry/receipt before this live-flow gate starts.
         initial_ack_count = len(initial_live_ids)
+        initial_witnesses_verified = all(initial_witness_evidence.get(key) is True for key in (
+            "all_gateway_application_acked", "all_sqlite_acknowledged",
+            "all_persisted", "all_receipts_present"))
         delay_probe_enabled = _initial_drain_delay_test_enabled()
-        if delay_probe_enabled:
-            _write_fault_plan(control_dir, {
-                "delay_before_persist_next": True,
-                "delay_before_persist_ms": INITIAL_DRAIN_DELAY_TEST_MS,
-            })
-            # Wait for the next genuine Gateway delivery to enter the consumer boundary so
-            # the unchanged 20-second queue gate samples a live delayed SQLite row.
-            _wait_for(lambda: _evidence_file(control_dir / "persist-delay-entered.json") is not None,
-                SAMPLE_INTERVAL_SECONDS * 4 + 1, 0.05)
         try:
-            initial_queue_drain_evidence = _capture_initial_queue_drain(
-                mqtt_sqlite, timeout=20, initial_source_count=len(initial_live_ids),
+            initial_delivery_readiness = _capture_initial_delivery_readiness(
+                mqtt_sqlite, timeout=INITIAL_READINESS_TIMEOUT_SECONDS,
+                initial_source_count=len(initial_live_ids),
                 initial_application_ack_count=initial_ack_count,
+                initial_witnesses_verified=initial_witnesses_verified,
                 gateway_log_path=mqtt_gateway_log, gateway_log_offset=mqtt_gateway_startup_offset,
-                api_client=api_client, poll_interval=0.5)
+                gateway_process=gateway.process,
+                api_client=api_client, poll_interval=INITIAL_READINESS_SAMPLE_INTERVAL_SECONDS)
         except Exception as diagnostic_exc:
-            # Instrumentation is supplementary: fall back to the exact pre-existing predicate
-            # and preserve its original timeout if collection itself raises.
-            gate_passed = _wait_queue_empty(mqtt_sqlite, 20)
-            initial_queue_drain_evidence = {
-                "drain_timeout_seconds": 20.0, "sampling_interval_seconds": 0.5,
-                "initial_source_count": len(initial_live_ids),
-                "initial_application_ack_count": initial_ack_count,
-                "drained": gate_passed, "timed_out": not gate_passed,
-                "waited_seconds": None, "sample_count": 0,
-                "queue_samples_unavailable": None, "queue_at_drain_start": None,
-                "queue_at_timeout": None, "samples": [],
-                "classification": {"classification": "insufficient_evidence"},
+            # Diagnostics are acceptance evidence, not optional decoration. Never fall back
+            # to an instantaneous-zero queue predicate when the evidence path is unavailable.
+            initial_delivery_readiness = {
+                "readiness_passed": False, "timed_out": True,
+                "classification": "diagnostics_unavailable_or_stale",
+                "reason_codes": ["readiness_diagnostics_collection_failed"],
+                "initial_witnesses_verified": initial_witnesses_verified,
+                "timeout_seconds": INITIAL_READINESS_TIMEOUT_SECONDS,
+                "waited_seconds": None, "sample_count": 0, "samples": [],
+                "progress_window_count": 0, "progress_windows": [],
+                "source_delta": None, "application_ack_delta": None,
+                "net_backlog_growth": None, "source_rate_per_second": None,
+                "application_ack_rate_per_second": None,
+                "initial_live_inflight": None, "final_live_inflight": None,
+                "peak_pending": None, "peak_live_pending": None,
+                "max_live_pending_bound": _initial_readiness_bounds()["max_live_pending"],
+                "peak_oldest_live_pending_age_seconds": None,
+                "diagnostic_collection_complete": False,
+                "diagnostic_collection_error_class": type(diagnostic_exc).__name__,
+                "failure_time_queue_measurements": None,
                 "failure_time_sender_progress": None,
                 "failure_time_consumer_state": None,
                 "failure_time_paho_summary": None,
                 "paho_failure_summary": None,
                 "delay_probe": None,
-                "failure_time_retry_categories": None,
-                "source_rate_per_second": None,
-                "application_ack_rate_per_second": None,
-                "diagnostic_collection_complete": False,
-                "diagnostic_collection_error_class": type(diagnostic_exc).__name__,
             }
-        initial_queue_drain_evidence["delay_probe"] = _initial_drain_delay_probe(
-            control_dir, initial_queue_drain_evidence, enabled=delay_probe_enabled,
-            requested_delay_ms=INITIAL_DRAIN_DELAY_TEST_MS)
-        report["initial_queue_drain_evidence"] = initial_queue_drain_evidence
-        if initial_queue_drain_evidence.get("timed_out") is True:
-            report["failure_time_queue_measurements"] = initial_queue_drain_evidence.get("queue_at_timeout")
-            report["failure_time_sender_health"] = initial_queue_drain_evidence.get("failure_time_sender_progress")
-            report["failure_time_consumer_state"] = initial_queue_drain_evidence.get("failure_time_consumer_state")
-            report["failure_time_paho_summary"] = initial_queue_drain_evidence.get("failure_time_paho_summary")
-            report["failure_time_retry_categories"] = initial_queue_drain_evidence.get("failure_time_retry_categories")
-            raise TimeoutError("mqtt_initial_queue_not_empty_before_history")
-        if delay_probe_enabled and initial_queue_drain_evidence["delay_probe"].get("passed") is not True:
+        delay_probe_evidence: dict[str, Any] = {"samples": []}
+        if delay_probe_enabled:
+            # Run the deliberate 4.5-second delay after the readiness window. This keeps
+            # injected fault time out of the independent five-second live-age acceptance
+            # guard while still sampling a real bounded queue during the fault itself.
+            if initial_delivery_readiness.get("readiness_passed") is True:
+                stage = "initial_drain_delay_probe"
+            _write_fault_plan(control_dir, {
+                "delay_before_persist_next": True,
+                "delay_before_persist_ms": INITIAL_DRAIN_DELAY_TEST_MS,
+                "delay_before_persist_count": INITIAL_DRAIN_DELAY_TEST_COUNT,
+            })
+            delay_probe_evidence["samples"] = _capture_initial_drain_delay_samples(
+                mqtt_sqlite, control_dir, api_client,
+                timeout_seconds=INITIAL_DRAIN_DELAY_TEST_MS / 1000
+                    + SAMPLE_INTERVAL_SECONDS * 4 + 1,
+                poll_interval=INITIAL_READINESS_SAMPLE_INTERVAL_SECONDS)
+        initial_delivery_readiness["delay_probe"] = _initial_drain_delay_probe(
+            control_dir, delay_probe_evidence, enabled=delay_probe_enabled,
+            requested_delay_ms=INITIAL_DRAIN_DELAY_TEST_MS,
+            requested_delay_count=INITIAL_DRAIN_DELAY_TEST_COUNT)
+        report["initial_delivery_readiness"] = initial_delivery_readiness
+        if initial_delivery_readiness.get("readiness_passed") is not True:
+            stage = "initial_delivery_readiness"
+            report["failure_time_queue_measurements"] = initial_delivery_readiness.get(
+                "failure_time_queue_measurements")
+            report["failure_time_sender_health"] = initial_delivery_readiness.get(
+                "failure_time_sender_progress")
+            report["failure_time_consumer_state"] = initial_delivery_readiness.get(
+                "failure_time_consumer_state")
+            report["failure_time_paho_summary"] = initial_delivery_readiness.get(
+                "failure_time_paho_summary")
+            failure_queue = report.get("failure_time_queue_measurements")
+            report["failure_time_retry_categories"] = (failure_queue.get("retry_categories")
+                if isinstance(failure_queue, dict) else None)
+            raise TimeoutError("mqtt_initial_delivery_readiness_timeout")
+        if delay_probe_enabled and initial_delivery_readiness["delay_probe"].get("passed") is not True:
+            stage = "initial_drain_delay_probe"
             raise RuntimeError("mqtt_initial_drain_delay_not_observed")
 
         stage = "historical_seed"
@@ -2817,22 +3546,35 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
         hold_record = _evidence_file(hold_path)
         if not isinstance(hold_record, dict) or hold_record.get("message_id_sha256") != _sha256(precommit_id):
             raise RuntimeError("mqtt_precommit_hold_target_mismatch")
-        forged_record = _evidence_file(control_dir / "forged-ack-published.json")
-        if (not isinstance(forged_record, dict)
-                or forged_record.get("message_id_sha256") != _sha256(precommit_id)
-                or forged_record.get("broker_puback_observed") is not True):
+        forged_probe = _wait_for_forged_ack_probe_evidence(
+            control_dir, _sha256(precommit_id))
+        report["forged_ack_probe_diagnostic"] = forged_probe
+        if forged_probe["status"] == "timeout":
+            raise TimeoutError("mqtt_forged_ack_probe_publish_timeout")
+        if forged_probe["status"] == "failed":
+            raise RuntimeError("mqtt_forged_ack_probe_publish_failed")
+        if forged_probe["status"] != "passed":
             raise RuntimeError("mqtt_forged_ack_probe_not_published")
         hold_sqlite = sqlite_mqtt_message_evidence(mqtt_sqlite, precommit_id)
         hold_events = _ordered_mqtt_events(hold_sqlite)
         hold_db = api_client.query_evidence({precommit_id})
         hold_record_db = _api_evidence_record(hold_db, precommit_id)
-        if (not hold_sqlite.get("outbound")
-                or not _ordered_events(hold_events, ("mqtt_publish_started", "mqtt_broker_puback"))
-                or _count_event(hold_events, "mqtt_application_ack_received") != 0
-                or _count_event(hold_events, "valid_ack_received") != 0
-                or _count_event(hold_events, "sqlite_ack_commit_complete") != 0
-                or hold_record_db["telemetry_rows"] != 0 or hold_record_db["receipt_rows"] != 0):
-            raise RuntimeError("mqtt_puback_precedes_database_commit_not_proven")
+        # Keep each sanitized assertion reason distinct: when a pre-commit invariant fails,
+        # an operator can identify the broken edge without access to raw IDs or hosted logs.
+        if not hold_sqlite.get("outbound"):
+            raise RuntimeError("mqtt_precommit_outbox_pending_not_preserved")
+        if not _ordered_events(hold_events, ("mqtt_publish_started", "mqtt_broker_puback")):
+            raise RuntimeError("mqtt_precommit_publish_puback_order_unverified")
+        if _count_event(hold_events, "mqtt_application_ack_received") != 0:
+            raise RuntimeError("mqtt_precommit_application_ack_before_commit")
+        if _count_event(hold_events, "valid_ack_received") != 0:
+            raise RuntimeError("mqtt_precommit_valid_ack_before_commit")
+        if _count_event(hold_events, "sqlite_ack_commit_complete") != 0:
+            raise RuntimeError("mqtt_precommit_sqlite_ack_before_commit")
+        if hold_record_db["telemetry_rows"] != 0:
+            raise RuntimeError("mqtt_precommit_database_recorded_before_release")
+        if hold_record_db["receipt_rows"] != 0:
+            raise RuntimeError("mqtt_precommit_receipt_recorded_before_release")
         time.sleep(0.2)
         still_held = sqlite_mqtt_message_evidence(mqtt_sqlite, precommit_id)
         if not still_held.get("outbound"):
@@ -2923,7 +3665,14 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
         if not during_history:
             raise RuntimeError("mqtt_live_sampling_did_not_overlap_history")
         stage = "historical_backlog_drain"
-        if not _wait_queue_empty(mqtt_sqlite, 180):
+        # Live polling remains active, so reconcile the closed offline-history ID cohort
+        # rather than accepting a transient global zero between OPC UA poll batches.
+        history_reconciliation = _wait_id_cohort_reconciled(
+            mqtt_sqlite, api_client, history_ids,
+            timeout=HISTORICAL_BACKLOG_DRAIN_TIMEOUT_SECONDS,
+            require_source_read=False)
+        report["phase_cohort_reconciliation"]["historical_backlog"] = history_reconciliation
+        if history_reconciliation.get("passed") is not True:
             raise TimeoutError("mqtt_history_backlog_drain_timeout")
         history_drain_finished_mono = time.monotonic()
         # The distinct steady-state comparison is measured only after historical backlog drains.
@@ -2941,7 +3690,17 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
         # Re-read at the end to include samples written after the previous manifest read.
         _all_live_ids, live_rows = _read_manifest(mqtt_manifest)
         mqtt_compare_ids = _source_rows_in_window(live_rows, mqtt_compare_start_utc, mqtt_compare_end_utc)
-        if not mqtt_compare_ids or not _wait_queue_empty(mqtt_sqlite, 180):
+        # Reconcile every exact live source ID sampled in the MQTT comparison window.
+        # The separate 180-second deadline remains unchanged; current-period live work may
+        # still be queued until the later source-stopped strict-empty checkpoint.
+        if not mqtt_compare_ids:
+            raise RuntimeError("mqtt_equivalent_steady_window_source_missing")
+        comparison_reconciliation = _wait_id_cohort_reconciled(
+            mqtt_sqlite, api_client, mqtt_compare_ids,
+            timeout=MQTT_COMPARISON_DRAIN_TIMEOUT_SECONDS,
+            require_source_read=True)
+        report["phase_cohort_reconciliation"]["mqtt_comparison"] = comparison_reconciliation
+        if comparison_reconciliation.get("passed") is not True:
             raise RuntimeError("mqtt_equivalent_steady_window_unreconciled")
 
         # Broker outage is a planned transport failure; live OPC UA sampling continues locally.
@@ -2991,16 +3750,29 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
         outage_elapsed = outage_finished_mono - outage_started_mono
         if not _wait_for(lambda: _gateway_ready(mqtt_gateway_log, restart.startup_offset), 45, 0.25):
             raise TimeoutError("mqtt_broker_restart_reconnect_timeout")
-        if not _wait_queue_empty(mqtt_sqlite, 240):
+        # Reconcile the exact pre-restart/outage live cohort inside the unchanged 240-second
+        # recovery deadline. Source generation is still active, so a point-in-time global zero
+        # is not a reliable boundary; final all-category emptiness remains required after stop.
+        broker_recovery_ids = pending_before_restart | outage_live_ids_before_restart
+        recovery_reconciliation = _wait_id_cohort_reconciled(
+            mqtt_sqlite, api_client, broker_recovery_ids,
+            timeout=BROKER_RECOVERY_BACKLOG_DRAIN_TIMEOUT_SECONDS,
+            require_source_read=True)
+        report["phase_cohort_reconciliation"]["broker_recovery"] = recovery_reconciliation
+        if recovery_reconciliation.get("passed") is not True:
             raise TimeoutError("mqtt_outage_backlog_drain_timeout")
         recovery_drain_finished_mono = time.monotonic()
         recovery_elapsed = recovery_drain_finished_mono - outage_finished_mono
         report["broker_outage_seconds"] = round(outage_elapsed, 3)
         report["broker_restart_reconnected"] = True
+        recovered_snapshot = sqlite_mqtt_snapshot(mqtt_sqlite)
         report["broker_session_loss_recovered"] = (
-            pending_before_restart <= sqlite_mqtt_snapshot(mqtt_sqlite)["acknowledged_ids"])
+            recovered_snapshot.get("available") is True
+            and broker_recovery_ids <= recovered_snapshot.get("application_ack_ids", set())
+            and broker_recovery_ids <= recovered_snapshot.get("acknowledged_ids", set()))
         report["sender_operational_after_recoverable_failure"] = _wait_for(
-            lambda: _gateway_lifecycle_healthy(mqtt_gateway_log, restart.startup_offset), 20, 0.25)
+            lambda: _gateway_lifecycle_healthy(mqtt_gateway_log, restart.startup_offset,
+                process=restart.process), 20, 0.25)
         report["scenario_results"]["broker_120s_recovery"] = {
             "status": "passed" if (report["outage_sampling_continued"]
                 and report["broker_restart_reconnected"] and report["broker_session_loss_recovered"])
@@ -3171,12 +3943,18 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
         http_compare_end_utc = datetime.now(timezone.utc)
         _stop_sampler(sampler_http)
         http_sampler_samples = list(sampler_http.samples) if sampler_http is not None else []
-        if not _wait_queue_empty(http_sqlite, 180):
-            raise TimeoutError("http_control_queue_drain_timeout")
         _all_http_ids, http_rows = _read_manifest(http_manifest)
         http_compare_ids = _source_rows_in_window(http_rows, http_compare_start_utc, http_compare_end_utc)
         if not http_compare_ids:
             raise RuntimeError("http_equivalent_steady_window_source_missing")
+        http_reconciliation = _wait_id_cohort_reconciled(
+            http_sqlite, api_client, http_compare_ids,
+            timeout=HTTP_COMPARISON_DRAIN_TIMEOUT_SECONDS,
+            require_source_read=True, transport="http")
+        report["phase_cohort_reconciliation"]["http_comparison"] = http_reconciliation
+        if http_reconciliation.get("passed") is not True:
+            raise TimeoutError("http_control_queue_drain_timeout")
+        _all_http_ids, http_rows = _read_manifest(http_manifest)
         for message_id in _all_http_ids:
             cleanup_guard.record([{"message_id": message_id}])
         http_stop_result = http_gateway.stop(timeout=55)
@@ -3354,12 +4132,14 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
                 "rss_bytes": _sampler_metric(mqtt_sampler_samples, "rss_bytes",
                     mqtt_compare_started, mqtt_compare_finished),
                 "publish_message_count": len(mqtt_compare_ids),
+                "source_message_count": len(mqtt_compare_ids),
             },
             "http": {
                 "source_to_http_ack_ms": http_source_ack,
                 "cpu_percent": http_cpu,
                 "rss_bytes": http_rss,
                 "http_request_count": http_request_count,
+                "source_message_count": len(http_compare_ids),
             },
         }
         report["equivalent_steady_state_comparison"] = comparison
@@ -3469,34 +4249,34 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
         except BaseException:
             # These are supplementary; never allow them to replace the primary exception.
             pass
-        # Failure-time snapshots are distinct from every later source-stop/final measurement.
-        # Initial-drain nulls are authoritative for that phase; do not replace them with a later
-        # exception-handler sample that could falsely look like evidence from the gate timeout.
-        initial_drain_failure = stage == "initial_queue_drain"
-        if not initial_drain_failure and report.get("failure_time_queue_measurements") is None:
+        # Failure-time snapshots are distinct from later source-stop/final measurements.
+        # Readiness capture samples are authoritative; never relabel a later snapshot as the
+        # evidence that drove the initial gate decision.
+        initial_readiness_failure = stage == "initial_delivery_readiness"
+        if not initial_readiness_failure and report.get("failure_time_queue_measurements") is None:
             try:
                 report["failure_time_queue_measurements"] = sqlite_mqtt_queue_state(
                     mqtt_sqlite, include_audit_counts=True)
             except Exception:
                 pass
-        if not initial_drain_failure and report.get("failure_time_sender_health") is None:
+        if not initial_readiness_failure and report.get("failure_time_sender_health") is None:
             try:
                 report["failure_time_sender_health"] = _gateway_sender_progress_snapshot(
                     mqtt_gateway_log, mqtt_gateway_startup_offset)
             except Exception:
                 pass
-        if not initial_drain_failure and report.get("failure_time_consumer_state") is None and api_client is not None:
+        if not initial_readiness_failure and report.get("failure_time_consumer_state") is None and api_client is not None:
             try:
                 report["failure_time_consumer_state"] = api_client.latest_consumer_diagnostic()
             except Exception:
                 pass
-        if not initial_drain_failure and report.get("failure_time_paho_summary") is None and mqtt_gateway_log.is_file():
+        if not initial_readiness_failure and report.get("failure_time_paho_summary") is None and mqtt_gateway_log.is_file():
             try:
                 report["failure_time_paho_summary"] = _gateway_paho_failure_summary(
                     mqtt_gateway_log, mqtt_gateway_startup_offset)
             except Exception:
                 pass
-        if not initial_drain_failure and report.get("failure_time_retry_categories") is None:
+        if not initial_readiness_failure and report.get("failure_time_retry_categories") is None:
             failure_queue = report.get("failure_time_queue_measurements")
             if isinstance(failure_queue, dict):
                 report["failure_time_retry_categories"] = failure_queue.get("retry_categories")
@@ -3744,28 +4524,28 @@ def write_report(raw: dict[str, Any], path: Path) -> dict[str, Any]:
     path.chmod(0o600)
     markdown = path.with_suffix(".md")
     witness = clean.get("initial_witness_evidence") or {}
-    drain = clean.get("initial_queue_drain_evidence") or {}
-    drain_classification = drain.get("classification") or {}
-    delay_probe = drain.get("delay_probe") or {}
-    drain_samples = drain.get("samples") or []
-    queue_samples = [item.get("queue") for item in drain_samples
+    readiness = clean.get("initial_delivery_readiness") or {}
+    readiness_bounds = readiness.get("bounds") or {}
+    delay_probe = readiness.get("delay_probe") or {}
+    readiness_samples = readiness.get("samples") or []
+    readiness_queues = [item.get("queue") for item in readiness_samples
         if isinstance(item, dict) and isinstance(item.get("queue"), dict)]
-    oldest_ages = [item.get("oldest_pending_age_seconds") for item in queue_samples
-        if isinstance(item.get("oldest_pending_age_seconds"), (int, float))
-        and not isinstance(item.get("oldest_pending_age_seconds"), bool)]
-    peak_pending = max((item.get("pending") for item in queue_samples
+    live_oldest_ages = [item.get("oldest_live_pending_age_seconds") for item in readiness_queues
+        if isinstance(item.get("oldest_live_pending_age_seconds"), (int, float))
+        and not isinstance(item.get("oldest_live_pending_age_seconds"), bool)]
+    readiness_peak_pending = max((item.get("pending") for item in readiness_queues
         if type(item.get("pending")) is int), default=None)
-    peak_oldest_age = max(oldest_ages) if oldest_ages else None
-    drain_senders = [item.get("sender") for item in drain_samples
+    readiness_peak_oldest_age = max(live_oldest_ages) if live_oldest_ages else None
+    readiness_senders = [item.get("sender") for item in readiness_samples
         if isinstance(item, dict) and isinstance(item.get("sender"), dict)]
-    drain_sender = drain_senders[-1] if drain_senders else {}
-    drain_sender_metrics = drain_sender.get("mqtt_transport_metrics") or {}
+    readiness_sender = readiness_senders[-1] if readiness_senders else {}
+    readiness_sender_metrics = readiness_sender.get("mqtt_transport_metrics") or {}
     active_worker_counts = [(item.get("consumer") or {}).get("metrics", {}).get("worker_active")
-        for item in drain_samples if isinstance(item, dict)
+        for item in readiness_samples if isinstance(item, dict)
         and isinstance(item.get("consumer"), dict)]
     active_worker_peak = max((value for value in active_worker_counts if type(value) is int), default=None)
     transaction_maxes = [((item.get("consumer") or {}).get("persistence_timing") or {})
-        .get("db_transaction_ms", {}).get("max") for item in drain_samples
+        .get("db_transaction_ms", {}).get("max") for item in readiness_samples
         if isinstance(item, dict) and isinstance(item.get("consumer"), dict)
         and isinstance(((item.get("consumer") or {}).get("persistence_timing") or {})
             .get("db_transaction_ms"), dict)]
@@ -3785,17 +4565,25 @@ def write_report(raw: dict[str, Any], path: Path) -> dict[str, Any]:
         f"- Independent MQTT source IDs: `{clean.get('independent_source_count')}`",
         f"- SQLite integrity: `{clean.get('sqlite_integrity')}`",
         f"- Real Supabase validation: `{clean.get('real_supabase_validation_status')}`", "",
-        "## Initial witnesses and queue gate",
+        "## Initial witnesses and live-delivery readiness",
         f"- Witness count / Gateway application ACK / persisted telemetry / receipts / outstanding SQLite rows: {witness.get('witness_count')} / {witness.get('gateway_application_ack_count')} / {witness.get('persisted_telemetry_count')} / {witness.get('persisted_receipt_count')} / {witness.get('outbound_pending_count')}",
         f"- Witness ACKed / persisted / receipt-complete / ID-set SHA-256: {witness.get('all_gateway_application_acked')} / {witness.get('all_persisted')} / {witness.get('all_receipts_present')} / {witness.get('witness_id_set_sha256')}",
-        f"- Gate classification / observed classifications / elapsed / samples: {drain_classification.get('classification')} / {json.dumps(drain_classification.get('observed_classifications'))} / {drain.get('waited_seconds')} s / {drain.get('sample_count')}",
-        f"- Gate peak pending / oldest pending age / source rate / application-ACK rate / ACK delta: {peak_pending} / {peak_oldest_age} s / {drain_classification.get('source_rate_per_second')} / {drain_classification.get('application_ack_rate_per_second')} per second / {drain_classification.get('application_ack_delta')}",
-        f"- Drain sender healthy / network loop / sender task / published / broker PUBACK / application ACK: {drain_sender.get('healthy')} / {drain_sender.get('network_loop_alive')} / {drain_sender.get('sender_task_alive')} / {drain_sender_metrics.get('published')} / {drain_sender_metrics.get('broker_puback')} / {drain_sender_metrics.get('application_ack')}",
+        f"- Readiness / classification / elapsed / timeout / samples: {readiness.get('readiness_passed')} / {readiness.get('classification')} / {readiness.get('waited_seconds')} / {readiness.get('timeout_seconds')} s / {readiness.get('sample_count')}",
+        f"- Successive progress windows / required / source delta / application-ACK delta / net unACKed growth: {readiness.get('progress_window_count')} / {readiness.get('successive_progress_windows_required')} / {readiness.get('source_delta')} / {readiness.get('application_ack_delta')} / {readiness.get('net_backlog_growth')}",
+        f"- Readiness sampling / source batch / source poll interval / nominal rate: {readiness.get('sampling_interval_seconds')} s / {readiness_bounds.get('source_messages_per_poll_batch')} / {readiness_bounds.get('source_poll_interval_seconds')} s / {readiness_bounds.get('nominal_source_rate_per_second')} messages/s",
+        f"- Minimum source messages per progress window / Gateway capacity / consumer capacity / ACK-timeout-plus-boundary source bound: {readiness_bounds.get('minimum_source_messages_per_progress_window')} / {readiness_bounds.get('gateway_outstanding_capacity')} / {readiness_bounds.get('consumer_processing_capacity')} / {readiness_bounds.get('ack_timeout_plus_boundary_source_bound')}",
+        f"- Independent oldest-live-age acceptance guard: {readiness_bounds.get('max_oldest_live_pending_age_seconds')} s (not inferred from the ACK timeout or latency percentiles; not a global delivery guarantee)",
+        f"- Gateway / consumer diagnostic stale limits: {readiness_bounds.get('gateway_metric_stale_after_seconds')} / {readiness_bounds.get('consumer_metric_stale_after_seconds')} s",
+        f"- Derived live pending bound / observed peak / operational oldest-age ceiling / oldest live age peak: {readiness.get('max_live_pending_bound')} / {readiness_peak_pending} / {readiness_bounds.get('max_oldest_live_pending_age_seconds')} s / {readiness_peak_oldest_age} s",
+        f"- Source / application-ACK rates per second: {readiness.get('source_rate_per_second')} / {readiness.get('application_ack_rate_per_second')}; failures: {json.dumps(readiness.get('reason_codes'), sort_keys=True)}",
+        f"- Sender observations / Gateway-process-alive samples / process-verified healthy sender samples: {readiness.get('sender_observation_count')} / {readiness.get('gateway_process_alive_sample_count')} / {readiness.get('sender_healthy_sample_count')}",
+        f"- Fresh sender healthy / network loop / task / published / broker PUBACK: {readiness_sender.get('healthy')} / {readiness_sender.get('network_loop_alive')} / {readiness_sender.get('sender_task_alive')} / {readiness_sender_metrics.get('published')} / {readiness_sender_metrics.get('broker_puback')}",
         f"- Consumer peak active workers / database transaction max observed: {active_worker_peak} / {database_transaction_max} ms",
         f"- Controlled delay enabled / passed / requested / observed / samples / active-worker samples: {delay_probe.get('enabled')} / {delay_probe.get('passed')} / {delay_probe.get('requested_delay_ms')} ms / {delay_probe.get('observed_delay_ms')} ms / {delay_probe.get('sample_count_during_delay')} / {delay_probe.get('active_worker_sample_count')}",
         f"- Delay-window peak queue / oldest age / source rate / application-ACK rate: {delay_probe.get('queue_peak_pending_during_delay')} / {delay_probe.get('oldest_pending_age_peak_seconds_during_delay')} s / {delay_probe.get('source_generation_rate_per_second')} / {delay_probe.get('application_ack_rate_per_second')} per second",
-        f"- Initial-drain Paho summary / retry categories: {json.dumps(drain.get('paho_failure_summary'), sort_keys=True)} / {json.dumps(drain.get('failure_time_retry_categories'), sort_keys=True)}",
+        f"- Readiness Paho summary / retry categories: {json.dumps(readiness.get('paho_failure_summary'), sort_keys=True)} / {json.dumps(readiness.get('failure_time_retry_categories'), sort_keys=True)}",
         f"- Failure-time pending / in-flight / application ACK: {failure_queue.get('pending')} / {failure_queue.get('in_flight')} / {((clean.get('failure_time_sender_health') or {}).get('mqtt_transport_metrics') or {}).get('application_ack')}",
+        f"- Closed-cohort reconciliation (IDs exported only as SHA-256/counts): {json.dumps(clean.get('phase_cohort_reconciliation'), sort_keys=True)}",
         "## Queue and sender shutdown phases",
         f"- Queue pending after source stop / after drain / after graceful shutdown: {source_stop_queue.get('pending')} / {drain_end_queue.get('pending')} / {graceful_queue.get('pending')}",
         "", "## Failed acceptance conditions", ""]

@@ -56,6 +56,7 @@ jobs:
       ERPSON_CI_ROLE_SETUP_E2E: '1'
       ERPSON_DISPOSABLE_PG_E2E: '1'
       PHASE252_INITIAL_DRAIN_DELAY_TEST: '1'
+      ERPSON_PHASE252_SUSTAINED_DELAY_TEST: '1'
       ERPSON_CI_ROLE_TEST_URL: postgresql+psycopg://postgres:postgres@localhost:5432/erp_phase252_focused
       ERPSON_MQTT_TEST_ENABLE: '1'
     services:
@@ -108,6 +109,100 @@ jobs:
           source "$RUNNER_TEMP/cloud-mqtt-env.sh"
           pytest -q -s --tb=short \
             tests/integration/test_gateway_cloud_backlog.py::test_phase252_disposable_postgres_mqtt_acceptance
+      - name: Verify sustained MQTT persistence delay over TLS and disposable PostgreSQL
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/cloud-mqtt-env.sh"
+          pytest -q -s --tb=short \
+            tests/integration/test_gateway_cloud_backlog.py::test_phase252_sustained_mqtt_persistence_delay_exposes_backlog_and_preserves_commit_ack_order
+      - name: Publish sanitized Phase 2.5.2 execution evidence
+        if: always()
+        shell: bash
+        run: |
+          python - "$RUNNER_TEMP/phase252-gateway-mqtt/phase252-mqtt-postgres-report.json" \
+            "$RUNNER_TEMP/phase252-sustained-delay.json" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          from pathlib import Path
+          report_path, delay_path, summary_path = map(Path, sys.argv[1:])
+          report = json.loads(report_path.read_text()) if report_path.is_file() else {}
+          readiness = report.get("initial_delivery_readiness")
+          readiness = readiness if isinstance(readiness, dict) else {}
+          queue = report.get("queue_after_graceful_shutdown")
+          delay = json.loads(delay_path.read_text()) if delay_path.is_file() else {}
+          safe = {
+              "tested_commit": report.get("tested_commit"),
+              "status": report.get("status"),
+              "failure_stage": report.get("failure_stage"),
+              "failure_code": report.get("failure_code"),
+              "failed_conditions": report.get("failed_conditions"),
+              "readiness": {key: readiness.get(key) for key in (
+                  "readiness_passed", "timed_out", "classification", "waited_seconds",
+                  "timeout_seconds", "sample_count", "progress_window_count", "source_delta",
+                  "application_ack_delta", "net_backlog_growth", "source_rate_per_second",
+                  "application_ack_rate_per_second", "peak_pending",
+                  "peak_oldest_live_pending_age_seconds", "sender_observation_count",
+                  "gateway_process_alive_sample_count", "sender_healthy_sample_count",
+                  "consumer_healthy_sample_count", "reason_codes", "progress_windows")},
+              "readiness_queue_at_start": readiness.get("queue_at_start"),
+              "readiness_queue_at_end": readiness.get("queue_at_readiness"),
+              "forged_ack_probe": report.get("forged_ack_probe_diagnostic"),
+              "delay_probe": readiness.get("delay_probe"),
+              "final_queue_after_graceful_shutdown": queue,
+              "phase_cohort_reconciliation": report.get("phase_cohort_reconciliation"),
+              "sustained_delay": delay,
+          }
+          text = "# Phase 2.5.2 sanitized CI evidence\n\n```json\n" + \
+              json.dumps(safe, sort_keys=True, separators=(",", ":")) + "\n```\n"
+          summary_path.open("a", encoding="utf-8").write(text)
+          measurements = report.get("measurements")
+          measurements = measurements if isinstance(measurements, dict) else {}
+          def emit_notice(title, value):
+              payload = json.dumps(value, sort_keys=True, separators=(",", ":"))
+              payload = payload.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::notice title={title}::{payload}")
+          emit_notice("Phase 2.5.2 sanitized outcome", {
+              "tested_commit": report.get("tested_commit"),
+              "status": report.get("status"),
+              "failure_stage": report.get("failure_stage"),
+              "failure_code": report.get("failure_code"),
+              "gateway_process_alive_at_failure": report.get("gateway_process_alive_at_failure"),
+              "gateway_process_returncode_at_failure": report.get("gateway_process_returncode_at_failure"),
+              "gateway_failure_diagnostic": report.get("gateway_failure_diagnostic"),
+              "forged_ack_probe": report.get("forged_ack_probe_diagnostic"),
+              "scenario_results": report.get("scenario_results"),
+              "readiness": {key: readiness.get(key) for key in (
+                  "readiness_passed", "timed_out", "classification", "waited_seconds",
+                  "timeout_seconds", "sample_count", "progress_window_count", "source_delta",
+                  "application_ack_delta", "source_rate_per_second",
+                  "application_ack_rate_per_second", "peak_pending",
+                  "peak_oldest_live_pending_age_seconds", "sender_observation_count",
+                  "gateway_process_alive_sample_count", "sender_healthy_sample_count",
+                  "consumer_healthy_sample_count", "reason_codes")},
+          })
+          emit_notice("Phase 2.5.2 sanitized delivery metrics", {
+              "source_ack_measurements": {key: measurements.get(key) for key in (
+                  "source_to_application_ack_ms", "publish_frequency_per_second",
+                  "throughput_messages_per_second", "source_cadence_seconds",
+                  "retry_count", "max_inflight")},
+              "latency_populations_ms": report.get("latency_populations_ms"),
+              "sender_health_evidence": report.get("sender_health_evidence"),
+              "sender_after_source_stop": report.get("sender_after_source_stop"),
+              "sender_after_graceful_shutdown": report.get("sender_after_graceful_shutdown"),
+              "phase_cohort_reconciliation": report.get("phase_cohort_reconciliation"),
+              "equivalent_steady_state_comparison": report.get("equivalent_steady_state_comparison"),
+              "queue_after_source_stop": report.get("queue_after_source_stop"),
+              "queue_after_drain": report.get("queue_after_drain"),
+              "final_queue_after_graceful_shutdown": queue,
+              "connection_budget": report.get("connection_budget"),
+              "cleanup_succeeded": report.get("cleanup_succeeded"),
+          })
+          emit_notice("Phase 2.5.2 sanitized persistence delay", {
+              "initial_drain_delay_probe": readiness.get("delay_probe"),
+              "sustained_delay_test": delay,
+          })
+          PY
       - name: Ensure a bounded sanitized Phase 2.5.2 report exists
         if: always()
         shell: bash
@@ -156,6 +251,7 @@ jobs:
           path: |
             ${{ runner.temp }}/phase252-gateway-mqtt/phase252-mqtt-postgres-report.json
             ${{ runner.temp }}/phase252-gateway-mqtt/phase252-mqtt-postgres-report.md
+            ${{ runner.temp }}/phase252-sustained-delay.json
             ${{ runner.temp }}/phase252-disposable-database-diagnostics.jsonl
           if-no-files-found: warn
           retention-days: 14
