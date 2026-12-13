@@ -134,6 +134,62 @@ def test_source_read_manifest_is_independent_valid_jsonl_before_enqueue(tmp_path
         queue.close()
 
 
+def test_http_pool_sampler_records_a_contended_request_without_payloads(tmp_path):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class SlowHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers.get("content-length", "0"))))
+            time.sleep(0.5)
+            body = json.dumps({"results": [{"message_id": item["message_id"], "accepted": True,
+                "duplicate": False, "status": "inserted"} for item in request["messages"]],
+                "performance": {}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    store = StoreAndForward(str(tmp_path / "pool-contention.sqlite3"), audit_enabled=True)
+    delivery = HttpDelivery(store, f"http://127.0.0.1:{server.server_port}", "test-token",
+        batch_size=1, max_concurrency=2, max_connections=1, keepalive_connections=1,
+        run_id="0123456789ab")
+    try:
+        # Deliberately constrain the private test pool below the Gateway's normal minimum so
+        # one real HTTP request must wait behind another and exercise the sampled queue path.
+        delivery._pool_object()._max_connections = 1
+        for message_id in ("private-pool-one", "private-pool-two"):
+            store.enqueue({"message_id": message_id, "timestamp": datetime.now(timezone.utc).isoformat()})
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(delivery.send_lane_once, "live") for _ in range(2)]
+            assert [future.result(timeout=3) for future in futures] == [1, 1]
+        rows = store.db.execute("SELECT message_id,context_json FROM gateway_audit "
+            "WHERE event='http_request_started'").fetchall()
+        observations = {message_id: json.loads(context_json or "{}") for message_id, context_json in rows}
+        assert len(observations) == 2
+        queued = [item for item in observations.values()
+                  if item.get("pool_wait_observation") in {
+                      "queued_then_assigned", "queued_assignment_not_sampled"}]
+        assert queued, observations
+        assert max(item.get("pool_wait_upper_bound_ms") or 0 for item in queued) > 100
+        encoded_contexts = json.dumps(list(observations.values()))
+        assert "private-pool-one" not in encoded_contexts
+        assert "private-pool-two" not in encoded_contexts
+    finally:
+        delivery.close()
+        store.close()
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=1)
+
+
 def test_live_ack_turn_waits_for_older_claim_ticket():
     delivery = object.__new__(HttpDelivery)
     delivery._live_ack_condition = threading.Condition()

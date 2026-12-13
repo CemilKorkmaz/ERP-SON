@@ -30,6 +30,51 @@ def test_ack_drop_is_targeted_one_shot_and_records_only_a_fingerprint(tmp_path):
     assert tmp_path.joinpath("application-ack-drop.claimed").exists()
 
 
+def test_sustained_persistence_delay_targets_a_bounded_set_of_distinct_ids(tmp_path):
+    delay_ms = 40
+    delay_count = 3
+    target_ids = [f"delayed-message-{index}" for index in range(delay_count)]
+    other_id = "not-delayed-message"
+    tmp_path.joinpath("fault-plan.json").write_text(json.dumps({
+        "delay_before_persist_next": True,
+        "delay_before_persist_ms": delay_ms,
+        "delay_before_persist_count": delay_count,
+    }))
+    faults = MqttTestFaults(tmp_path)
+
+    durations = []
+    for message_id in target_ids + [other_id, target_ids[0]]:
+        started = time.monotonic()
+        faults.before_persist(message_id, "batch-id-used-only-by-test")
+        durations.append(time.monotonic() - started)
+
+    entered = json.loads((tmp_path / "persist-delay-entered.json").read_text())
+    applied = json.loads((tmp_path / "persist-delay-applied.json").read_text())
+    target = json.loads((tmp_path / "persist-delay-target.json").read_text())
+    assert entered["entered_count"] == applied["applied_count"] == delay_count
+    assert entered["requested_delay_count"] == applied["requested_delay_count"] == delay_count
+    assert applied["total_observed_delay_ms"] >= delay_count * (delay_ms - 5)
+    assert applied["observed_delay_ms"] >= delay_ms - 5
+    assert len(target["message_id_sha256s"]) == delay_count
+    assert set(target["message_id_sha256s"]) == {
+        hashlib.sha256(message_id.encode()).hexdigest() for message_id in target_ids}
+    assert all(duration >= (delay_ms - 5) / 1000 for duration in durations[:delay_count])
+    all_evidence = json.dumps({"entered": entered, "applied": applied, "target": target})
+    assert all(message_id not in all_evidence for message_id in target_ids + [other_id])
+
+
+@pytest.mark.parametrize("invalid_count", [0, -1, 9, True, "3"])
+def test_sustained_delay_count_is_fail_closed_and_bounded(tmp_path, invalid_count):
+    tmp_path.joinpath("fault-plan.json").write_text(json.dumps({
+        "delay_before_persist_next": True,
+        "delay_before_persist_ms": 10,
+        "delay_before_persist_count": invalid_count,
+    }))
+    faults = MqttTestFaults(tmp_path)
+    faults.before_persist("bounded-delay-invalid-count", "batch")
+    assert not (tmp_path / "persist-delay-entered.json").exists()
+
+
 def test_precommit_hold_covers_same_id_redeliveries_until_runner_release(tmp_path):
     target = "held-message-id"
     fingerprint = hashlib.sha256(target.encode()).hexdigest()
@@ -110,6 +155,45 @@ def test_precommit_hold_can_target_next_real_delivery_and_publish_a_forged_ack(t
     (tmp_path / "release-persist-hold").touch(mode=0o600)
     worker.join(timeout=3)
     assert done.is_set()
+
+
+def test_forged_ack_publisher_failure_is_recorded_without_exception_text_or_ids(tmp_path):
+    tmp_path.joinpath("fault-plan.json").write_text(json.dumps({
+        "hold_before_persist_next": True,
+        "publish_forged_ack_for_hold": True,
+    }))
+    faults = MqttTestFaults(tmp_path)
+
+    def fail_publish(_message_id, _batch_id):
+        raise RuntimeError("private message id and payload")
+
+    faults.set_forged_ack_publisher(fail_publish)
+    with pytest.raises(RuntimeError, match="forged ACK probe could not be published"):
+        faults.before_persist("private-message-id", "private-batch-id")
+
+    failure = json.loads(tmp_path.joinpath("forged-ack-publish-failed.json").read_text())
+    assert failure["failure_reason"] == "publisher_exception"
+    assert failure["publisher_exception_class"] == "RuntimeError"
+    rendered = json.dumps(failure)
+    assert "private-message-id" not in rendered
+    assert "private-batch-id" not in rendered
+    assert "private message id and payload" not in rendered
+
+
+def test_forged_ack_publisher_false_result_has_explicit_failure_reason(tmp_path):
+    tmp_path.joinpath("fault-plan.json").write_text(json.dumps({
+        "hold_before_persist_next": True,
+        "publish_forged_ack_for_hold": True,
+    }))
+    faults = MqttTestFaults(tmp_path)
+    faults.set_forged_ack_publisher(lambda _message_id, _batch_id: False)
+
+    with pytest.raises(RuntimeError, match="forged ACK probe could not be published"):
+        faults.before_persist("private-message-id", "private-batch-id")
+
+    failure = json.loads(tmp_path.joinpath("forged-ack-publish-failed.json").read_text())
+    assert failure["failure_reason"] == "publisher_returned_false"
+    assert "publisher_exception_class" not in failure
 
 
 def test_fault_injection_is_opt_in_and_refuses_non_cloud_test_or_out_of_runner_paths(monkeypatch, tmp_path):

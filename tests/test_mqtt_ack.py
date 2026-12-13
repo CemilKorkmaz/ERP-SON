@@ -33,6 +33,11 @@ def make_delivery():
     batch_id = str(uuid4())
     delivery._condition = threading.Condition()
     delivery._active = {message_id: {"batch_id": batch_id, "ack": None, "worker_id": "owner-1"}}
+    delivery.metrics = {key: 0 for key in (
+        "application_ack_callback_received", "application_ack_callback_valid",
+        "application_ack_callback_unmatched", "application_ack_callback_batch_mismatch",
+        "application_ack_callback_invalid", "application_ack_callback_late",
+        "application_ack_callback_duplicate")}
     return delivery, message_id, batch_id
 
 

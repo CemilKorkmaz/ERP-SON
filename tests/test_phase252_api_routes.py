@@ -57,6 +57,12 @@ def test_mqtt_health_route_is_cloud_test_only_and_reports_bounded_consumer(monke
         _subscribe_reason_codes=(0,),
         persist_batch=main.persist_batch_sync,
         diagnostic_snapshot=lambda: {
+            "sampled_unix_seconds": 1_800_000_000.0,
+            "synthetic_ack_stage_trace": {"enabled": True, "message_limit": 128,
+                "event_limit_per_message": 12, "captured_message_count": 1,
+                "records": [{"message_id_sha256": "a" * 64, "events": [
+                    {"event": "consumer_ack_publish_returned", "monotonic_ns": 1,
+                        "sampled_unix_seconds": 1_800_000_000.0, "paho_return_code": 0}]}]},
             "metrics": {"received": 4, "accepted": 3, "worker_count": 2,
                 "worker_active": 0, "worker_batches_started": 0,
                 "worker_batches_completed": 0, "persist_batch_count": 0,
@@ -84,6 +90,9 @@ def test_mqtt_health_route_is_cloud_test_only_and_reports_bounded_consumer(monke
     assert evidence["network_loop_alive"] is True
     assert evidence["shared_api_mqtt_engine"] is True
     assert evidence["current_runtime_role_sessions"] == 2
+    assert evidence["sampled_unix_seconds"] == 1_800_000_000.0
+    assert evidence["synthetic_ack_stage_trace"]["captured_message_count"] == 1
+    assert evidence["synthetic_ack_stage_trace"]["records"][0]["message_id_sha256"] == "a" * 64
     assert evidence["pool_size"] == main.POOL_SIZE
     assert evidence["max_overflow"] == main.MAX_OVERFLOW
     assert evidence["metrics"] == {"received": 4, "accepted": 3, "worker_count": 2,

@@ -17,6 +17,10 @@ import subprocess
 import sys
 import time
 import math
+try:
+    import resource as _resource
+except ImportError:  # pragma: no cover - the acceptance runner is Linux, keep local use portable.
+    _resource = None
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -36,6 +40,60 @@ def free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def _runner_resource_sample(gateway_pid: int | None = None) -> dict:
+    """Return a sanitized monotonic sample of runner/Gateway scheduling pressure."""
+    sample = {"monotonic_ns": time.monotonic_ns(), "cpu_count": os.cpu_count(),
+        "load_average_1m": None, "load_average_5m": None, "load_average_15m": None,
+        "test_runner_cpu_user_seconds": None, "test_runner_cpu_system_seconds": None,
+        "test_runner_context_switches": None, "gateway_cpu_seconds": None,
+        "gateway_rss_mb": None, "gateway_threads": None,
+        "gateway_context_switches": None, "cgroup_cpu_nr_throttled": None,
+        "cgroup_cpu_throttled_usec": None}
+    try:
+        loads = os.getloadavg()
+        sample.update({"load_average_1m": round(float(loads[0]), 3),
+            "load_average_5m": round(float(loads[1]), 3), "load_average_15m": round(float(loads[2]), 3)})
+    except (AttributeError, OSError):
+        pass
+    if _resource is not None:
+        try:
+            usage = _resource.getrusage(_resource.RUSAGE_SELF)
+            sample.update({"test_runner_cpu_user_seconds": round(float(usage.ru_utime), 3),
+                "test_runner_cpu_system_seconds": round(float(usage.ru_stime), 3),
+                "test_runner_context_switches": int(usage.ru_nvcsw + usage.ru_nivcsw)})
+        except (OSError, ValueError):
+            pass
+    if gateway_pid is not None:
+        try:
+            stat_text = Path(f"/proc/{int(gateway_pid)}/stat").read_text(encoding="ascii")
+            fields = stat_text[stat_text.rfind(")") + 2:].split()
+            ticks = os.sysconf("SC_CLK_TCK")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            sample["gateway_cpu_seconds"] = round((int(fields[11]) + int(fields[12])) / ticks, 3)
+            sample["gateway_threads"] = int(fields[17])
+            sample["gateway_rss_mb"] = round(int(fields[21]) * page_size / (1024 * 1024), 2)
+            status = Path(f"/proc/{int(gateway_pid)}/status").read_text(encoding="ascii")
+            switches = {}
+            for line in status.splitlines():
+                if line.startswith(("voluntary_ctxt_switches:", "nonvoluntary_ctxt_switches:")):
+                    key, value = line.split(":", 1)
+                    switches[key] = int(value.strip())
+            if len(switches) == 2:
+                sample["gateway_context_switches"] = sum(switches.values())
+        except (OSError, ValueError, IndexError):
+            pass
+    try:
+        cpu_stat = Path("/sys/fs/cgroup/cpu.stat").read_text(encoding="ascii")
+        values = dict(line.split() for line in cpu_stat.splitlines() if len(line.split()) == 2)
+        if "nr_throttled" in values:
+            sample["cgroup_cpu_nr_throttled"] = int(values["nr_throttled"])
+        if "throttled_usec" in values:
+            sample["cgroup_cpu_throttled_usec"] = int(values["throttled_usec"])
+    except (OSError, ValueError):
+        pass
+    return sample
 
 
 def write_private_json(path: Path, data: object) -> None:
@@ -126,11 +184,18 @@ def queue_snapshot(sqlite_path: Path, historical_ids: set[str] | None = None) ->
             in_flight_batches = int(connection.execute(
                 "SELECT count(DISTINCT lease_owner) FROM outbound WHERE lease_until>? AND lease_owner IS NOT NULL",
                 (time.time(),)).fetchone()[0])
-            audit_rows = connection.execute("SELECT event,message_id,recorded_at,monotonic_ns,duration_ms,remote_utc FROM gateway_audit ORDER BY event_id").fetchall()
+            audit_rows = connection.execute("""SELECT event,message_id,recorded_at,monotonic_ns,duration_ms,
+                remote_utc,batch_fingerprint,lane,context_json FROM gateway_audit ORDER BY event_id""").fetchall()
             audit = [row[:3] for row in audit_rows]
-            timing_audit = [{"event": row[0], "message_id": row[1], "recorded_at": row[2],
-                             "monotonic_ns": row[3], "duration_ms": row[4], "remote_utc": row[5]}
-                            for row in audit_rows]
+            timing_audit = []
+            for row in audit_rows:
+                try:
+                    context = json.loads(row[8]) if row[8] else {}
+                except (TypeError, ValueError):
+                    context = {}
+                timing_audit.append({"event": row[0], "message_id": row[1], "recorded_at": row[2],
+                    "monotonic_ns": row[3], "duration_ms": row[4], "remote_utc": row[5],
+                    "batch_fingerprint": row[6], "lane": row[7], "context": context})
             outbound_ids = {row[0] for row in connection.execute("SELECT message_id FROM outbound")}
             error_ids = {row[0] for row in connection.execute("SELECT message_id FROM error_queue")}
         finally:
@@ -418,6 +483,7 @@ async def run_gateway_backlog(*, sqlite_path: Path, manifest_path: Path, config_
     first_live_generated_epoch = None
     outcome = "not_started"
     monitor = []
+    runner_resource_samples = []
     final = {}
     try:
         process = subprocess.Popen([sys.executable, str(ROOT / "gateway/core.py"),
@@ -430,6 +496,8 @@ async def run_gateway_backlog(*, sqlite_path: Path, manifest_path: Path, config_
                 outcome = "gateway_exited_before_stop"
                 break
             snapshot = queue_snapshot(sqlite_path, history_ids)
+            if len(runner_resource_samples) < 1024:
+                runner_resource_samples.append(_runner_resource_sample(process.pid))
             elapsed = time.monotonic() - started
             live_generated_times = [float(recorded_at) for event, message_id, recorded_at in snapshot["audit"]
                                     if event == "generated" and message_id not in history_ids]
@@ -483,7 +551,8 @@ async def run_gateway_backlog(*, sqlite_path: Path, manifest_path: Path, config_
     return {"outcome": outcome, "process_exit_code": process.returncode if process else None,
             "gateway_started": process is not None, "active_elapsed_seconds": round(time.monotonic() - started, 3),
             "live_generation_window_seconds": round(final_window, 3),
-            "monitor": monitor, "sqlite": final, "shutdown": status,
+            "monitor": monitor, "runner_resource_samples": runner_resource_samples,
+            "sqlite": final, "shutdown": status,
             "live_origin_peak_pending_count": max((sample["live_origin_pending"] for sample in monitor), default=0),
             "live_origin_oldest_pending_age_seconds_max": max(
                 (sample["oldest_live_origin_pending_age_seconds"] or 0 for sample in monitor), default=0),
