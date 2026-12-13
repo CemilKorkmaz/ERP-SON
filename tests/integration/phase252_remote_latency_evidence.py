@@ -60,7 +60,8 @@ def _safe_timing(value: Any) -> dict[str, Any] | None:
         return None
     result: dict[str, Any] = {}
     for name in ("batch_wall_ms", "db_transaction_ms", "transaction_execution_ms",
-                 "commit_ms", "pool_acquisition_ms"):
+                 "commit_ms", "pool_acquisition_ms", "advisory_lock_wait_ms",
+                 "snapshot_lock_wait_ms"):
         raw = value.get(name)
         if not isinstance(raw, dict):
             continue
@@ -362,82 +363,144 @@ def _stage_metrics(records: list[dict[str, Any]],
 
 
 def _batch_scheduling_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
-    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    """Correlate every batch attempt without treating a per-call lease owner as a worker ID."""
+    grouped: dict[tuple[str, str, str, int], dict[str, Any]] = {}
+    attempts_by_id: dict[str, list[tuple[int, tuple[str, str, str, int]]]] = {}
     for record in records:
+        fingerprint = record.get("message_id_sha256")
         events = record.get("events") if isinstance(record.get("events"), list) else []
-        claim = next((item for item in events if isinstance(item, dict)
-            and item.get("event") == "claim_commit_complete"), None)
-        if not isinstance(claim, dict):
-            continue
-        batch_fp = claim.get("batch_fingerprint")
-        context = claim.get("context") if isinstance(claim.get("context"), dict) else {}
-        worker_fp = context.get("worker_fingerprint")
-        lane = claim.get("lane") or record.get("lane")
-        if (not isinstance(batch_fp, str) or not isinstance(worker_fp, str)
-                or lane not in {"live", "history"}):
-            continue
-        key = (worker_fp, batch_fp)
-        group = grouped.setdefault(key, {"worker_fingerprint": worker_fp,
-            "batch_fingerprint": batch_fp, "lane": lane, "message_count": 0,
-            "durable_ns": [], "claim_ns": [], "publish_ns": [], "ack_ns": [],
-            "batch_size": context.get("batch_size") if type(context.get("batch_size")) is int else None})
-        group["message_count"] += 1
-        for event_name, name in (("durable_enqueue_commit", "durable_ns"),
-                ("claim_commit_complete", "claim_ns"), ("mqtt_publish_started", "publish_ns"),
-                ("mqtt_application_ack_received", "ack_ns")):
-            group[name].extend(_event_times(events, event_name))
+        durable_ns = min(_event_times(events, "durable_enqueue_commit"), default=None)
+        attempts_by_batch: dict[str, list[tuple[int, tuple[str, str, str, int]]]] = {}
+        for event in events:
+            if not isinstance(event, dict) or event.get("event") != "claim_commit_complete":
+                continue
+            batch_fp = event.get("batch_fingerprint")
+            context = event.get("context") if isinstance(event.get("context"), dict) else {}
+            worker_fp = context.get("worker_fingerprint")
+            lane = event.get("lane") or record.get("lane")
+            claim_ns = event.get("monotonic_ns")
+            if (not isinstance(fingerprint, str) or not isinstance(batch_fp, str)
+                    or not isinstance(worker_fp, str) or lane not in {"live", "history"}
+                    or type(claim_ns) is not int):
+                continue
+            key = (batch_fp, worker_fp, lane, claim_ns)
+            attempts_by_batch.setdefault(batch_fp, []).append((claim_ns, key))
+            group = grouped.setdefault(key, {"worker_fingerprint": worker_fp,
+                "batch_fingerprint": batch_fp, "lane": lane, "messages": {},
+                "batch_size": context.get("batch_size")
+                    if type(context.get("batch_size")) is int else None})
+            message = group["messages"].setdefault(fingerprint, {
+                "durable_ns": durable_ns, "claim_ns": claim_ns,
+                "publish_ns": None, "application_ack_ns": None})
+            if type(message.get("claim_ns")) is not int or claim_ns < message["claim_ns"]:
+                message["claim_ns"] = claim_ns
+            attempts_by_id.setdefault(fingerprint, []).append((claim_ns, key))
+
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            batch_fp = event.get("batch_fingerprint")
+            stamp = event.get("monotonic_ns")
+            if not isinstance(batch_fp, str) or type(stamp) is not int:
+                continue
+            candidates = [item for item in attempts_by_batch.get(batch_fp, [])
+                if item[0] <= stamp]
+            if not candidates:
+                continue
+            key = max(candidates, key=lambda item: item[0])[1]
+            group = grouped[key]
+            message = group["messages"].get(fingerprint)
+            if message is None:
+                continue
+            if event.get("event") == "mqtt_publish_started":
+                if type(message.get("publish_ns")) is not int or stamp < message["publish_ns"]:
+                    message["publish_ns"] = stamp
+            elif event.get("event") == "mqtt_application_ack_received":
+                if (type(message.get("application_ack_ns")) is not int
+                        or stamp < message["application_ack_ns"]):
+                    message["application_ack_ns"] = stamp
+
+    first_attempt_by_id = {}
+    for fingerprint, attempts in attempts_by_id.items():
+        if attempts:
+            first_attempt_by_id[fingerprint] = min(attempts, key=lambda item: item[0])[1]
+
     batches = []
-    for group in grouped.values():
-        if not group["claim_ns"]:
+    for key, group in grouped.items():
+        messages = group["messages"]
+        claims = [item["claim_ns"] for item in messages.values()
+            if type(item.get("claim_ns")) is int]
+        if not claims:
             continue
-        batches.append({**group,
-            "first_durable_ns": min(group["durable_ns"]) if group["durable_ns"] else None,
-            "first_claim_ns": min(group["claim_ns"]),
-            "first_publish_ns": min(group["publish_ns"]) if group["publish_ns"] else None,
-            "slowest_application_ack_ns": max(group["ack_ns"]) if group["ack_ns"] else None})
-    live_batches = [batch for batch in batches if batch["lane"] == "live"]
-    by_worker: dict[str, list[dict[str, Any]]] = {}
-    for batch in live_batches:
-        by_worker.setdefault(batch["worker_fingerprint"], []).append(batch)
+        acknowledged = [item["application_ack_ns"] for item in messages.values()
+            if type(item.get("application_ack_ns")) is int]
+        first_attempt_messages = [item for fingerprint, item in messages.items()
+            if first_attempt_by_id.get(fingerprint) == key]
+        batches.append({"worker_fingerprint": group["worker_fingerprint"],
+            "batch_fingerprint": group["batch_fingerprint"], "lane": group["lane"],
+            "observed_message_count": len(messages), "batch_size": group["batch_size"],
+            "first_attempt_message_count": len(first_attempt_messages),
+            "acknowledged_message_count": len(acknowledged),
+            "missing_correlated_ack_message_count": max(0, len(messages) - len(acknowledged)),
+            "first_durable_ns": min((item["durable_ns"] for item in first_attempt_messages
+                if type(item.get("durable_ns")) is int), default=None),
+            "first_claim_ns": min(claims),
+            "first_publish_ns": min((item["publish_ns"] for item in messages.values()
+                if type(item.get("publish_ns")) is int), default=None),
+            "slowest_application_ack_ns": max(acknowledged, default=None),
+            "first_attempt_durable_ns": [item["durable_ns"] for item in first_attempt_messages
+                if type(item.get("durable_ns")) is int]})
+    live_batches = sorted((batch for batch in batches if batch["lane"] == "live"),
+        key=lambda item: item["first_claim_ns"])
     comparisons = []
     overlap_ms = []
     post_ack_claim_ms = []
     delayed_message_count = 0
-    adjacent_pair_count = 0
-    for worker, worker_batches in by_worker.items():
-        worker_batches.sort(key=lambda item: item["first_claim_ns"])
-        for earlier, later in zip(worker_batches, worker_batches[1:]):
-            if earlier["slowest_application_ack_ns"] is None or later["first_durable_ns"] is None:
-                continue
-            adjacent_pair_count += 1
-            slowest_ack = earlier["slowest_application_ack_ns"]
-            eligible_ns = later["first_durable_ns"]
-            claim_ns = later["first_claim_ns"]
-            eligible_before_ack = eligible_ns < slowest_ack
-            claim_after_ack = claim_ns >= slowest_ack
-            if eligible_before_ack and claim_after_ack:
-                delayed_message_count += later["message_count"]
-                overlap_ms.append((slowest_ack - eligible_ns) / 1_000_000)
-                post_ack_claim_ms.append(max(0.0, (claim_ns - slowest_ack) / 1_000_000))
-                comparisons.append({"worker_fingerprint": worker,
-                    "earlier_batch_fingerprint": earlier["batch_fingerprint"],
-                    "later_batch_fingerprint": later["batch_fingerprint"],
-                    "later_batch_message_count": later["message_count"],
-                    "later_batch_durable_enqueue_before_prior_slowest_ack": True,
-                    "later_batch_claim_at_or_after_prior_slowest_ack": True,
-                    "overlap_before_prior_slowest_ack_ms": round((slowest_ack - eligible_ns) / 1_000_000, 3),
-                    "claim_after_prior_slowest_ack_ms": round(max(0.0,
-                        (claim_ns - slowest_ack) / 1_000_000), 3)})
-    return {"available": bool(batches), "eligibility_basis": "durable_enqueue_commit; new live rows are immediately claimable",
+    same_owner_adjacent_pair_count = 0
+    for earlier, later in zip(live_batches, live_batches[1:]):
+        if earlier["worker_fingerprint"] == later["worker_fingerprint"]:
+            same_owner_adjacent_pair_count += 1
+        slowest_ack = earlier["slowest_application_ack_ns"]
+        claim_ns = later["first_claim_ns"]
+        if type(slowest_ack) is not int or type(claim_ns) is not int:
+            continue
+        fresh_durable = later["first_attempt_durable_ns"]
+        durable_before_ack = [stamp for stamp in fresh_durable
+            if type(stamp) is int and stamp < slowest_ack]
+        if durable_before_ack and claim_ns >= slowest_ack:
+            delayed_message_count += len(durable_before_ack)
+            overlap_values = [(slowest_ack - stamp) / 1_000_000 for stamp in durable_before_ack]
+            overlap_ms.extend(overlap_values)
+            post_ack = max(0.0, (claim_ns - slowest_ack) / 1_000_000)
+            post_ack_claim_ms.append(post_ack)
+            comparisons.append({"earlier_batch_fingerprint": earlier["batch_fingerprint"],
+                "earlier_worker_fingerprint": earlier["worker_fingerprint"],
+                "earlier_observed_message_count": earlier["observed_message_count"],
+                "earlier_batch_size": earlier["batch_size"],
+                "earlier_correlated_ack_count": earlier["acknowledged_message_count"],
+                "earlier_missing_correlated_ack_count": earlier["missing_correlated_ack_message_count"],
+                "later_batch_fingerprint": later["batch_fingerprint"],
+                "later_worker_fingerprint": later["worker_fingerprint"],
+                "later_first_attempt_message_count": later["first_attempt_message_count"],
+                "later_fresh_messages_durable_before_prior_slowest_ack": len(durable_before_ack),
+                "later_batch_claim_at_or_after_prior_slowest_ack": True,
+                "fresh_message_overlap_before_prior_slowest_ack_ms": _stats(overlap_values),
+                "claim_after_prior_slowest_ack_ms": round(post_ack, 3)})
+    return {"available": bool(live_batches),
+        "eligibility_basis": "durable_enqueue_commit; new live rows are immediately claimable",
+        "worker_fingerprint_semantics": "per_attempt_lease_owner; not a stable sender-process identity",
+        "pairing_basis": "adjacent live batch claims on the same Gateway monotonic clock",
         "observed_live_batch_count": len(live_batches),
-        "same_worker_adjacent_live_batch_pair_count": adjacent_pair_count,
+        "same_lease_owner_adjacent_live_batch_pair_count": same_owner_adjacent_pair_count,
         "later_eligible_live_batch_delayed_until_prior_slowest_ack_count": len(comparisons),
         "later_eligible_live_message_count": delayed_message_count,
         "eligible_before_prior_slowest_ack_overlap_ms": _stats(overlap_ms),
         "claim_after_prior_slowest_ack_ms": _stats(post_ack_claim_ms),
+        "batches": [{key: value for key, value in batch.items()
+            if key != "first_attempt_durable_ns"} for batch in live_batches[:32]],
         "sampled_pairs": comparisons[:32],
-        "interpretation": ("same_worker_wait_candidate_observed" if comparisons
-            else "no_same_worker_wait_candidate_observed_in_correlated_trace")}
+        "interpretation": ("serialized_sender_wait_candidate_observed" if comparisons
+            else "insufficient_batch_overlap_to_attribute_sender_wait")}
 
 def build_remote_latency_evidence(*, controller: dict[str, Any] | None,
         final_sequence_count: int | None, transaction_rows: list[dict[str, Any]] | None,
@@ -608,7 +671,8 @@ def build_remote_latency_evidence(*, controller: dict[str, Any] | None,
                 and item["persistence_timing"])
         timing_samples = {}
         for name in ("batch_wall_ms", "db_transaction_ms", "transaction_execution_ms",
-                     "commit_ms", "pool_acquisition_ms"):
+                     "commit_ms", "pool_acquisition_ms", "advisory_lock_wait_ms",
+                     "snapshot_lock_wait_ms"):
             sample_maxes = [item["persistence_timing"][name].get("max")
                 for item in safe_samples if isinstance(item.get("persistence_timing"), dict)
                     and isinstance(item["persistence_timing"].get(name), dict)

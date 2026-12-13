@@ -303,7 +303,8 @@ def _remote_latency_api_timing_sample(value: dict[str, Any] | None) -> dict[str,
     clean_timing = {}
     if isinstance(timing, dict):
         for name in ("batch_wall_ms", "db_transaction_ms", "transaction_execution_ms",
-                     "commit_ms", "pool_acquisition_ms"):
+                     "commit_ms", "pool_acquisition_ms", "advisory_lock_wait_ms",
+                     "snapshot_lock_wait_ms"):
             metrics = timing.get(name)
             if not isinstance(metrics, dict):
                 continue
@@ -950,7 +951,8 @@ class _ApiClient:
         timing_result: dict[str, Any] = {}
         if isinstance(timing, dict):
             for metric_name in ("batch_wall_ms", "db_transaction_ms", "transaction_execution_ms",
-                                "commit_ms", "pool_acquisition_ms"):
+                                "commit_ms", "pool_acquisition_ms", "advisory_lock_wait_ms",
+                                "snapshot_lock_wait_ms"):
                 item = timing.get(metric_name) if isinstance(timing.get(metric_name), dict) else {}
                 timing_result[metric_name] = {
                     "count": safe_count(item.get("count")),

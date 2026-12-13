@@ -443,7 +443,7 @@ def test_postgresql_session_rollback_and_pooled_connection_reuse(pg_schema):
         engine.dispose()
 
 
-def test_postgresql_pool_acquisition_and_snapshot_lock_wait_are_measured(pg_schema):
+def test_postgresql_pool_acquisition_and_advisory_lock_wait_are_measured(pg_schema):
     from concurrent.futures import ThreadPoolExecutor
     main=pg_schema["main"]
     url=os.environ["ERPSON_PG_TEST_URL"]
@@ -475,7 +475,8 @@ def test_postgresql_pool_acquisition_and_snapshot_lock_wait_are_measured(pg_sche
 
         lock_conn=pg_schema["engine"].connect()
         lock_tx=lock_conn.begin()
-        key="demo-tenant:furnace-hold-01"
+        locked_row=payload(str(uuid.uuid4()),"furnace-hold-01",base+timedelta(seconds=1))
+        key=f"message-id:{locked_row['message_id']}"
         lock_conn.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),{"key":key})
         lock_entered=__import__("threading").Event()
         def mark_lock_statement(_conn,_cursor,statement,_parameters,_context,_executemany):
@@ -483,7 +484,7 @@ def test_postgresql_pool_acquisition_and_snapshot_lock_wait_are_measured(pg_sche
         event.listen(engine,"before_cursor_execute",mark_lock_statement)
         try:
             with ThreadPoolExecutor(max_workers=1) as pool:
-                future=pool.submit(persist_with_stats,payload(str(uuid.uuid4()),"furnace-hold-01",base+timedelta(seconds=1)))
+                future=pool.submit(persist_with_stats,locked_row)
                 saw_lock_query=lock_entered.wait(timeout=5)
                 time.sleep(.15)
                 lock_tx.commit();lock_conn.close()
@@ -513,11 +514,11 @@ def test_postgresql_lock_timeout_returns_safe_http_diagnostic_and_rolls_back(pg_
     engine=create_engine(url,connect_args={"options":f"-csearch_path={schema} -c lock_timeout=100ms"})
     Session=sessionmaker(bind=engine,expire_on_commit=False)
     old_session=main.SessionLocal;main.SessionLocal=Session
+    row=payload(str(uuid.uuid4()),"furnace-melt-01",datetime.now(timezone.utc)+timedelta(hours=10))
     held=pg_schema["engine"].connect();tx=held.begin()
-    lock_key="demo-tenant:furnace-melt-01"
+    lock_key=f"message-id:{row['message_id']}"
     held.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),{"key":lock_key})
     caplog.set_level(logging.ERROR,logger="erp.telemetry.ingestion")
-    row=payload(str(uuid.uuid4()),"furnace-melt-01",datetime.now(timezone.utc)+timedelta(hours=10))
     try:
         with TestClient(main.app) as api:
             response=api.post("/api/telemetry/ingest/batch",json={"messages":[row]},

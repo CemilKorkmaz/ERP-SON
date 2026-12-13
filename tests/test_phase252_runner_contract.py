@@ -617,7 +617,9 @@ def test_remote_latency_evidence_reports_stage_intervals_and_only_hashed_ids(tmp
             "persist_failure_count": 0, "persistence_timing_window_batches": 3,
             "persistence_timing": {"db_transaction_ms": {"count": 2, "p50": 2400.0,
                 "p95": 2800.0, "max": transaction_max},
-                "pool_acquisition_ms": {"count": 2, "p50": 4.0, "p95": 10.0, "max": 10.0}}}
+                "pool_acquisition_ms": {"count": 2, "p50": 4.0, "p95": 10.0, "max": 10.0},
+                "advisory_lock_wait_ms": {"count": 2, "p50": 100.0, "p95": 300.0, "max": 300.0},
+                "snapshot_lock_wait_ms": {"count": 2, "p50": 2.0, "p95": 8.0, "max": 8.0}}}
 
     def phase_boundary(action, phase, enabled, controller_ns, seq_count):
         request_ns = controller_ns - 10_000_000
@@ -723,7 +725,13 @@ def test_remote_latency_evidence_reports_stage_intervals_and_only_hashed_ids(tmp
     assert report["queue_during_latency_window"]["measurements"][1]["counts"]["live_pending"] == 1
     assert report["api_health_samples"][0]["persistence_timing"] == {
         "db_transaction_ms": {"count": 2, "p50": 2400.0, "p95": 2800.0, "max": 2800.0},
-        "pool_acquisition_ms": {"count": 2, "p50": 4.0, "p95": 10.0, "max": 10.0}}
+        "pool_acquisition_ms": {"count": 2, "p50": 4.0, "p95": 10.0, "max": 10.0},
+        "advisory_lock_wait_ms": {"count": 2, "p50": 100.0, "p95": 300.0, "max": 300.0},
+        "snapshot_lock_wait_ms": {"count": 2, "p50": 2.0, "p95": 8.0, "max": 8.0}}
+    assert report["api_health_sampling"]["sampled_transaction_timing_max_ms"][
+        "advisory_lock_wait_ms"]["max"] == 300.0
+    assert report["api_health_sampling"]["sampled_transaction_timing_max_ms"][
+        "snapshot_lock_wait_ms"]["max"] == 8.0
     assert report["api_health_sampling"]["worker_utilization"]["active_workers"]["max"] == 2.0
     assert report["database_activity_during_latency_window"]["metrics"]["pg_sleep_waiter_count"]["max"] == 1.0
     assert report["per_id_gateway_stage_trace"]["all_three_machines_observed"] is True
@@ -745,6 +753,80 @@ def test_remote_latency_evidence_reports_stage_intervals_and_only_hashed_ids(tmp
     encoded = json.dumps(report, sort_keys=True)
     assert all(message_id not in encoded for message_id in message_ids)
     assert "message_id_sha256" in encoded
+
+
+def test_acceptance_diagnostics_preserve_allowlisted_lock_wait_summaries():
+    from phase252_gateway_mqtt_acceptance import _ApiClient, _remote_latency_api_timing_sample
+
+    timing = {
+        "advisory_lock_wait_ms": {"count": 2, "total": 120.0,
+            "p50": 40.0, "p95": 100.0, "max": 100.0},
+        "snapshot_lock_wait_ms": {"count": 2, "total": 10.0,
+            "p50": 2.0, "p95": 8.0, "max": 8.0},
+        "private_field": "must-not-survive",
+    }
+    raw = {"sampled_unix_seconds": 1800000000.0,
+        "persistence_timing_window_batches": 2, "persistence_timing": timing}
+
+    remote = _remote_latency_api_timing_sample(raw)
+    health = _ApiClient._health_diagnostic_sample(raw, 12.5)
+
+    assert remote["persistence_timing"]["advisory_lock_wait_ms"]["p95"] == 100.0
+    assert remote["persistence_timing"]["snapshot_lock_wait_ms"]["max"] == 8.0
+    assert health["persistence_timing"]["advisory_lock_wait_ms"]["total"] == 120.0
+    assert health["persistence_timing"]["snapshot_lock_wait_ms"]["p95"] == 8.0
+    assert "private_field" not in json.dumps(remote) + json.dumps(health)
+
+
+def test_batch_scheduling_pairs_retries_across_per_call_worker_fingerprints():
+    sys.path.insert(0, str(ROOT / "tests" / "integration"))
+    from phase252_remote_latency_evidence import _batch_scheduling_summary
+
+    earlier_batch, later_batch = "a" * 20, "b" * 20
+    earlier_owner, later_owner = "1" * 20, "2" * 20
+
+    def claim(batch, owner, stamp, size):
+        return {"event": "claim_commit_complete", "batch_fingerprint": batch,
+            "lane": "live", "monotonic_ns": stamp,
+            "context": {"batch_size": size, "worker_fingerprint": owner}}
+
+    def publish(batch, stamp):
+        return {"event": "mqtt_publish_started", "batch_fingerprint": batch,
+            "lane": "live", "monotonic_ns": stamp}
+
+    def ack(batch, stamp):
+        return {"event": "mqtt_application_ack_received", "batch_fingerprint": batch,
+            "lane": "live", "monotonic_ns": stamp}
+
+    records = [
+        {"message_id_sha256": "a" * 64, "events": [
+            {"event": "durable_enqueue_commit", "monotonic_ns": 10, "lane": "live"},
+            claim(earlier_batch, earlier_owner, 20, 2), publish(earlier_batch, 30),
+            ack(earlier_batch, 100)]},
+        {"message_id_sha256": "b" * 64, "events": [
+            {"event": "durable_enqueue_commit", "monotonic_ns": 11, "lane": "live"},
+            claim(earlier_batch, earlier_owner, 20, 2), publish(earlier_batch, 30),
+            claim(later_batch, later_owner, 200, 2), publish(later_batch, 210),
+            ack(later_batch, 250)]},
+        {"message_id_sha256": "c" * 64, "events": [
+            {"event": "durable_enqueue_commit", "monotonic_ns": 50, "lane": "live"},
+            claim(later_batch, later_owner, 200, 2), publish(later_batch, 210),
+            ack(later_batch, 250)]},
+    ]
+
+    result = _batch_scheduling_summary(records)
+
+    assert result["observed_live_batch_count"] == 2
+    assert result["worker_fingerprint_semantics"] == (
+        "per_attempt_lease_owner; not a stable sender-process identity")
+    assert result["same_lease_owner_adjacent_live_batch_pair_count"] == 0
+    assert result["later_eligible_live_batch_delayed_until_prior_slowest_ack_count"] == 1
+    assert result["later_eligible_live_message_count"] == 1
+    assert result["interpretation"] == "serialized_sender_wait_candidate_observed"
+    pair = result["sampled_pairs"][0]
+    assert pair["earlier_worker_fingerprint"] != pair["later_worker_fingerprint"]
+    assert pair["earlier_missing_correlated_ack_count"] == 1
+    assert pair["later_fresh_messages_durable_before_prior_slowest_ack"] == 1
 
 
 def _map_original_trace_samples(trace):

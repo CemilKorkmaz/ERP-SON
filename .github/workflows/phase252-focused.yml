@@ -103,6 +103,18 @@ jobs:
           tests/test_phase252_runner_contract.py
           tests/test_phase252_workflow_contract.py
           tests/test_cloud_ci_setup.py
+      - name: Verify same-machine persistence overlaps the disposable insert delay safely
+        env:
+          ERPSON_PHASE252_REMOTE_TXN_LATENCY_TEST: '1'
+        run: >-
+          pytest -q -s --tb=short
+          tests/integration/test_gateway_cloud_backlog.py::test_phase252_same_machine_trigger_transactions_overlap_before_snapshot_lock
+      - name: Verify concurrent multi-machine batches preserve ordered PostgreSQL snapshots
+        env:
+          ERPSON_PHASE252_REMOTE_TXN_LATENCY_TEST: '1'
+        run: >-
+          pytest -q -s --tb=short
+          tests/integration/test_gateway_cloud_backlog.py::test_phase252_concurrent_multimachine_batches_keep_ordered_snapshots
       - name: Run the protected MQTT CLI contract with real Gateway, OPC UA, TLS MQTT, SQLite, FastAPI, and disposable PostgreSQL
         env:
           ERPSON_PHASE252_REMOTE_TXN_LATENCY_TEST: '1'
@@ -207,6 +219,10 @@ jobs:
                   "api_process_alive_sample_count", "gateway_process_alive_sample_count",
                   "transaction_timing_sample_count", "coverage_seconds")),
               "db_transaction_timing_ms": select_fields(remote_persistence_timing.get("db_transaction_ms"), (
+                  "count", "max", "p50", "p95")),
+              "advisory_lock_wait_timing_ms": select_fields(remote_persistence_timing.get("advisory_lock_wait_ms"), (
+                  "count", "max", "p50", "p95")),
+              "snapshot_lock_wait_timing_ms": select_fields(remote_persistence_timing.get("snapshot_lock_wait_ms"), (
                   "count", "max", "p50", "p95")),
               "queue_during_latency_window": select_fields(remote_queue, (
                   "sample_count", "sample_failures", "coverage_seconds", "source_delta",

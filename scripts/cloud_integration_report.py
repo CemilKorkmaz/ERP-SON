@@ -1273,7 +1273,8 @@ def _sanitize_mqtt_consumer_diagnostic(value):
     timing_result = {}
     if isinstance(timing, dict):
         for metric_name in ("batch_wall_ms", "db_transaction_ms", "transaction_execution_ms",
-                            "commit_ms", "pool_acquisition_ms"):
+                            "commit_ms", "pool_acquisition_ms", "advisory_lock_wait_ms",
+                            "snapshot_lock_wait_ms"):
             item = timing.get(metric_name) if isinstance(timing.get(metric_name), dict) else {}
             timing_result[metric_name] = {"count": _mqtt_nonnegative_int(item.get("count")),
                 **{key: _mqtt_nonnegative_number(item.get(key)) for key in ("total", "p50", "p95", "max")}}

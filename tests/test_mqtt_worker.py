@@ -54,6 +54,26 @@ def send(consumer, body, *, topic=None, qos=1, retain=False):
     return envelope
 
 
+def test_consumer_persistence_timing_reports_transaction_lock_waits():
+    from backend.app.main import TelemetryIn
+
+    consumer, _client = make_consumer(lambda _payload: True,
+        telemetry_model=TelemetryIn, worker_count=1)
+    try:
+        consumer._record_persistence_timing({
+            "transaction_started": True, "commit_observed": True,
+            "db_transaction_ms": 2400.0, "transaction_execution_ms": 2398.0,
+            "commit_ms": 1.0, "pool_acquisition_ms": 0.5,
+            "advisory_lock_wait_ms": 120.0, "snapshot_lock_wait_ms": 8.0,
+        }, 2401.0, 3, True)
+        timing = consumer.diagnostic_snapshot()["persistence_timing"]
+        assert timing["advisory_lock_wait_ms"] == {
+            "count": 1, "total": 120.0, "p50": 120.0, "p95": 120.0, "max": 120.0}
+        assert timing["snapshot_lock_wait_ms"]["max"] == 8.0
+    finally:
+        consumer.close()
+
+
 def test_consumer_subscribes_only_to_explicitly_allowlisted_gateway_topics():
     from backend.app.main import TelemetryIn
     consumer, client = make_consumer(lambda _payload: True, telemetry_model=TelemetryIn)

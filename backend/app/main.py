@@ -646,15 +646,13 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
             machines = {row.id: row for row in machine_rows}
             message_ids = {str(payloads[i].message_id) for i in candidate_indexes}
             if db.bind.dialect.name == "postgresql" and scope_ok:
-                # Serialize retries before reading receipts. Taking the previous machine lock
-                # after this SELECT allowed concurrent redeliveries to both observe no receipt;
-                # the loser then hit telemetry's unique constraint instead of being an ACKable duplicate.
+                # Serialize retries of the same ID before receipt lookup so concurrent
+                # redeliveries cannot both miss the receipt. Machine snapshot serialization
+                # happens after telemetry inserts below: acquiring a machine lock before INSERT
+                # would make a slow BEFORE INSERT trigger hold that lock for the whole delay.
                 valid_indexes = [i for i in candidate_indexes if payloads[i].machine_id in machines]
-                advisory_machine_keys = sorted({(payloads[i].tenant_id, payloads[i].machine_id)
+                lock_keys = sorted({f"message-id:{payloads[i].message_id}"
                     for i in valid_indexes})
-                lock_keys = sorted({f"{tenant_id}:{machine_id}"
-                    for tenant_id, machine_id in advisory_machine_keys} |
-                    {f"message-id:{payloads[i].message_id}" for i in valid_indexes})
                 if lock_keys:
                     stage = "advisory_lock"
                     lock_started = time.perf_counter()
@@ -712,18 +710,6 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
 
             if new_indexes:
                 machine_keys = sorted({(payloads[i].tenant_id, payloads[i].machine_id) for i in new_indexes})
-                stage = "snapshot_lock"
-                snapshot_lock_started = time.perf_counter()
-                snapshots = db.scalars(select(MachineLatestValue).where(
-                    tuple_(MachineLatestValue.tenant_id, MachineLatestValue.machine_id).in_(machine_keys)
-                ).with_for_update()).all()
-                if sql_stats is not None:
-                    sql_stats["snapshot_lock_wait_ms"] = (time.perf_counter() - snapshot_lock_started) * 1000
-                snapshot_by_key = {(row.tenant_id, row.machine_id): row for row in snapshots}
-                old_timestamps = {key: (_aware(row.timestamp) or datetime.min.replace(tzinfo=timezone.utc))
-                                  for key, row in snapshot_by_key.items()}
-                for key in machine_keys: old_timestamps.setdefault(key, datetime.min.replace(tzinfo=timezone.utc))
-
                 telemetry_rows = []
                 receipt_bulk = []
                 for i in new_indexes:
@@ -741,6 +727,22 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
                 stage = "receipt_insert"
                 db.execute(TelemetryIngestionReceipt.__table__.insert(), receipt_bulk)
 
+                # Do machine-scoped locking only after the telemetry INSERT (and any trigger) has
+                # completed. Existing snapshot rows are locked in key order here; when no row
+                # exists, the ordered timestamp-guarded ON CONFLICT below is the safe first-row path.
+                stage = "snapshot_lock"
+                snapshot_lock_started = time.perf_counter()
+                snapshots = db.scalars(select(MachineLatestValue).where(
+                    tuple_(MachineLatestValue.tenant_id, MachineLatestValue.machine_id).in_(machine_keys)
+                ).order_by(MachineLatestValue.tenant_id, MachineLatestValue.machine_id)
+                    .with_for_update()).all()
+                if sql_stats is not None:
+                    sql_stats["snapshot_lock_wait_ms"] = (time.perf_counter() - snapshot_lock_started) * 1000
+                snapshot_by_key = {(row.tenant_id, row.machine_id): row for row in snapshots}
+                old_timestamps = {key: (_aware(row.timestamp) or datetime.min.replace(tzinfo=timezone.utc))
+                                  for key, row in snapshot_by_key.items()}
+                for key in machine_keys: old_timestamps.setdefault(key, datetime.min.replace(tzinfo=timezone.utc))
+
                 # Only the newest candidate for each machine can become the snapshot. The database
                 # predicate is the final concurrency guard, not a Python read/compare/write.
                 newest_by_key: dict[tuple[str, str], int] = {}
@@ -754,7 +756,7 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
                             str(payloads[previous].message_id)):
                             newest_by_key[key] = i
                 snapshot_bulk = []
-                for key, i in newest_by_key.items():
+                for key, i in sorted(newest_by_key.items()):
                     p = payloads[i]
                     snapshot_bulk.append({"tenant_id": p.tenant_id, "machine_id": p.machine_id,
                         "factory_id": p.factory_id, "gateway_id": p.gateway_id, "timestamp": p.timestamp,

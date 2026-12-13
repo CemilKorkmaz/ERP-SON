@@ -2077,6 +2077,295 @@ def _assert_concurrent_duplicate_ingestion_is_idempotent(ctx):
                     **previous_snapshot))
 
 
+@pytest.mark.integration
+def test_phase252_concurrent_multimachine_batches_keep_ordered_snapshots(real_api_postgres):
+    """Reverse input order across concurrent multi-machine batches without deadlocks or lost latests."""
+    from concurrent.futures import ThreadPoolExecutor
+    from backend.app.models import MachineLatestValue, Telemetry, TelemetryIngestionReceipt
+
+    ctx = real_api_postgres
+    if not ctx["remote_latency_mode"]:
+        pytest.skip("requires the disposable PostgreSQL integration profile")
+    main = ctx["main"]
+    machine_ids = tuple(ctx["machine_ids"][:2])
+    message_ids = [str(uuid4()) for _ in range(4)]
+    with ctx["AdminSession"]() as db:
+        previous = {machine_id: db.get(MachineLatestValue, (ctx["tenant_id"], machine_id))
+            for machine_id in machine_ids}
+        previous_snapshots = {machine_id: (None if row is None else {name: getattr(row, name)
+            for name in ("factory_id", "gateway_id", "timestamp", "message_id", "quality", "source", "values_json")})
+            for machine_id, row in previous.items()}
+
+    now = datetime.now(timezone.utc)
+    previous_stamps = []
+    for snapshot in previous_snapshots.values():
+        if snapshot is not None:
+            stamp = snapshot["timestamp"]
+            previous_stamps.append(stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None
+                else stamp.astimezone(timezone.utc))
+    base_stamp = max([now, *(stamp + timedelta(seconds=5) for stamp in previous_stamps)])
+    control_table = f'"{ctx["schema"]}"."{PHASE252_REMOTE_LATENCY_CONTROL_TABLE}"'
+    audit_table = f'"{ctx["schema"]}"."{PHASE252_REMOTE_LATENCY_AUDIT_TABLE}"'
+    with ctx["admin_engine"].connect() as connection:
+        baseline_transaction_ids = set(connection.execute(text(
+            f"SELECT transaction_id FROM {audit_table}")).scalars())
+
+    first_batch = [
+        _payload(message_ids[0], machine_ids[0], ctx, stamp=base_stamp + timedelta(seconds=1)),
+        _payload(message_ids[1], machine_ids[1], ctx, stamp=base_stamp + timedelta(seconds=4)),
+    ]
+    reverse_batch = [
+        _payload(message_ids[2], machine_ids[1], ctx, stamp=base_stamp + timedelta(seconds=2)),
+        _payload(message_ids[3], machine_ids[0], ctx, stamp=base_stamp + timedelta(seconds=3)),
+    ]
+    barrier = threading.Barrier(3)
+    try:
+        with ctx["AdminSession"].begin() as db:
+            for machine_id in machine_ids:
+                if previous_snapshots[machine_id] is None:
+                    db.add(MachineLatestValue(tenant_id=ctx["tenant_id"], machine_id=machine_id,
+                        factory_id=ctx["factory_id"], gateway_id=ctx["gateway_id"],
+                        timestamp=base_stamp - timedelta(minutes=1), message_id=f"baseline-{uuid4()}",
+                        quality="GOOD", source="opcua", values_json={"temperature_actual": 700.0}))
+        with ctx["admin_engine"].begin() as connection:
+            connection.execute(text(f"""UPDATE {control_table}
+                SET enabled=TRUE, active_phase='readiness', min_delay_ms=1800, max_delay_ms=1800
+                WHERE singleton=TRUE"""))
+
+        def persist_batch(rows):
+            barrier.wait(timeout=5)
+            with main._mqtt_ingestion_diagnostics_context() as timings:
+                outcomes = main.persist_batch_sync([main.TelemetryIn.model_validate(row) for row in rows])
+                return outcomes, dict(timings)
+
+        snapshot_lock_queries = []
+        query_guard = threading.Lock()
+        def capture_snapshot_lock(_connection, _cursor, statement, _parameters, _context, _executemany):
+            normalized = " ".join(statement.lower().split())
+            if "from machine_latest_values" in normalized and "for update" in normalized:
+                with query_guard:
+                    snapshot_lock_queries.append(normalized)
+        event.listen(ctx["runtime_engine"], "before_cursor_execute", capture_snapshot_lock)
+        try:
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="phase252-multimachine-lock-order") as pool:
+                futures = [pool.submit(persist_batch, rows) for rows in (first_batch, reverse_batch)]
+                barrier.wait(timeout=5)
+                results = [future.result(timeout=15) for future in futures]
+        finally:
+            event.remove(ctx["runtime_engine"], "before_cursor_execute", capture_snapshot_lock)
+        assert len(snapshot_lock_queries) == 2, snapshot_lock_queries
+        for query in snapshot_lock_queries:
+            lock_select = query.split("for update", 1)[0]
+            assert "order by" in lock_select, query
+            order_clause = lock_select.split("order by", 1)[1]
+            assert order_clause.index("tenant_id") < order_clause.index("machine_id"), query
+        outcome_sets = [outcomes for outcomes, _timings in results]
+        timing_sets = [timings for _outcomes, timings in results]
+        assert all(item.get("accepted") is True and item.get("status") == "inserted"
+            for outcomes in outcome_sets for item in outcomes), results
+
+        from sqlalchemy import func
+        with ctx["AdminSession"]() as db:
+            telemetry_counts = {mid: db.scalar(select(func.count()).select_from(Telemetry)
+                .where(Telemetry.message_id == mid)) for mid in message_ids}
+            receipt_counts = {mid: db.scalar(select(func.count()).select_from(TelemetryIngestionReceipt)
+                .where(TelemetryIngestionReceipt.message_id == mid)) for mid in message_ids}
+            snapshots = {machine_id: db.get(MachineLatestValue, (ctx["tenant_id"], machine_id))
+                for machine_id in machine_ids}
+        assert set(telemetry_counts.values()) == {1}
+        assert set(receipt_counts.values()) == {1}
+        assert snapshots[machine_ids[0]].message_id == message_ids[3]
+        assert snapshots[machine_ids[1]].message_id == message_ids[1]
+
+        with ctx["admin_engine"].connect() as connection:
+            audit_rows = connection.execute(text(f"""SELECT transaction_id, requested_delay_ms,
+                    delay_started_at, delay_finished_at FROM {audit_table}
+                WHERE active_phase='readiness' ORDER BY transaction_id""")).all()
+        new_rows = [row for row in audit_rows if row[0] not in baseline_transaction_ids]
+        assert len(new_rows) == 2, new_rows
+        assert all(row[1] == 1800 for row in new_rows), new_rows
+        trigger_overlap_ms = (min(row[3] for row in new_rows) - max(row[2] for row in new_rows)).total_seconds() * 1000
+        assert trigger_overlap_ms >= 500, {"trigger_overlap_ms": trigger_overlap_ms}
+
+        advisory_waits = [timings.get("advisory_lock_wait_ms") for timings in timing_sets]
+        snapshot_waits = [timings.get("snapshot_lock_wait_ms") for timings in timing_sets]
+        assert all(isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
+            for value in advisory_waits + snapshot_waits), results
+        assert all(value < 500 for value in advisory_waits), results
+
+        def timing_summary(values):
+            ordered = sorted(float(value) for value in values)
+            return {"count": len(ordered), "p50": round(ordered[int((len(ordered) - 1) * .5)], 3),
+                "p95": round(ordered[int((len(ordered) - 1) * .95)], 3), "max": round(ordered[-1], 3)}
+        print("PHASE252_MULTIMACHINE_POSTGRES " + json.dumps({
+            "transactions": len(new_rows), "requested_delay_ms": [row[1] for row in new_rows],
+            "trigger_overlap_ms": round(trigger_overlap_ms, 3),
+            "advisory_lock_wait_ms": timing_summary(advisory_waits),
+            "snapshot_lock_wait_ms": timing_summary(snapshot_waits),
+            "db_transaction_ms": timing_summary([timings["db_transaction_ms"] for timings in timing_sets]),
+            "transaction_execution_ms": timing_summary([timings["transaction_execution_ms"]
+                for timings in timing_sets]),
+            "commit_ms": timing_summary([timings["commit_ms"] for timings in timing_sets]),
+            "telemetry_rows": sum(telemetry_counts.values()),
+            "receipt_rows": sum(receipt_counts.values()), "ordered_latest_snapshots": True,
+        }, sort_keys=True, separators=(",", ":"), allow_nan=False))
+    finally:
+        try:
+            with ctx["admin_engine"].begin() as connection:
+                connection.execute(text(f"""UPDATE {control_table}
+                    SET enabled=FALSE, active_phase='idle' WHERE singleton=TRUE"""))
+        finally:
+            try:
+                barrier.abort()
+            except threading.BrokenBarrierError:
+                pass
+            with ctx["AdminSession"].begin() as db:
+                db.execute(delete(TelemetryIngestionReceipt).where(
+                    TelemetryIngestionReceipt.message_id.in_(message_ids)))
+                db.execute(delete(Telemetry).where(Telemetry.message_id.in_(message_ids)))
+                for machine_id in machine_ids:
+                    current = db.get(MachineLatestValue, (ctx["tenant_id"], machine_id))
+                    if previous_snapshots[machine_id] is None:
+                        if current is not None:
+                            db.delete(current)
+                    elif current is not None and current.message_id in message_ids:
+                        for name, value in previous_snapshots[machine_id].items():
+                            setattr(current, name, value)
+                    elif current is None:
+                        db.add(MachineLatestValue(tenant_id=ctx["tenant_id"], machine_id=machine_id,
+                            **previous_snapshots[machine_id]))
+
+
+@pytest.mark.integration
+def test_phase252_same_machine_trigger_transactions_overlap_before_snapshot_lock(real_api_postgres):
+    """A slow telemetry trigger must not serialize distinct same-machine message IDs."""
+    from concurrent.futures import ThreadPoolExecutor
+    from backend.app.models import MachineLatestValue, Telemetry, TelemetryIngestionReceipt
+
+    ctx = real_api_postgres
+    if not ctx["remote_latency_mode"]:
+        pytest.skip("requires the disposable PostgreSQL transaction-latency trigger")
+    main = ctx["main"]
+    machine_id = ctx["machine_ids"][0]
+    message_ids = [str(uuid4()), str(uuid4())]
+    control_table = f'"{ctx["schema"]}"."{PHASE252_REMOTE_LATENCY_CONTROL_TABLE}"'
+    audit_table = f'"{ctx["schema"]}"."{PHASE252_REMOTE_LATENCY_AUDIT_TABLE}"'
+
+    with ctx["AdminSession"]() as db:
+        previous = db.get(MachineLatestValue, (ctx["tenant_id"], machine_id))
+        previous_snapshot = None if previous is None else {name: getattr(previous, name) for name in (
+            "factory_id", "gateway_id", "timestamp", "message_id", "quality", "source", "values_json")}
+    baseline_transaction_ids = set()
+    with ctx["admin_engine"].connect() as connection:
+        baseline_transaction_ids = set(connection.execute(text(
+            f"SELECT transaction_id FROM {audit_table}")).scalars())
+    base_stamp = datetime.now(timezone.utc)
+    if previous_snapshot is not None:
+        previous_stamp = previous_snapshot["timestamp"]
+        previous_stamp = previous_stamp.replace(tzinfo=timezone.utc) if previous_stamp.tzinfo is None else previous_stamp
+        base_stamp = max(base_stamp, previous_stamp + timedelta(seconds=2))
+    payloads = [
+        _payload(message_ids[0], machine_id, ctx, stamp=base_stamp + timedelta(seconds=1)),
+        _payload(message_ids[1], machine_id, ctx, stamp=base_stamp + timedelta(seconds=2)),
+    ]
+
+    with ctx["admin_engine"].begin() as connection:
+        connection.execute(text(f"""UPDATE {control_table}
+            SET enabled=:enabled, active_phase=:phase, min_delay_ms=:minimum,
+                max_delay_ms=:maximum WHERE singleton=TRUE"""),
+            {"enabled": True, "phase": "readiness", "minimum": 1800, "maximum": 1800})
+
+    barrier = threading.Barrier(3)
+    results = []
+    try:
+        def persist_one(payload):
+            barrier.wait(timeout=5)
+            with main._mqtt_ingestion_diagnostics_context() as timings:
+                outcome = main.persist_batch_sync([main.TelemetryIn.model_validate(payload)])[0]
+                return outcome, dict(timings)
+
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="phase252-machine-lock") as pool:
+            futures = [pool.submit(persist_one, payload) for payload in payloads]
+            barrier.wait(timeout=5)
+            results = [future.result(timeout=15) for future in futures]
+
+        assert all(outcome.get("accepted") is True and outcome.get("duplicate") is False
+            for outcome, _timings in results), results
+        advisory_waits = [timings.get("advisory_lock_wait_ms") for _outcome, timings in results]
+        snapshot_waits = [timings.get("snapshot_lock_wait_ms") for _outcome, timings in results]
+        assert all(isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < 500
+            for value in advisory_waits), results
+        assert all(isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
+            for value in snapshot_waits), results
+
+        with ctx["admin_engine"].connect() as connection:
+            rows = connection.execute(text(f"""SELECT transaction_id, requested_delay_ms,
+                    delay_started_at, delay_finished_at
+                FROM {audit_table} WHERE active_phase='readiness'
+                ORDER BY transaction_id""")).all()
+        new_rows = [row for row in rows if row[0] not in baseline_transaction_ids]
+        assert len(new_rows) == 2, new_rows
+        assert all(row[1] == 1800 for row in new_rows), new_rows
+        overlap_ms = (min(row[3] for row in new_rows) - max(row[2] for row in new_rows)).total_seconds() * 1000
+        assert overlap_ms >= 500, {"trigger_overlap_ms": overlap_ms}
+
+        from sqlalchemy import func
+        with ctx["AdminSession"]() as db:
+            snapshot = db.get(MachineLatestValue, (ctx["tenant_id"], machine_id))
+            telemetry_count = db.scalar(select(func.count()).select_from(Telemetry).where(
+                Telemetry.message_id.in_(message_ids)))
+            receipt_count = db.scalar(select(func.count()).select_from(TelemetryIngestionReceipt).where(
+                TelemetryIngestionReceipt.message_id.in_(message_ids)))
+            assert snapshot is not None and snapshot.message_id == message_ids[1]
+            expected_latest = datetime.fromisoformat(payloads[1]["timestamp"])
+            actual_latest = snapshot.timestamp
+            actual_latest = (actual_latest.replace(tzinfo=timezone.utc) if actual_latest.tzinfo is None
+                else actual_latest.astimezone(timezone.utc))
+            assert actual_latest == expected_latest.astimezone(timezone.utc)
+        assert telemetry_count == receipt_count == len(message_ids)
+
+        def timing_summary(values):
+            ordered = sorted(float(value) for value in values)
+            return {"count": len(ordered), "p50": round(ordered[int((len(ordered) - 1) * .5)], 3),
+                "p95": round(ordered[int((len(ordered) - 1) * .95)], 3), "max": round(ordered[-1], 3)}
+        print("PHASE252_SAME_MACHINE_POSTGRES " + json.dumps({
+            "transactions": len(new_rows), "requested_delay_ms": [row[1] for row in new_rows],
+            "trigger_overlap_ms": round(overlap_ms, 3),
+            "advisory_lock_wait_ms": timing_summary(advisory_waits),
+            "snapshot_lock_wait_ms": timing_summary(snapshot_waits),
+            "db_transaction_ms": timing_summary([timings["db_transaction_ms"] for _outcome, timings in results]),
+            "transaction_execution_ms": timing_summary([timings["transaction_execution_ms"]
+                for _outcome, timings in results]),
+            "commit_ms": timing_summary([timings["commit_ms"] for _outcome, timings in results]),
+            "telemetry_rows": telemetry_count, "receipt_rows": receipt_count,
+            "latest_snapshot_is_newest": True,
+        }, sort_keys=True, separators=(",", ":"), allow_nan=False))
+    finally:
+        try:
+            with ctx["admin_engine"].begin() as connection:
+                connection.execute(text(f"""UPDATE {control_table}
+                    SET enabled=FALSE, active_phase='idle' WHERE singleton=TRUE"""))
+        finally:
+            try:
+                barrier.abort()
+            except threading.BrokenBarrierError:
+                pass
+            with ctx["AdminSession"].begin() as db:
+                db.execute(delete(TelemetryIngestionReceipt).where(
+                    TelemetryIngestionReceipt.message_id.in_(message_ids)))
+                db.execute(delete(Telemetry).where(Telemetry.message_id.in_(message_ids)))
+                current = db.get(MachineLatestValue, (ctx["tenant_id"], machine_id))
+                if current is not None and current.message_id in message_ids:
+                    if previous_snapshot is None:
+                        db.delete(current)
+                    else:
+                        for name, value in previous_snapshot.items():
+                            setattr(current, name, value)
+                elif current is None and previous_snapshot is not None:
+                    db.add(MachineLatestValue(tenant_id=ctx["tenant_id"], machine_id=machine_id,
+                        **previous_snapshot))
+
+
 def _phase242_role_sessions(ctx, app_name):
     try:
         with ctx["admin"].connect() as connection:

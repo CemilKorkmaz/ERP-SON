@@ -218,6 +218,10 @@ class MqttIngestionConsumer:
                 if measured_transaction and metrics.get("commit_observed") is True else None,
             "pool_acquisition_ms": finite(metrics.get("pool_acquisition_ms"))
                 if measured_transaction else None,
+            "advisory_lock_wait_ms": finite(metrics.get("advisory_lock_wait_ms"))
+                if measured_transaction else None,
+            "snapshot_lock_wait_ms": finite(metrics.get("snapshot_lock_wait_ms"))
+                if measured_transaction else None,
         }
         with self._metrics_lock:
             self.metrics["persist_batch_count"] += 1
@@ -260,7 +264,8 @@ class MqttIngestionConsumer:
         }
         timing = {}
         for key in ("batch_wall_ms", "db_transaction_ms", "transaction_execution_ms",
-                    "commit_ms", "pool_acquisition_ms"):
+                    "commit_ms", "pool_acquisition_ms", "advisory_lock_wait_ms",
+                    "snapshot_lock_wait_ms"):
             timing[key] = self._timing_summary([float(row[key]) for row in rows
                 if isinstance(row.get(key), (int, float)) and not isinstance(row.get(key), bool)])
         return {"sampled_unix_seconds": sampled_unix_seconds,

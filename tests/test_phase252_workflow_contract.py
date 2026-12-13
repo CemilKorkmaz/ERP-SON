@@ -175,6 +175,10 @@ def test_focused_workflow_keeps_cloud_mqtt_opt_in_and_adds_secret_free_disposabl
     assert "ERPSON_CLOUD_RUNTIME_DATABASE_URL" not in workflow
     assert "ERPSON_CLOUD_CLEANUP_DATABASE_URL" not in workflow
     assert "tests/test_phase252_api_routes.py" in workflow
+    assert "test_phase252_same_machine_trigger_transactions_overlap_before_snapshot_lock" in workflow
+    assert "test_phase252_concurrent_multimachine_batches_keep_ordered_snapshots" in workflow
+    assert "advisory_lock_wait_timing_ms" in workflow
+    assert "snapshot_lock_wait_timing_ms" in workflow
     integration_source = (ROOT / "tests/integration/test_gateway_cloud_backlog.py").read_text(encoding="utf-8")
     assert "PHASE252_INITIAL_DRAIN_DELAY_TEST" in integration_source
     assert "tests/test_disposable_pg_preflight.py" in workflow
