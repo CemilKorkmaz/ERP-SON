@@ -963,6 +963,7 @@ PHASE252_MQTT_FAILURE_CODES = frozenset({
     "api_diagnostics_unavailable",
     "api_evidence_id_set_incomplete",
     "api_evidence_id_set_mismatch",
+    "api_evidence_query_timing_invalid",
     "api_evidence_pool_mismatch",
     "api_evidence_process_mismatch",
     "api_evidence_requires_message_ids",
@@ -1747,6 +1748,124 @@ def _sanitize_mqtt_remote_latency_readiness_recovery(value):
     }
 
 
+def _mqtt_safe_utc_timestamp(value):
+    if not isinstance(value, str) or len(value) > 40:
+        return None
+    return value if re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:\+00:00|Z)", value) else None
+
+
+def _mqtt_signed_timing_ms(value):
+    number = _safe_number(value)
+    return round(float(number), 3) if number is not None and abs(number) <= 1_000_000_000 else None
+
+
+def _mqtt_signed_timing_seconds(value):
+    number = _safe_number(value)
+    return round(float(number), 3) if number is not None and abs(number) <= 315_360_000 else None
+
+
+def _sanitize_mqtt_evidence_query_timing(value):
+    if not isinstance(value, dict):
+        return None
+    raw_requests = value.get("requests")
+    requests = []
+    if isinstance(raw_requests, list):
+        for item in raw_requests[-256:]:
+            if not isinstance(item, dict):
+                continue
+            db = item.get("database_query_ms")
+            db = db if isinstance(db, dict) else {}
+            requests.append({
+                "attempt_index": _mqtt_nonnegative_int(item.get("attempt_index"), maximum=1000),
+                "request_index": _mqtt_nonnegative_int(item.get("request_index"), maximum=10000),
+                "message_count": _mqtt_nonnegative_int(item.get("message_count"), maximum=1000),
+                "started_at_utc": _mqtt_safe_utc_timestamp(item.get("started_at_utc")),
+                "finished_at_utc": _mqtt_safe_utc_timestamp(item.get("finished_at_utc")),
+                "start_offset_ms": _mqtt_nonnegative_number(item.get("start_offset_ms")),
+                "end_offset_ms": _mqtt_nonnegative_number(item.get("end_offset_ms")),
+                "http_elapsed_ms": _mqtt_nonnegative_number(item.get("http_elapsed_ms")),
+                "database_query_ms": {key: _mqtt_nonnegative_number(db.get(key))
+                    for key in ("telemetry", "receipts", "total")},
+            })
+    database = value.get("database_query_ms")
+    database = database if isinstance(database, dict) else {}
+    return {
+        "batch_size": _mqtt_nonnegative_int(value.get("batch_size"), maximum=1000),
+        "attempt_count": _mqtt_nonnegative_int(value.get("attempt_count"), maximum=1000),
+        "request_count": _mqtt_nonnegative_int(value.get("request_count"), maximum=10000),
+        "request_rows_truncated": value.get("request_rows_truncated")
+            if isinstance(value.get("request_rows_truncated"), bool) else None,
+        "request_total_ms": _mqtt_nonnegative_number(value.get("request_total_ms")),
+        "database_query_ms": {key: _mqtt_nonnegative_number(database.get(key))
+            for key in ("telemetry", "receipts", "total")},
+        "requests": requests,
+    }
+
+
+def _sanitize_mqtt_cohort_timing(value):
+    if not isinstance(value, dict):
+        return None
+    return {
+        "reconciliation_started_at_utc": _mqtt_safe_utc_timestamp(
+            value.get("reconciliation_started_at_utc")),
+        "reconciliation_finished_at_utc": _mqtt_safe_utc_timestamp(
+            value.get("reconciliation_finished_at_utc")),
+        "reconciliation_finished_offset_ms": _mqtt_nonnegative_number(
+            value.get("reconciliation_finished_offset_ms")),
+        "reconciliation_elapsed_ms": _mqtt_nonnegative_number(value.get("reconciliation_elapsed_ms")),
+        "application_ack_ids_observed_at_utc": _mqtt_safe_utc_timestamp(
+            value.get("application_ack_ids_observed_at_utc")),
+        "application_ack_ids_observed_offset_ms": _mqtt_nonnegative_number(
+            value.get("application_ack_ids_observed_offset_ms")),
+        "last_application_ack_event_at_utc": _mqtt_safe_utc_timestamp(
+            value.get("last_application_ack_event_at_utc")),
+        "last_application_ack_event_offset_ms": _mqtt_signed_timing_ms(
+            value.get("last_application_ack_event_offset_ms")),
+        "durable_ack_commit_event_count": _mqtt_nonnegative_int(
+            value.get("durable_ack_commit_event_count"), maximum=1000000),
+        "last_durable_ack_commit_at_utc": _mqtt_safe_utc_timestamp(
+            value.get("last_durable_ack_commit_at_utc")),
+        "last_durable_ack_commit_offset_ms": _mqtt_signed_timing_ms(
+            value.get("last_durable_ack_commit_offset_ms")),
+        "all_durable_ack_commit_events_observed_at_utc": _mqtt_safe_utc_timestamp(
+            value.get("all_durable_ack_commit_events_observed_at_utc")),
+        "all_durable_ack_commit_events_observed_offset_ms": _mqtt_nonnegative_number(
+            value.get("all_durable_ack_commit_events_observed_offset_ms")),
+        "evidence_queries": _sanitize_mqtt_evidence_query_timing(value.get("evidence_queries")),
+    }
+
+
+def _sanitize_mqtt_history_seed_timing(value):
+    if not isinstance(value, dict):
+        return None
+    timestamp_keys = (
+        "record_creation_started_at_utc", "record_creation_finished_at_utc",
+        "sqlite_enqueue_started_at_utc", "sqlite_enqueue_finished_at_utc",
+        "reconciliation_wait_started_at_utc", "last_durable_ack_commit_at_utc",
+        "application_ack_ids_observed_at_utc", "independent_reconciliation_finished_at_utc",
+    )
+    duration_keys = (
+        "record_creation_elapsed_seconds", "sqlite_enqueue_elapsed_seconds",
+        "reconciliation_wait_started_after_record_creation_start_seconds",
+        "reconciliation_wait_started_after_record_creation_finish_seconds",
+        "reconciliation_wait_started_after_sqlite_enqueue_start_seconds",
+        "reconciliation_wait_started_after_sqlite_enqueue_finish_seconds",
+    )
+    signed_duration_keys = (
+        "last_durable_ack_commit_after_record_creation_start_seconds",
+        "last_durable_ack_commit_after_record_creation_finish_seconds",
+        "last_durable_ack_commit_after_sqlite_enqueue_start_seconds",
+        "last_durable_ack_commit_after_sqlite_enqueue_finish_seconds",
+    )
+    return {
+        **{key: _mqtt_safe_utc_timestamp(value.get(key)) for key in timestamp_keys},
+        **{key: _mqtt_nonnegative_number(value.get(key)) for key in duration_keys},
+        **{key: _mqtt_signed_timing_seconds(value.get(key)) for key in signed_duration_keys},
+        "record_count": _mqtt_nonnegative_int(value.get("record_count"), maximum=100000),
+    }
+
+
 def _sanitize_mqtt_phase_cohort_reconciliation(value):
     """Allowlist count-only cohort evidence; never export message IDs."""
     phases = ("historical_backlog", "mqtt_comparison", "broker_recovery", "http_comparison")
@@ -1773,6 +1892,7 @@ def _sanitize_mqtt_phase_cohort_reconciliation(value):
             "elapsed_seconds": _mqtt_nonnegative_number(item.get("elapsed_seconds")),
             "deadline_seconds": _mqtt_nonnegative_number(item.get("deadline_seconds")),
             "passed": item.get("passed") if isinstance(item.get("passed"), bool) else None,
+            "timing": _sanitize_mqtt_cohort_timing(item.get("timing")),
         }
     return result
 
@@ -1959,6 +2079,8 @@ def sanitize_gateway_mqtt(raw, requested=False):
         raw.get("initial_delivery_readiness"))
     clean["remote_latency_readiness_recovery"] = _sanitize_mqtt_remote_latency_readiness_recovery(
         raw.get("remote_latency_readiness_recovery"))
+    clean["history_seed_timing"] = _sanitize_mqtt_history_seed_timing(
+        raw.get("history_seed_timing"))
     clean["phase_cohort_reconciliation"] = _sanitize_mqtt_phase_cohort_reconciliation(
         raw.get("phase_cohort_reconciliation"))
     clean["failure_time_queue_measurements"] = _sanitize_mqtt_queue_diagnostic(
@@ -2844,6 +2966,10 @@ def main():
             or last_readiness_queue.get("retry_categories"))
         queue_after_source_stop = r.get("queue_after_source_stop") or {}
         queue_after_drain = r.get("queue_after_drain") or {}
+        history_seed_timing = r.get("history_seed_timing") or {}
+        historical_cohort = (r.get("phase_cohort_reconciliation") or {}).get("historical_backlog") or {}
+        historical_timing = historical_cohort.get("timing") or {}
+        historical_evidence_queries = historical_timing.get("evidence_queries") or {}
         rows += ["", "## Phase 2.5.2 protected Gateway MQTT transport",
             f"- Selected / status / passed / duration: {r.get('profile_selected')} / **{r.get('status')}** / {r.get('passed')} / {r.get('duration_seconds')} s",
             f"- Tested commit / report secret-free / final SQLite integrity: {r.get('tested_commit')} / {r.get('secret_free')} / {r.get('sqlite_integrity')}",
@@ -2873,6 +2999,9 @@ def main():
             f"- Readiness Paho errors / retry categories / reason codes: {json.dumps(readiness.get('paho_failure_summary'), sort_keys=True)} / {json.dumps(readiness_retry_categories, sort_keys=True)} / {json.dumps(readiness.get('reason_codes'), sort_keys=True)}",
             f"- Failure-time pending / in-flight / application-ACK progress / active consumer workers: {failure_queue.get('pending')} / {failure_queue.get('in_flight')} / {failure_sender_metrics.get('application_ack')} / {failure_consumer_metrics.get('worker_active')}",
             f"- Closed-cohort phase reconciliation (SHA-256/counts only): {json.dumps(r.get('phase_cohort_reconciliation'), sort_keys=True)}",
+            f"- Tarihsel kohort zaman çizgisi (3500 kayıt): oluşturma başlangıç/bitiş/süre {history_seed_timing.get('record_creation_started_at_utc')} / {history_seed_timing.get('record_creation_finished_at_utc')} / {history_seed_timing.get('record_creation_elapsed_seconds')} s; SQLite enqueue başlangıç/bitiş/süre {history_seed_timing.get('sqlite_enqueue_started_at_utc')} / {history_seed_timing.get('sqlite_enqueue_finished_at_utc')} / {history_seed_timing.get('sqlite_enqueue_elapsed_seconds')} s; uzlaştırma beklemesi başlangıç {history_seed_timing.get('reconciliation_wait_started_at_utc')} (oluşturma başlangıcı/bitişinden {history_seed_timing.get('reconciliation_wait_started_after_record_creation_start_seconds')} / {history_seed_timing.get('reconciliation_wait_started_after_record_creation_finish_seconds')} s; enqueue başlangıcı/bitişinden {history_seed_timing.get('reconciliation_wait_started_after_sqlite_enqueue_start_seconds')} / {history_seed_timing.get('reconciliation_wait_started_after_sqlite_enqueue_finish_seconds')} s sonra)",
+            f"- ACK ve uzlaştırma sınırları: son durable SQLite ACK commit {historical_timing.get('last_durable_ack_commit_at_utc')} (bekleme başlangıcına göre {historical_timing.get('last_durable_ack_commit_offset_ms')} ms; oluşturma başlangıcı/bitişi sonrasına göre {history_seed_timing.get('last_durable_ack_commit_after_record_creation_start_seconds')} / {history_seed_timing.get('last_durable_ack_commit_after_record_creation_finish_seconds')} s; enqueue başlangıcı/bitişi sonrasına göre {history_seed_timing.get('last_durable_ack_commit_after_sqlite_enqueue_start_seconds')} / {history_seed_timing.get('last_durable_ack_commit_after_sqlite_enqueue_finish_seconds')} s); testin tüm application-ACK ID’lerini gözlemesi {historical_timing.get('application_ack_ids_observed_at_utc')} ({historical_timing.get('application_ack_ids_observed_offset_ms')} ms); bağımsız ID uzlaştırmasının bitişi {historical_timing.get('reconciliation_finished_at_utc')} ({historical_timing.get('reconciliation_elapsed_ms')} ms, 180 s sınırı değişmeden)",
+            f"- Kanıt sorguları (teslimat ölçümünden ayrı raporlanan maliyet; deadline içinden çıkarılmaz): {historical_evidence_queries.get('request_count')} HTTP isteği / batch {historical_evidence_queries.get('batch_size')} / toplam HTTP {historical_evidence_queries.get('request_total_ms')} ms / DB telemetry {((historical_evidence_queries.get('database_query_ms') or {}).get('telemetry'))} ms / DB receipt {((historical_evidence_queries.get('database_query_ms') or {}).get('receipts'))} ms; istek başlangıç/bitiş kayıtları: {json.dumps(historical_evidence_queries.get('requests'), sort_keys=True)}",
             f"- Strict final queue pending after source stop / after drain / after graceful shutdown: {queue_after_source_stop.get('pending')} / {queue_after_drain.get('pending')} / {(r.get('queue_after_graceful_shutdown') or {}).get('pending')}",
             f"- Required scenario states: {json.dumps({key: value.get('status') for key, value in scenarios.items()}, sort_keys=True)}",
             f"- Security: tenant isolation {r.get('tenant_isolation_proven')}; unauthorized publish {r.get('unauthorized_publication_rejected')}; forged ACK {r.get('forged_ack_rejected')}; retained {r.get('retained_message_rejected')}; bad credentials {r.get('invalid_credentials_rejected')}; untrusted TLS {r.get('untrusted_tls_rejected')}",

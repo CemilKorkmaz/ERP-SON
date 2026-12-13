@@ -119,6 +119,7 @@ REMOTE_LATENCY_CONTROL_FILES = {
 REMOTE_LATENCY_MIN_MS = 1800
 REMOTE_LATENCY_MAX_MS = 3000
 EVIDENCE_BATCH_SIZE = 250
+EVIDENCE_MAX_BATCH_SIZE = 1000
 REPORT_MAX_BYTES = 2 * 1024 * 1024
 REPORT_FORBIDDEN = re.compile(
     r"(?i)(password|passwd|token|secret(?!_free)|credential(?!s?_rejected)|postgres(ql)?://|mqtts?://|"
@@ -848,12 +849,17 @@ def _pool_report(api_state: dict[str, Any], preflight: dict[str, Any],
 
 
 class _ApiClient:
-    def __init__(self, base_url: str, evidence_token: str):
+    def __init__(self, base_url: str, evidence_token: str, *,
+                 evidence_batch_size: int = EVIDENCE_BATCH_SIZE):
         import httpx
+        if (type(evidence_batch_size) is not int
+                or not 1 <= evidence_batch_size <= EVIDENCE_MAX_BATCH_SIZE):
+            raise ValueError("api_evidence_batch_size_outside_fixed_bound")
         self.httpx = httpx
         self.base_url = base_url.rstrip("/")
         self.client = httpx.Client(timeout=10, limits=httpx.Limits(
             max_connections=4, max_keepalive_connections=4))
+        self.evidence_batch_size = evidence_batch_size
         self.headers = {"X-ERPSON-MQTT-Test-Token": evidence_token}
         self.process_id: int | None = None
         self._session_lock = threading.Lock()
@@ -1159,7 +1165,8 @@ class _ApiClient:
 
     def query_evidence(self, message_ids: set[str], *, since_utc: str | None = None,
                        include_snapshots: bool = False,
-                       include_recent_identity_rows: bool = False) -> dict[str, Any]:
+                       include_recent_identity_rows: bool = False,
+                       timing_origin_monotonic_ns: int | None = None) -> dict[str, Any]:
         if not message_ids:
             raise RuntimeError("api_evidence_requires_message_ids")
         ids = sorted(message_ids)
@@ -1167,10 +1174,13 @@ class _ApiClient:
         snapshots: dict[str, dict[str, Any]] = {}
         recent_telemetry: list[str] | None = None
         recent_receipts: list[str] | None = None
+        request_timings: list[dict[str, Any]] = []
+        database_query_totals = {"telemetry": 0.0, "receipts": 0.0, "total": 0.0}
         peak = 0
-        for start in range(0, len(ids), EVIDENCE_BATCH_SIZE):
-            chunk = ids[start:start + EVIDENCE_BATCH_SIZE]
-            last = start + EVIDENCE_BATCH_SIZE >= len(ids)
+        batch_size = self.evidence_batch_size
+        for start in range(0, len(ids), batch_size):
+            chunk = ids[start:start + batch_size]
+            last = start + batch_size >= len(ids)
             body: dict[str, Any] = {
                 "tenant_id": TENANT_ID,
                 "factory_id": FACTORY_ID,
@@ -1181,11 +1191,15 @@ class _ApiClient:
             }
             if since_utc is not None and last:
                 body["since_utc"] = since_utc
+            request_started_ns = time.monotonic_ns()
+            request_started_utc = datetime.now(timezone.utc)
             response = self.client.post(self.base_url + "/health/mqtt-ingestion/evidence",
                 headers=self.headers, json=body)
             if response.status_code != 200:
                 raise RuntimeError("api_mqtt_evidence_query_failed")
             value = response.json()
+            request_finished_ns = time.monotonic_ns()
+            request_finished_utc = datetime.now(timezone.utc)
             if not isinstance(value, dict):
                 raise RuntimeError("api_mqtt_evidence_invalid")
             pid = value.get("api_process_id")
@@ -1201,6 +1215,29 @@ class _ApiClient:
             if type(peak_value) is not int or peak_value < 0:
                 raise RuntimeError("api_pool_peak_unavailable")
             peak = max(peak, peak_value)
+            raw_db_timing = value.get("database_evidence_query_ms")
+            if not isinstance(raw_db_timing, dict):
+                raise RuntimeError("api_evidence_query_timing_invalid")
+            db_timing: dict[str, float] = {}
+            for key in ("telemetry", "receipts", "total"):
+                candidate = raw_db_timing.get(key)
+                if (isinstance(candidate, bool) or not isinstance(candidate, (int, float))
+                        or not math.isfinite(candidate) or candidate < 0):
+                    raise RuntimeError("api_evidence_query_timing_invalid")
+                db_timing[key] = round(float(candidate), 3)
+                database_query_totals[key] += db_timing[key]
+            request_timings.append({
+                "request_index": len(request_timings) + 1,
+                "message_count": len(chunk),
+                "started_at_utc": request_started_utc.isoformat(),
+                "finished_at_utc": request_finished_utc.isoformat(),
+                "start_offset_ms": (round((request_started_ns - timing_origin_monotonic_ns) / 1_000_000, 3)
+                    if type(timing_origin_monotonic_ns) is int else None),
+                "end_offset_ms": (round((request_finished_ns - timing_origin_monotonic_ns) / 1_000_000, 3)
+                    if type(timing_origin_monotonic_ns) is int else None),
+                "http_elapsed_ms": round(max(0, request_finished_ns - request_started_ns) / 1_000_000, 3),
+                "database_query_ms": db_timing,
+            })
             chunk_records = value.get("records")
             expected_hashes = {_sha256(item) for item in chunk}
             if not isinstance(chunk_records, dict) or set(chunk_records) != expected_hashes:
@@ -1221,9 +1258,18 @@ class _ApiClient:
         expected_hashes = {_sha256(item) for item in ids}
         if set(records) != expected_hashes:
             raise RuntimeError("api_evidence_id_set_mismatch")
+        request_total_ms = round(sum(item["http_elapsed_ms"] for item in request_timings), 3)
         return {"records": records, "snapshots": snapshots, "peak_checked_out_connections": peak,
                 "recent_telemetry_ids_sha256": recent_telemetry,
-                "recent_receipt_ids_sha256": recent_receipts}
+                "recent_receipt_ids_sha256": recent_receipts,
+                "evidence_query_timing": {
+                    "batch_size": batch_size,
+                    "request_count": len(request_timings),
+                    "request_total_ms": request_total_ms,
+                    "database_query_ms": {key: round(value, 3)
+                        for key, value in database_query_totals.items()},
+                    "requests": request_timings,
+                }}
 
 
 class _AckProbe:
@@ -2656,35 +2702,72 @@ def _wait_id_cohort_reconciled(sqlite_path: Path, api_client: _ApiClient,
     remains active: it can become zero between polls and says nothing about which cohort
     reached the database. This gate retains its caller's deadline and requires each target
     ID to be generated, attempted, application-ACKed, durably acknowledged, persisted once,
-    receipted once, and absent from both outbox and error queue. It reports (but does not
-    mistake for failure) unrelated live work still queued at the observation point.
+    receipted once, and absent from both outbox and error queue. SQLite delivery time and
+    API/database verification time are measured separately, but both remain inside the same
+    end-to-end deadline. Unrelated live work is reported, never accepted as cohort proof.
     """
     if not message_ids:
         raise RuntimeError("mqtt_phase_reconciliation_cohort_empty")
     started = time.monotonic()
+    started_ns = time.monotonic_ns()
+    started_utc = datetime.now(timezone.utc)
     deadline = started + max(0.0, timeout)
     cohort = set(message_ids)
     fingerprint = _sha256("\n".join(sorted(cohort)))
     result: dict[str, Any] = {}
+    application_ack_observed_ns: int | None = None
+    application_ack_observed_utc: str | None = None
+    durable_commit_ids: set[str] = set()
+    last_durable_commit_ns: int | None = None
+    last_durable_commit_epoch: float | None = None
+    last_application_ack_event_ns: int | None = None
+    durable_commit_event_signatures: set[tuple[str, int]] = set()
+    durable_commit_event_count = 0
+    evidence_attempt_count = 0
+    evidence_batch_size: int | None = None
+    evidence_request_count = 0
+    evidence_request_total_ms = 0.0
+    evidence_database_query_totals = {"telemetry": 0.0, "receipts": 0.0, "total": 0.0}
+    evidence_request_rows: list[dict[str, Any]] = []
+    evidence_request_rows_truncated = False
     while True:
         snapshot = sqlite_mqtt_snapshot(sqlite_path)
+        snapshot_observed_ns = time.monotonic_ns()
+        snapshot_observed_utc = datetime.now(timezone.utc)
         if snapshot.get("available") is not True:
             raise RuntimeError("mqtt_phase_reconciliation_sqlite_unavailable")
         generated_ids = snapshot.get("generated_ids") if isinstance(snapshot.get("generated_ids"), set) else set()
         source_ids = snapshot.get("source_read_ids") if isinstance(snapshot.get("source_read_ids"), set) else set()
         attempted_ids = snapshot.get("attempted_ids") if isinstance(snapshot.get("attempted_ids"), set) else set()
         app_ack_ids = snapshot.get("application_ack_ids") if isinstance(snapshot.get("application_ack_ids"), set) else set()
+        event_rows = snapshot.get("event_rows") if isinstance(snapshot.get("event_rows"), list) else []
         if transport == "http":
             # HTTP control traffic has its own request/response audit events; MQTT publish and
             # application-ACK events are intentionally absent from this independent transport.
-            event_rows = snapshot.get("event_rows")
-            if isinstance(event_rows, list):
-                attempted_ids = {row[1] for row in event_rows
-                    if isinstance(row, (tuple, list)) and len(row) >= 2
-                    and row[0] == "http_request_started" and isinstance(row[1], str)}
-                app_ack_ids = {row[1] for row in event_rows
-                    if isinstance(row, (tuple, list)) and len(row) >= 2
-                    and row[0] == "http_response_received" and isinstance(row[1], str)}
+            attempted_ids = {row[1] for row in event_rows
+                if isinstance(row, (tuple, list)) and len(row) >= 2
+                and row[0] == "http_request_started" and isinstance(row[1], str)}
+            app_ack_ids = {row[1] for row in event_rows
+                if isinstance(row, (tuple, list)) and len(row) >= 2
+                and row[0] == "http_response_received" and isinstance(row[1], str)}
+        for row in event_rows:
+            if not isinstance(row, (tuple, list)) or len(row) < 4 or row[1] not in cohort:
+                continue
+            if row[0] == "sqlite_ack_commit_complete":
+                durable_commit_ids.add(row[1])
+                if type(row[3]) is int:
+                    durable_commit_event_signatures.add((row[1], row[3]))
+                    durable_commit_event_count = len(durable_commit_event_signatures)
+                    if last_durable_commit_ns is None or row[3] > last_durable_commit_ns:
+                        last_durable_commit_ns = row[3]
+                        last_durable_commit_epoch = (float(row[2]) if isinstance(row[2], (int, float))
+                            and not isinstance(row[2], bool) and math.isfinite(row[2]) else None)
+            elif row[0] == "mqtt_application_ack_received" and type(row[3]) is int:
+                last_application_ack_event_ns = (row[3] if last_application_ack_event_ns is None
+                    else max(last_application_ack_event_ns, row[3]))
+        if application_ack_observed_ns is None and cohort <= app_ack_ids:
+            application_ack_observed_ns = snapshot_observed_ns
+            application_ack_observed_utc = snapshot_observed_utc.isoformat()
         acknowledged_ids = snapshot.get("acknowledged_ids") if isinstance(snapshot.get("acknowledged_ids"), set) else set()
         outbound_ids = snapshot.get("outbound_ids") if isinstance(snapshot.get("outbound_ids"), set) else set()
         error_ids = snapshot.get("error_ids") if isinstance(snapshot.get("error_ids"), set) else set()
@@ -2693,7 +2776,46 @@ def _wait_id_cohort_reconciled(sqlite_path: Path, api_client: _ApiClient,
         receipt_ids: set[str] = set()
         duplicate_telemetry = duplicate_receipts = 0
         if api_query_performed:
-            api_evidence = api_client.query_evidence(cohort)
+            api_evidence = api_client.query_evidence(cohort,
+                timing_origin_monotonic_ns=started_ns)
+            query_timing = api_evidence.get("evidence_query_timing")
+            if isinstance(query_timing, dict):
+                evidence_attempt_count += 1
+                raw_batch_size = query_timing.get("batch_size")
+                if type(raw_batch_size) is int and 1 <= raw_batch_size <= EVIDENCE_MAX_BATCH_SIZE:
+                    evidence_batch_size = raw_batch_size
+                raw_request_count = query_timing.get("request_count")
+                if type(raw_request_count) is int and raw_request_count >= 0:
+                    evidence_request_count += raw_request_count
+                raw_request_total = query_timing.get("request_total_ms")
+                if (isinstance(raw_request_total, (int, float))
+                        and not isinstance(raw_request_total, bool)
+                        and math.isfinite(raw_request_total) and raw_request_total >= 0):
+                    evidence_request_total_ms += float(raw_request_total)
+                raw_db_totals = query_timing.get("database_query_ms")
+                if isinstance(raw_db_totals, dict):
+                    for key in evidence_database_query_totals:
+                        candidate = raw_db_totals.get(key)
+                        if (isinstance(candidate, (int, float)) and not isinstance(candidate, bool)
+                                and math.isfinite(candidate) and candidate >= 0):
+                            evidence_database_query_totals[key] += float(candidate)
+                raw_requests = query_timing.get("requests")
+                if isinstance(raw_requests, list):
+                    for request in raw_requests:
+                        if len(evidence_request_rows) >= 256:
+                            evidence_request_rows_truncated = True
+                            break
+                        if isinstance(request, dict):
+                            evidence_request_rows.append({
+                                "attempt_index": evidence_attempt_count,
+                                **request,
+                            })
+                    if type(raw_request_count) is int and raw_request_count > len(raw_requests):
+                        evidence_request_rows_truncated = True
+                elif type(raw_request_count) is int and raw_request_count > 0:
+                    evidence_request_rows_truncated = True
+                if query_timing.get("request_rows_truncated") is True:
+                    evidence_request_rows_truncated = True
             telemetry_ids, receipt_ids, duplicate_telemetry, duplicate_receipts = (
                 _api_records_to_sets(cohort, api_evidence))
         queue = snapshot.get("queue") if isinstance(snapshot.get("queue"), dict) else {}
@@ -2725,7 +2847,55 @@ def _wait_id_cohort_reconciled(sqlite_path: Path, api_client: _ApiClient,
             and duplicate_telemetry == 0 and duplicate_receipts == 0
             and not (cohort & outbound_ids) and not (cohort & error_ids))
         observed_at = time.monotonic()
-        result["elapsed_seconds"] = round(max(0.0, observed_at - started), 3)
+        finished_ns = time.monotonic_ns()
+        finished_utc = datetime.now(timezone.utc)
+        elapsed_seconds = round(max(0.0, observed_at - started), 3)
+        evidence_summary = {
+            "batch_size": evidence_batch_size,
+            "attempt_count": evidence_attempt_count,
+            "request_count": evidence_request_count,
+            "request_rows_truncated": evidence_request_rows_truncated,
+            "requests": evidence_request_rows,
+            "request_total_ms": round(evidence_request_total_ms, 3),
+            "database_query_ms": {key: round(value, 3)
+                for key, value in evidence_database_query_totals.items()},
+        }
+        def offset_ms(value: int | None) -> float | None:
+            if type(value) is not int:
+                return None
+            return round((value - started_ns) / 1_000_000, 3)
+        def epoch_utc(value: float | None) -> str | None:
+            if value is None or not math.isfinite(value):
+                return None
+            try:
+                return datetime.fromtimestamp(value, timezone.utc).isoformat()
+            except (OverflowError, OSError, ValueError):
+                return None
+        timing = {
+            "reconciliation_started_at_utc": started_utc.isoformat(),
+            "reconciliation_finished_at_utc": finished_utc.isoformat(),
+            "reconciliation_finished_offset_ms": offset_ms(finished_ns),
+            "reconciliation_elapsed_ms": round(elapsed_seconds * 1000, 3),
+            "application_ack_ids_observed_at_utc": application_ack_observed_utc,
+            "application_ack_ids_observed_offset_ms": offset_ms(application_ack_observed_ns),
+            "last_application_ack_event_at_utc": epoch_utc(
+                max((float(row[2]) for row in event_rows
+                    if isinstance(row, (tuple, list)) and len(row) >= 4
+                    and row[0] == "mqtt_application_ack_received" and row[1] in cohort
+                    and isinstance(row[2], (int, float)) and not isinstance(row[2], bool)
+                    and math.isfinite(row[2])), default=None)),
+            "last_application_ack_event_offset_ms": offset_ms(last_application_ack_event_ns),
+            "durable_ack_commit_event_count": durable_commit_event_count,
+            "last_durable_ack_commit_at_utc": epoch_utc(last_durable_commit_epoch),
+            "last_durable_ack_commit_offset_ms": offset_ms(last_durable_commit_ns),
+            "all_durable_ack_commit_events_observed_at_utc": (
+                snapshot_observed_utc.isoformat() if cohort <= durable_commit_ids else None),
+            "all_durable_ack_commit_events_observed_offset_ms": (
+                offset_ms(snapshot_observed_ns) if cohort <= durable_commit_ids else None),
+            "evidence_queries": evidence_summary,
+        }
+        result["elapsed_seconds"] = elapsed_seconds
+        result["timing"] = timing
         if reconciled and observed_at <= deadline:
             result["passed"] = True
             return result
@@ -3696,6 +3866,7 @@ def _new_report(args) -> dict[str, Any]:
         "broker_outage_seconds": None,
         "historical_seed_count": HISTORY_COUNT,
         "seeded_historical_count": 0,
+        "history_seed_timing": None,
         "sampled_and_historical_disjoint": False,
         "historical_manifest_unique": False,
         "sender_lifecycle_healthy": False,
@@ -3829,8 +4000,10 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
     remote_latency_queue_samples: list[dict[str, Any]] = []
     remote_latency_queue_sample_failures = 0
     remote_latency_sustained_stage_trace: dict[str, Any] | None = None
+    history_creation_started_utc: datetime | None = None
+    history_creation_started_mono = 0.0
     history_enqueue_started: datetime | None = None
-    history_enqueue_started_mono = history_drain_finished_mono = 0.0
+    history_enqueue_started_mono = history_enqueue_finished_mono = history_drain_finished_mono = 0.0
     outage_started_utc = outage_finished_utc = None
     outage_started_mono = outage_finished_mono = recovery_drain_finished_mono = 0.0
     outage_elapsed = recovery_elapsed = 0.0
@@ -4180,9 +4353,35 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
             raise RuntimeError("mqtt_initial_drain_delay_not_observed")
 
         stage = "historical_seed"
+        history_creation_started_utc = datetime.now(timezone.utc)
+        history_creation_started_mono = time.monotonic()
         history_messages = _history_rows()
         _write_history_manifest(history_manifest, history_messages)
         history_ids, history_manifest_rows = _read_history_manifest(history_manifest, history_messages)
+        history_creation_finished_utc = datetime.now(timezone.utc)
+        history_creation_finished_mono = time.monotonic()
+        report["history_seed_timing"] = {
+            "record_creation_started_at_utc": history_creation_started_utc.isoformat(),
+            "record_creation_finished_at_utc": history_creation_finished_utc.isoformat(),
+            "record_creation_elapsed_seconds": round(
+                history_creation_finished_mono - history_creation_started_mono, 3),
+            "record_count": len(history_ids),
+            "sqlite_enqueue_started_at_utc": None,
+            "sqlite_enqueue_finished_at_utc": None,
+            "sqlite_enqueue_elapsed_seconds": None,
+            "reconciliation_wait_started_at_utc": None,
+            "reconciliation_wait_started_after_record_creation_start_seconds": None,
+            "reconciliation_wait_started_after_record_creation_finish_seconds": None,
+            "reconciliation_wait_started_after_sqlite_enqueue_start_seconds": None,
+            "reconciliation_wait_started_after_sqlite_enqueue_finish_seconds": None,
+            "last_durable_ack_commit_at_utc": None,
+            "last_durable_ack_commit_after_record_creation_start_seconds": None,
+            "last_durable_ack_commit_after_record_creation_finish_seconds": None,
+            "last_durable_ack_commit_after_sqlite_enqueue_start_seconds": None,
+            "last_durable_ack_commit_after_sqlite_enqueue_finish_seconds": None,
+            "application_ack_ids_observed_at_utc": None,
+            "independent_reconciliation_finished_at_utc": None,
+        }
         if history_ids & initial_live_ids:
             raise RuntimeError("history_and_live_source_ids_overlap")
         report["historical_manifest_unique"] = len(history_ids) == HISTORY_COUNT
@@ -4200,6 +4399,14 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
             enqueued.add(store.enqueue(item))
         store.close()
         store = None
+        history_enqueue_finished_utc = datetime.now(timezone.utc)
+        history_enqueue_finished_mono = time.monotonic()
+        report["history_seed_timing"].update({
+            "sqlite_enqueue_started_at_utc": history_enqueue_started.isoformat(),
+            "sqlite_enqueue_finished_at_utc": history_enqueue_finished_utc.isoformat(),
+            "sqlite_enqueue_elapsed_seconds": round(
+                history_enqueue_finished_mono - history_enqueue_started_mono, 3),
+        })
         if enqueued != history_ids or len(enqueued) != HISTORY_COUNT:
             raise RuntimeError("historical_durable_enqueue_set_mismatch")
         report["seeded_historical_count"] = len(enqueued)
@@ -4403,11 +4610,68 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
         stage = "historical_backlog_drain"
         # Live polling remains active, so reconcile the closed offline-history ID cohort
         # rather than accepting a transient global zero between OPC UA poll batches.
+        history_reconciliation_call_started_utc = datetime.now(timezone.utc)
+        history_reconciliation_call_started_mono = time.monotonic()
+        seed_timing = report.get("history_seed_timing")
+        if isinstance(seed_timing, dict):
+            seed_timing.update({
+                "reconciliation_wait_started_at_utc": history_reconciliation_call_started_utc.isoformat(),
+                "reconciliation_wait_started_after_record_creation_start_seconds": round(
+                    history_reconciliation_call_started_mono - history_creation_started_mono, 3),
+                "reconciliation_wait_started_after_record_creation_finish_seconds": round(
+                    history_reconciliation_call_started_mono - history_creation_finished_mono, 3),
+                "reconciliation_wait_started_after_sqlite_enqueue_start_seconds": round(
+                    history_reconciliation_call_started_mono - history_enqueue_started_mono, 3),
+                "reconciliation_wait_started_after_sqlite_enqueue_finish_seconds": round(
+                    history_reconciliation_call_started_mono - history_enqueue_finished_mono, 3),
+            })
         history_reconciliation = _wait_id_cohort_reconciled(
             mqtt_sqlite, api_client, history_ids,
             timeout=HISTORICAL_BACKLOG_DRAIN_TIMEOUT_SECONDS,
             require_source_read=False)
         report["phase_cohort_reconciliation"]["historical_backlog"] = history_reconciliation
+        history_timing = history_reconciliation.get("timing")
+        history_timing = history_timing if isinstance(history_timing, dict) else {}
+        seed_timing = report.get("history_seed_timing")
+        if isinstance(seed_timing, dict):
+            wait_after_creation_start = (
+                history_reconciliation_call_started_mono - history_creation_started_mono)
+            wait_after_creation_finish = (
+                history_reconciliation_call_started_mono - history_creation_finished_mono)
+            wait_after_enqueue_start = (
+                history_reconciliation_call_started_mono - history_enqueue_started_mono)
+            wait_after_enqueue_finish = (
+                history_reconciliation_call_started_mono - history_enqueue_finished_mono)
+            commit_offset_ms = history_timing.get("last_durable_ack_commit_offset_ms")
+            commit_offset_seconds = (float(commit_offset_ms) / 1000
+                if isinstance(commit_offset_ms, (int, float))
+                and not isinstance(commit_offset_ms, bool) and math.isfinite(commit_offset_ms) else None)
+            seed_timing.update({
+                "reconciliation_wait_started_at_utc": history_timing.get("reconciliation_started_at_utc"),
+                "reconciliation_wait_started_after_record_creation_start_seconds": round(
+                    wait_after_creation_start, 3),
+                "reconciliation_wait_started_after_record_creation_finish_seconds": round(
+                    wait_after_creation_finish, 3),
+                "reconciliation_wait_started_after_sqlite_enqueue_start_seconds": round(
+                    wait_after_enqueue_start, 3),
+                "reconciliation_wait_started_after_sqlite_enqueue_finish_seconds": round(
+                    wait_after_enqueue_finish, 3),
+                "last_durable_ack_commit_at_utc": history_timing.get("last_durable_ack_commit_at_utc"),
+                "last_durable_ack_commit_after_record_creation_start_seconds": (
+                    round(wait_after_creation_start + commit_offset_seconds, 3)
+                    if commit_offset_seconds is not None else None),
+                "last_durable_ack_commit_after_record_creation_finish_seconds": (
+                    round(wait_after_creation_finish + commit_offset_seconds, 3)
+                    if commit_offset_seconds is not None else None),
+                "last_durable_ack_commit_after_sqlite_enqueue_start_seconds": (
+                    round(wait_after_enqueue_start + commit_offset_seconds, 3)
+                    if commit_offset_seconds is not None else None),
+                "last_durable_ack_commit_after_sqlite_enqueue_finish_seconds": (
+                    round(wait_after_enqueue_finish + commit_offset_seconds, 3)
+                    if commit_offset_seconds is not None else None),
+                "application_ack_ids_observed_at_utc": history_timing.get("application_ack_ids_observed_at_utc"),
+                "independent_reconciliation_finished_at_utc": history_timing.get("reconciliation_finished_at_utc"),
+            })
         if history_reconciliation.get("passed") is not True:
             raise TimeoutError("mqtt_history_backlog_drain_timeout")
         history_drain_finished_mono = time.monotonic()

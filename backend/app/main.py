@@ -48,6 +48,7 @@ _INGESTION_STAGES = {"gateway_authorization", "auth_pool_checkout", "auth_connec
 _SAFE_EXCEPTION_CLASSES = {"IntegrityError", "OperationalError", "ProgrammingError", "DatabaseError",
     "TimeoutError", "PoolTimeout", "ConnectionError", "ConnectionResetError", "InterfaceError",
     "DataError", "SerializationFailure", "DeadlockDetected", "LockNotAvailable"}
+MQTT_EVIDENCE_MAX_IDS = 1000
 
 
 def _sqlstate_from_exception(exc: BaseException) -> str | None:
@@ -993,7 +994,8 @@ class MqttEvidenceRequest(BaseModel):
     tenant_id: str = Field(min_length=1, max_length=100)
     factory_id: str = Field(min_length=1, max_length=100)
     gateway_id: str = Field(min_length=1, max_length=100)
-    message_ids: list[UUID] = Field(min_length=1, max_length=250)
+    # Keep each scoped Postgres IN query bounded well below the server bind-parameter limit.
+    message_ids: list[UUID] = Field(min_length=1, max_length=MQTT_EVIDENCE_MAX_IDS)
     include_snapshots: bool = False
     since_utc: datetime | None = None
     include_recent_identity_rows: bool = False
@@ -1022,11 +1024,16 @@ def mqtt_ingestion_evidence(body: MqttEvidenceRequest,
     if len(raw_ids) != len(set(raw_ids)):
         raise HTTPException(422, "Duplicate evidence identifiers are not accepted")
     fingerprints = {value: hashlib.sha256(value.encode("utf-8")).hexdigest() for value in raw_ids}
+    database_evidence_query_ms: dict[str, float] = {}
     with SessionLocal() as db:
+        query_started_ns = time.perf_counter_ns()
         telemetry_counts = db.execute(select(Telemetry.message_id, func.count(Telemetry.id))
             .where(Telemetry.message_id.in_(raw_ids), Telemetry.tenant_id == body.tenant_id,
                 Telemetry.factory_id == body.factory_id, Telemetry.gateway_id == body.gateway_id)
             .group_by(Telemetry.message_id)).all()
+        database_evidence_query_ms["telemetry"] = round(
+            max(0, time.perf_counter_ns() - query_started_ns) / 1_000_000, 3)
+        query_started_ns = time.perf_counter_ns()
         receipt_counts = db.execute(select(TelemetryIngestionReceipt.message_id,
                 func.count(TelemetryIngestionReceipt.message_id))
             .where(TelemetryIngestionReceipt.message_id.in_(raw_ids),
@@ -1034,6 +1041,10 @@ def mqtt_ingestion_evidence(body: MqttEvidenceRequest,
                 TelemetryIngestionReceipt.factory_id == body.factory_id,
                 TelemetryIngestionReceipt.gateway_id == body.gateway_id)
             .group_by(TelemetryIngestionReceipt.message_id)).all()
+        database_evidence_query_ms["receipts"] = round(
+            max(0, time.perf_counter_ns() - query_started_ns) / 1_000_000, 3)
+        database_evidence_query_ms["total"] = round(
+            database_evidence_query_ms["telemetry"] + database_evidence_query_ms["receipts"], 3)
         telemetry_by_id = {str(message_id): int(count) for message_id, count in telemetry_counts}
         receipt_by_id = {str(message_id): int(count) for message_id, count in receipt_counts}
         snapshot_evidence = {}
@@ -1083,6 +1094,7 @@ def mqtt_ingestion_evidence(body: MqttEvidenceRequest,
         "api_pool_size": pool["configured_pool_size"],
         "max_overflow": pool["configured_max_overflow"],
         "current_runtime_role_sessions": runtime_role_sessions,
+        "database_evidence_query_ms": database_evidence_query_ms,
         "records": {fingerprints[message_id]: {
             "telemetry_rows": telemetry_by_id.get(message_id, 0),
             "receipt_rows": receipt_by_id.get(message_id, 0),

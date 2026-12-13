@@ -200,9 +200,10 @@ def test_transient_global_zero_does_not_complete_live_source_phase_cohort(tmp_pa
     monkeypatch.setattr(runner, "sqlite_mqtt_snapshot", snapshot)
 
     class _ApiClient:
-        def query_evidence(self, ids):
+        def query_evidence(self, ids, **kwargs):
             calls["api"] += 1
             assert ids == {message_id}
+            assert type(kwargs.get("timing_origin_monotonic_ns")) is int
             return {"records": {runner._sha256(message_id): {
                 "telemetry_rows": 1, "receipt_rows": 1}}}
 
@@ -242,9 +243,10 @@ def test_http_phase_cohort_uses_http_receipts_and_tolerates_unrelated_live_queue
     class _ApiClient:
         calls = 0
 
-        def query_evidence(self, ids):
+        def query_evidence(self, ids, **kwargs):
             self.calls += 1
             assert ids == {message_id}
+            assert type(kwargs.get("timing_origin_monotonic_ns")) is int
             return {"records": {runner._sha256(message_id): {
                 "telemetry_rows": 1, "receipt_rows": 1}}}
 
@@ -281,7 +283,7 @@ def test_phase_cohort_reconciliation_cannot_pass_after_its_deadline(tmp_path, mo
     monkeypatch.setattr(runner.time, "monotonic", lambda: next(clock))
 
     class _ApiClient:
-        def query_evidence(self, ids):
+        def query_evidence(self, ids, **kwargs):
             assert ids == {message_id}
             return {"records": {runner._sha256(message_id): {
                 "telemetry_rows": 1, "receipt_rows": 1}}}
@@ -291,6 +293,80 @@ def test_phase_cohort_reconciliation_cannot_pass_after_its_deadline(tmp_path, mo
     assert result["passed"] is False
     assert result["elapsed_seconds"] == 1.1
     assert result["deadline_seconds"] == 1.0
+
+
+def test_phase_cohort_deadline_includes_evidence_and_reports_ack_boundaries(tmp_path, monkeypatch):
+    import phase252_gateway_mqtt_acceptance as runner
+
+    message_id = "00000000-0000-4000-8000-000000000255"
+    committed_ns = time.monotonic_ns() - 5_000_000
+    ack_event_ns = committed_ns + 1_000_000
+    recorded_at = time.time() - 0.004
+    monkeypatch.setattr(runner, "sqlite_mqtt_snapshot", lambda _path: {
+        "available": True,
+        "generated_ids": {message_id}, "source_read_ids": set(),
+        "attempted_ids": {message_id}, "application_ack_ids": {message_id},
+        "acknowledged_ids": {message_id}, "outbound_ids": set(), "error_ids": set(),
+        "event_rows": [
+            ("mqtt_application_ack_received", message_id, recorded_at, ack_event_ns, 1.0, None),
+            ("sqlite_ack_commit_complete", message_id, recorded_at + 0.001,
+                committed_ns, 1.0, None),
+        ],
+        "queue": {"pending": 0},
+    })
+
+    class _SlowEvidenceClient:
+        def query_evidence(self, ids, *, timing_origin_monotonic_ns):
+            assert ids == {message_id}
+            request_started_ns = time.monotonic_ns()
+            request_started_utc = datetime.now(timezone.utc).isoformat()
+            time.sleep(0.03)
+            request_finished_ns = time.monotonic_ns()
+            request_finished_utc = datetime.now(timezone.utc).isoformat()
+            elapsed_ms = (request_finished_ns - request_started_ns) / 1_000_000
+            return {
+                "records": {runner._sha256(message_id): {
+                    "telemetry_rows": 1, "receipt_rows": 1}},
+                "evidence_query_timing": {
+                    "batch_size": 1000, "request_count": 1,
+                    "request_total_ms": round(elapsed_ms, 3),
+                    "database_query_ms": {"telemetry": 8.0, "receipts": 9.0, "total": 17.0},
+                    "request_rows_truncated": False,
+                    "requests": [{
+                        "request_index": 1, "message_count": 1,
+                        "started_at_utc": request_started_utc,
+                        "finished_at_utc": request_finished_utc,
+                        "start_offset_ms": round(
+                            (request_started_ns - timing_origin_monotonic_ns) / 1_000_000, 3),
+                        "end_offset_ms": round(
+                            (request_finished_ns - timing_origin_monotonic_ns) / 1_000_000, 3),
+                        "http_elapsed_ms": round(elapsed_ms, 3),
+                        "database_query_ms": {"telemetry": 8.0, "receipts": 9.0, "total": 17.0},
+                    }],
+                },
+            }
+
+    result = _wait_id_cohort_reconciled(tmp_path / "unused-timing.sqlite3",
+        _SlowEvidenceClient(), {message_id}, timeout=0.01,
+        require_source_read=False, poll_interval=0.001)
+
+    assert result["passed"] is False
+    assert result["elapsed_seconds"] >= 0.03
+    assert result["elapsed_seconds"] > result["deadline_seconds"]
+    timing = result["timing"]
+    assert timing["last_durable_ack_commit_offset_ms"] < 0
+    assert timing["last_application_ack_event_offset_ms"] < 0
+    assert timing["application_ack_ids_observed_offset_ms"] >= 0
+    assert timing["reconciliation_finished_offset_ms"] >= 30
+    assert timing["durable_ack_commit_event_count"] == 1
+    evidence = timing["evidence_queries"]
+    assert evidence["batch_size"] == 1000
+    assert evidence["request_count"] == 1
+    assert evidence["database_query_ms"] == {
+        "telemetry": 8.0, "receipts": 9.0, "total": 17.0}
+    assert evidence["requests"][0]["started_at_utc"]
+    assert evidence["requests"][0]["finished_at_utc"]
+    assert evidence["requests"][0]["end_offset_ms"] > evidence["requests"][0]["start_offset_ms"]
 
 
 def test_initial_delivery_readiness_capture_accepts_bounded_nonempty_queue(tmp_path, monkeypatch):
@@ -406,6 +482,88 @@ def test_synthetic_ack_stage_trace_join_hashes_ids_and_keeps_publish_semantics_b
     assert trace["records"][0]["consumer_events"][0]["paho_return_code"] == 0
     encoded = json.dumps(trace)
     assert message_id not in encoded and "MUST_NOT_LEAK" not in encoded
+
+
+@pytest.mark.parametrize(("batch_size", "expected_requests"), [(250, 14), (1000, 4)])
+def test_api_client_evidence_batching_preserves_full_cohort_and_request_timings(
+        batch_size, expected_requests):
+    from phase252_gateway_mqtt_acceptance import _ApiClient, _sha256
+
+    cohort = {f"00000000-0000-4000-8000-{index:012d}" for index in range(1, 3501)}
+
+    class _Response:
+        status_code = 200
+
+        def __init__(self, payload):
+            self.payload = payload
+
+        def json(self):
+            return self.payload
+
+    class _HttpClient:
+        def __init__(self):
+            self.requests = []
+
+        def post(self, url, *, headers, json):
+            chunk = json["message_ids"]
+            self.requests.append({"url": url, "headers": headers, "body": json})
+            return _Response({
+                "api_process_id": 987,
+                "shared_api_mqtt_engine": True,
+                "api_pool_size": 3,
+                "max_overflow": 0,
+                "current_runtime_role_sessions": 1,
+                "peak_checked_out_connections": 1,
+                "database_evidence_query_ms": {
+                    "telemetry": 1.25, "receipts": 2.5, "total": 3.75,
+                },
+                "records": {_sha256(message_id): {
+                    "telemetry_rows": 1, "receipt_rows": 1,
+                } for message_id in chunk},
+            })
+
+    client = _ApiClient.__new__(_ApiClient)
+    client.base_url = "http://testserver"
+    client.headers = {"X-ERPSON-MQTT-Test-Token": "test-token-not-a-secret"}
+    client.process_id = 987
+    client.evidence_batch_size = batch_size
+    client._session_lock = threading.Lock()
+    client._peak_runtime_role_sessions = 0
+    client._runtime_session_sample_count = 0
+    client._runtime_session_monitor_errors = 0
+    client.client = _HttpClient()
+
+    origin_ns = time.monotonic_ns()
+    evidence = client.query_evidence(cohort, timing_origin_monotonic_ns=origin_ns)
+    timing = evidence["evidence_query_timing"]
+
+    assert timing["batch_size"] == batch_size
+    assert timing["request_count"] == expected_requests
+    assert len(client.client.requests) == expected_requests
+    assert sum(len(item["body"]["message_ids"]) for item in client.client.requests) == 3500
+    assert max(len(item["body"]["message_ids"]) for item in client.client.requests) == batch_size
+    assert len(evidence["records"]) == 3500
+    assert set(evidence["records"]) == {_sha256(message_id) for message_id in cohort}
+    assert timing["database_query_ms"] == {
+        "telemetry": round(1.25 * expected_requests, 3),
+        "receipts": round(2.5 * expected_requests, 3),
+        "total": round(3.75 * expected_requests, 3),
+    }
+    assert len(timing["requests"]) == expected_requests
+    assert all(item["started_at_utc"] and item["finished_at_utc"] for item in timing["requests"])
+    assert all(item["end_offset_ms"] >= item["start_offset_ms"] for item in timing["requests"])
+    assert all(item["database_query_ms"]["total"] == 3.75 for item in timing["requests"])
+
+
+def test_api_client_rejects_unbounded_evidence_batch_size():
+    from phase252_gateway_mqtt_acceptance import _ApiClient
+
+    with pytest.raises(ValueError, match="api_evidence_batch_size_outside_fixed_bound"):
+        _ApiClient("http://testserver", "token", evidence_batch_size=1001)
+    with pytest.raises(ValueError, match="api_evidence_batch_size_outside_fixed_bound"):
+        _ApiClient("http://testserver", "token", evidence_batch_size=0)
+    with pytest.raises(ValueError, match="api_evidence_batch_size_outside_fixed_bound"):
+        _ApiClient("http://testserver", "token", evidence_batch_size=True)
 
 
 def test_api_client_resets_only_a_valid_bounded_synthetic_trace_window():
@@ -1539,6 +1697,106 @@ def test_remote_latency_readiness_recovery_records_capture_and_fails_closed():
         recovered_from_remote_latency=lambda: pytest.fail("unexpected recovery wait"))
     assert not_needed["attempted"] is False
     assert _remote_latency_readiness_recovery_failed(not_needed) is False
+
+
+def test_mqtt_historical_timing_report_is_allowlisted_without_ids():
+    from cloud_integration_report import sanitize_gateway_mqtt
+
+    stamp = datetime.now(timezone.utc).isoformat()
+    private_id = "00000000-0000-4000-8000-000000009999"
+    requests = [{
+        "attempt_index": 1,
+        "request_index": index + 1,
+        "message_count": 250,
+        "started_at_utc": stamp,
+        "finished_at_utc": stamp,
+        "start_offset_ms": index * 10.0,
+        "end_offset_ms": index * 10.0 + 5.0,
+        "http_elapsed_ms": 5.0,
+        "database_query_ms": {"telemetry": 1.0, "receipts": 2.0, "total": 3.0},
+        "message_id": private_id,
+        "credential": "must-not-survive",
+    } for index in range(14)]
+    raw = {
+        "history_seed_timing": {
+            "record_creation_started_at_utc": stamp,
+            "record_creation_finished_at_utc": stamp,
+            "record_creation_elapsed_seconds": 0.25,
+            "record_count": 3500,
+            "sqlite_enqueue_started_at_utc": stamp,
+            "sqlite_enqueue_finished_at_utc": stamp,
+            "sqlite_enqueue_elapsed_seconds": 1.5,
+            "reconciliation_wait_started_at_utc": stamp,
+            "reconciliation_wait_started_after_record_creation_start_seconds": 120.0,
+            "reconciliation_wait_started_after_record_creation_finish_seconds": 119.75,
+            "reconciliation_wait_started_after_sqlite_enqueue_start_seconds": 1.5,
+            "reconciliation_wait_started_after_sqlite_enqueue_finish_seconds": 0.0,
+            "last_durable_ack_commit_at_utc": stamp,
+            "last_durable_ack_commit_after_record_creation_start_seconds": 179.0,
+            "last_durable_ack_commit_after_record_creation_finish_seconds": 178.75,
+            "last_durable_ack_commit_after_sqlite_enqueue_start_seconds": 60.5,
+            "last_durable_ack_commit_after_sqlite_enqueue_finish_seconds": 59.0,
+            "application_ack_ids_observed_at_utc": stamp,
+            "independent_reconciliation_finished_at_utc": stamp,
+            "unexpected_private_data": private_id,
+        },
+        "phase_cohort_reconciliation": {"historical_backlog": {
+            "cohort_id_set_sha256": "a" * 64,
+            "cohort_count": 3500,
+            "elapsed_seconds": 182.864,
+            "deadline_seconds": 180.0,
+            "passed": False,
+            "timing": {
+                "reconciliation_started_at_utc": stamp,
+                "reconciliation_finished_at_utc": stamp,
+                "reconciliation_finished_offset_ms": 182864.0,
+                "reconciliation_elapsed_ms": 182864.0,
+                "application_ack_ids_observed_at_utc": stamp,
+                "application_ack_ids_observed_offset_ms": 15000.0,
+                "last_application_ack_event_at_utc": stamp,
+                "last_application_ack_event_offset_ms": -5000.0,
+                "durable_ack_commit_event_count": 3500,
+                "last_durable_ack_commit_at_utc": stamp,
+                "last_durable_ack_commit_offset_ms": -6000.0,
+                "all_durable_ack_commit_events_observed_at_utc": stamp,
+                "all_durable_ack_commit_events_observed_offset_ms": 1.0,
+                "evidence_queries": {
+                    "batch_size": 250,
+                    "attempt_count": 1,
+                    "request_count": 14,
+                    "request_rows_truncated": False,
+                    "request_total_ms": 70000.0,
+                    "database_query_ms": {"telemetry": 10000.0, "receipts": 20000.0,
+                        "total": 30000.0},
+                    "requests": requests,
+                },
+                "private_message_id": private_id,
+            },
+        }},
+    }
+
+    clean = sanitize_gateway_mqtt(raw, requested=True)
+    timing = clean["phase_cohort_reconciliation"]["historical_backlog"]["timing"]
+    evidence = timing["evidence_queries"]
+
+    assert clean["history_seed_timing"]["record_count"] == 3500
+    assert clean["history_seed_timing"]["record_creation_elapsed_seconds"] == 0.25
+    assert clean["history_seed_timing"]["reconciliation_wait_started_at_utc"] == stamp
+    assert clean["history_seed_timing"][
+        "reconciliation_wait_started_after_record_creation_finish_seconds"] == 119.75
+    assert clean["history_seed_timing"][
+        "last_durable_ack_commit_after_sqlite_enqueue_finish_seconds"] == 59.0
+    assert timing["last_durable_ack_commit_offset_ms"] == -6000.0
+    assert timing["last_application_ack_event_offset_ms"] == -5000.0
+    assert timing["reconciliation_elapsed_ms"] == 182864.0
+    assert evidence["request_count"] == 14 and len(evidence["requests"]) == 14
+    assert evidence["database_query_ms"] == {
+        "telemetry": 10000.0, "receipts": 20000.0, "total": 30000.0}
+    assert all("message_id" not in item and "credential" not in item
+        for item in evidence["requests"])
+    rendered = json.dumps(clean)
+    assert private_id not in rendered and "must-not-survive" not in rendered
+    assert "unexpected_private_data" not in rendered
 
 
 def test_remote_latency_readiness_recovery_summary_is_sanitized():

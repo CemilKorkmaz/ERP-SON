@@ -9,6 +9,8 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
+import pytest
+from pydantic import ValidationError
 from sqlalchemy import delete
 
 from backend.app import main
@@ -124,6 +126,16 @@ def test_mqtt_health_route_is_cloud_test_only_and_reports_bounded_consumer(monke
         headers={"X-ERPSON-MQTT-Test-Token": token}).status_code == 503
 
 
+def test_mqtt_evidence_request_keeps_batch_bound_below_postgres_parameter_limit():
+    valid_ids = [str(uuid.uuid4()) for _ in range(main.MQTT_EVIDENCE_MAX_IDS)]
+    request = main.MqttEvidenceRequest.model_validate({**IDENTITY, "message_ids": valid_ids})
+    assert len(request.message_ids) == main.MQTT_EVIDENCE_MAX_IDS
+
+    with pytest.raises(ValidationError):
+        main.MqttEvidenceRequest.model_validate({**IDENTITY,
+            "message_ids": valid_ids + [str(uuid.uuid4())]})
+
+
 def test_mqtt_evidence_route_gates_access_and_returns_scoped_hash_only_evidence(monkeypatch):
     client = TestClient(main.app)
     message_id = str(uuid.uuid4())
@@ -216,6 +228,12 @@ def test_mqtt_evidence_route_gates_access_and_returns_scoped_hash_only_evidence(
         assert result["api_process_id"] > 0
         assert result["shared_api_mqtt_engine"] is True
         assert result["current_runtime_role_sessions"] == 3
+        query_timing = result["database_evidence_query_ms"]
+        assert set(query_timing) == {"telemetry", "receipts", "total"}
+        assert all(isinstance(value, (int, float)) and not isinstance(value, bool)
+            and value >= 0 for value in query_timing.values())
+        assert query_timing["total"] == round(
+            query_timing["telemetry"] + query_timing["receipts"], 3)
         assert result["records"] == {
             own_hash: {"telemetry_rows": 1, "receipt_rows": 1},
             other_hash: {"telemetry_rows": 0, "receipt_rows": 0},

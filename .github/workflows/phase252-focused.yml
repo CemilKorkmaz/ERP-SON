@@ -103,6 +103,13 @@ jobs:
           tests/test_phase252_runner_contract.py
           tests/test_phase252_workflow_contract.py
           tests/test_cloud_ci_setup.py
+      - name: Reproduce Phase 2.5.2 evidence-query cost with controlled disposable PostgreSQL delay
+        if: always()
+        env:
+          ERPSON_PHASE252_REMOTE_TXN_LATENCY_TEST: '0'
+        run: >-
+          pytest -q -s --tb=short
+          tests/integration/test_gateway_cloud_backlog.py::test_phase252_evidence_query_cost_is_measured_on_disposable_postgres
       - name: Verify same-machine persistence overlaps the disposable insert delay safely
         if: always()
         env:
@@ -267,6 +274,7 @@ jobs:
               "precommit_probe": report.get("precommit_probe_diagnostic"),
               "delay_probe": readiness.get("delay_probe"),
               "final_queue_after_graceful_shutdown": queue,
+              "history_seed_timing": report.get("history_seed_timing"),
               "phase_cohort_reconciliation": report.get("phase_cohort_reconciliation"),
               "sustained_delay": delay,
               "remote_transaction_latency": remote_summary,
