@@ -104,18 +104,21 @@ jobs:
           tests/test_phase252_workflow_contract.py
           tests/test_cloud_ci_setup.py
       - name: Verify same-machine persistence overlaps the disposable insert delay safely
+        if: always()
         env:
           ERPSON_PHASE252_REMOTE_TXN_LATENCY_TEST: '1'
         run: >-
           pytest -q -s --tb=short
           tests/integration/test_gateway_cloud_backlog.py::test_phase252_same_machine_trigger_transactions_overlap_before_snapshot_lock
       - name: Verify concurrent multi-machine batches preserve ordered PostgreSQL snapshots
+        if: always()
         env:
           ERPSON_PHASE252_REMOTE_TXN_LATENCY_TEST: '1'
         run: >-
           pytest -q -s --tb=short
           tests/integration/test_gateway_cloud_backlog.py::test_phase252_concurrent_multimachine_batches_keep_ordered_snapshots
       - name: Run the protected MQTT CLI contract with real Gateway, OPC UA, TLS MQTT, SQLite, FastAPI, and disposable PostgreSQL
+        if: always()
         env:
           ERPSON_PHASE252_REMOTE_TXN_LATENCY_TEST: '1'
         shell: bash

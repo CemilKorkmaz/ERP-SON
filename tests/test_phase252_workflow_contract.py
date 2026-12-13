@@ -175,8 +175,13 @@ def test_focused_workflow_keeps_cloud_mqtt_opt_in_and_adds_secret_free_disposabl
     assert "ERPSON_CLOUD_RUNTIME_DATABASE_URL" not in workflow
     assert "ERPSON_CLOUD_CLEANUP_DATABASE_URL" not in workflow
     assert "tests/test_phase252_api_routes.py" in workflow
-    assert "test_phase252_same_machine_trigger_transactions_overlap_before_snapshot_lock" in workflow
-    assert "test_phase252_concurrent_multimachine_batches_keep_ordered_snapshots" in workflow
+    for step_name in (
+            "Verify same-machine persistence overlaps the disposable insert delay safely",
+            "Verify concurrent multi-machine batches preserve ordered PostgreSQL snapshots",
+            "Run the protected MQTT CLI contract with real Gateway, OPC UA, TLS MQTT, SQLite, FastAPI, and disposable PostgreSQL"):
+        step = re.search(r"(?ms)^      - name: " + re.escape(step_name)
+            + r"\n(?P<step>.*?)(?=^      - name:|\Z)", workflow)
+        assert step and "if: always()" in step["step"], step_name
     assert "advisory_lock_wait_timing_ms" in workflow
     assert "snapshot_lock_wait_timing_ms" in workflow
     integration_source = (ROOT / "tests/integration/test_gateway_cloud_backlog.py").read_text(encoding="utf-8")
