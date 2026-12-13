@@ -42,12 +42,20 @@ class ApiFaultAndDelayASGI:
         self.observed_delays: list[float] = []
         self.response_summaries: list[dict] = []
         self.request_starts: list[tuple[str, float]] = []
+        self.api_request_records: list[dict] = []
+        self.response_delay_records: list[dict] = []
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
         path = scope.get("path", "")
+        headers = {key.lower(): value for key, value in scope.get("headers", [])}
+        batch_fingerprint = headers.get(b"x-gateway-diagnostic-batch", b"").decode("ascii", "ignore")
+        request_fingerprint = headers.get(b"x-gateway-diagnostic-request", b"").decode("ascii", "ignore")
+        if not re.fullmatch(r"[0-9a-f]{20}", batch_fingerprint): batch_fingerprint = ""
+        if not re.fullmatch(r"[0-9a-f]{20}", request_fingerprint): request_fingerprint = ""
+        api_receive_ns = time.monotonic_ns()
         if path == "/api/telemetry/ingest/batch":
             self.request_starts.append((path, time.monotonic()))
         if path == "/api/telemetry/ingest/batch" and self.fail_next_batch:
@@ -58,11 +66,19 @@ class ApiFaultAndDelayASGI:
                                     (b"content-length", str(len(body)).encode())]})
             await send({"type": "http.response.body", "body": body})
             self.response_summaries.append({"status": 503, "result_statuses": []})
+            response_sent_ns = time.monotonic_ns()
+            if request_fingerprint:
+                self.api_request_records.append({"request_fingerprint": request_fingerprint,
+                    "batch_fingerprint": batch_fingerprint or None, "api_received_monotonic_ns": api_receive_ns,
+                    "app_complete_monotonic_ns": None, "response_sent_monotonic_ns": response_sent_ns,
+                    "status": 503, "delay_seconds_requested": 0.0,
+                    "delay_started_monotonic_ns": None, "delay_completed_monotonic_ns": None})
             return
         messages = []
         async def capture(message):
             messages.append(message)
         await self.app(scope, receive, capture)
+        app_complete_ns = time.monotonic_ns()
         response_start = next((item for item in messages if item.get("type") == "http.response.start"), {})
         summary = {"status": int(response_start.get("status", 0)), "result_statuses": [], "error_categories": []}
         for response_body in (item.get("body", b"") for item in messages if item.get("type") == "http.response.body"):
@@ -93,7 +109,19 @@ class ApiFaultAndDelayASGI:
             self.dropped_committed_responses += 1
             # Hold the completed response past the sender's five-second read timeout.
             # The real API transaction has committed; the sender never receives its ACK.
+            delay_start_ns = time.monotonic_ns()
             await asyncio.sleep(6.0)
+            delay_end_ns = time.monotonic_ns()
+            response_sent_ns = time.monotonic_ns()
+            if request_fingerprint:
+                self.api_request_records.append({"request_fingerprint": request_fingerprint,
+                    "batch_fingerprint": batch_fingerprint or None, "api_received_monotonic_ns": api_receive_ns,
+                    "app_complete_monotonic_ns": app_complete_ns, "response_sent_monotonic_ns": response_sent_ns,
+                    "status": summary["status"], "delay_seconds_requested": 6.0,
+                    "delay_started_monotonic_ns": delay_start_ns, "delay_completed_monotonic_ns": delay_end_ns})
+                self.response_delay_records.append({"request_fingerprint": request_fingerprint,
+                    "batch_fingerprint": batch_fingerprint or None, "delay_seconds_requested": 6.0,
+                    "delay_started_monotonic_ns": delay_start_ns, "delay_completed_monotonic_ns": delay_end_ns})
             return
         delay = 0.0
         if path == "/api/telemetry/ingest/batch" and self.response_delays:
@@ -116,8 +144,11 @@ class ApiFaultAndDelayASGI:
                             break
                 except (ValueError, TypeError):
                     pass
+        delay_start_ns = delay_end_ns = None
         if delay:
+            delay_start_ns = time.monotonic_ns()
             await asyncio.sleep(delay)
+            delay_end_ns = time.monotonic_ns()
             self.observed_delays.append(delay)
         for message in messages:
             if message.get("type") == "http.response.start":
@@ -128,6 +159,21 @@ class ApiFaultAndDelayASGI:
                 headers.append((b"content-length", str(len(body)).encode()))
                 message["headers"] = headers
             await send(message)
+        response_sent_ns = time.monotonic_ns()
+        if request_fingerprint:
+            record = {"request_fingerprint": request_fingerprint,
+                "batch_fingerprint": batch_fingerprint or None,
+                "api_received_monotonic_ns": api_receive_ns,
+                "app_complete_monotonic_ns": app_complete_ns,
+                "response_sent_monotonic_ns": response_sent_ns,
+                "status": summary["status"], "delay_seconds_requested": float(delay),
+                "delay_started_monotonic_ns": delay_start_ns,
+                "delay_completed_monotonic_ns": delay_end_ns}
+            self.api_request_records.append(record)
+            if delay:
+                self.response_delay_records.append({key: record[key] for key in (
+                    "request_fingerprint", "batch_fingerprint", "delay_seconds_requested",
+                    "delay_started_monotonic_ns", "delay_completed_monotonic_ns")})
 
 
 @pytest.fixture(scope="module")
@@ -187,6 +233,11 @@ def real_api_postgres(tmp_path_factory):
     runtime_engine = create_engine(runtime_url, connect_args={"options": f"-csearch_path={schema}",
         "application_name": app_name, "connect_timeout": 5}, pool_size=3, max_overflow=0,
         pool_timeout=20, pool_pre_ping=True, pool_reset_on_return="rollback")
+    # The API's default engine has these SQL timing listeners at import time; the disposable
+    # runtime engine replaces it, so attach the same measurement hooks or db_execute_ms would
+    # misleadingly remain at its initialized zero value throughout this reproduction.
+    event.listen(runtime_engine, "before_cursor_execute", main._measure_ingest_sql_start)
+    event.listen(runtime_engine, "after_cursor_execute", main._measure_ingest_sql_end)
     RuntimeSession = sessionmaker(bind=runtime_engine, expire_on_commit=False)
     old_values = (main.engine, main.SessionLocal, main.APP_ENV, main.GATEWAY_TOKEN,
                   main._test_db_rtt_ms, os.environ.get("ERPSON_DB_PROCESS_LABEL"),
@@ -308,6 +359,50 @@ def _payload(message_id: str, machine_id: str, ctx, *, stamp=None) -> dict:
                        "machine_state": "running"}}
 
 
+def _emit_phase232_slow_success_diagnostics(sqlite_snapshot, ctx, runner_resource_samples, *,
+                                           artifact_dir: Path, run_completed: bool,
+                                           capture_error_class: str | None = None):
+    from phase232_slow_success_diagnostics import (build_slow_success_diagnostics,
+        write_slow_success_diagnostics)
+    target = Path(os.getenv("ERPSON_PHASE232_DIAGNOSTICS_PATH",
+        str(artifact_dir / "phase232-slow-success-diagnostics.json")))
+    try:
+        diagnostic = build_slow_success_diagnostics(sqlite_snapshot=sqlite_snapshot,
+            api_request_records=ctx["state"].api_request_records,
+            response_delay_records=ctx["state"].response_delay_records,
+            runner_resource_samples=runner_resource_samples)
+        diagnostic["run_completed"] = bool(run_completed)
+        if capture_error_class:
+            diagnostic["diagnostic_capture_error_class"] = capture_error_class
+    except Exception as exc:
+        diagnostic = {"schema_version": 1, "profile": "phase232_slow_success_stage_diagnostics",
+            "threshold_ms": 10_000, "run_completed": bool(run_completed),
+            "diagnostic_capture_error_class": type(exc).__name__,
+            "slow_ack_records": [], "omitted_slow_ack_records_due_to_bound": 0,
+            "all_slow_ack_records_captured": False}
+    try:
+        write_slow_success_diagnostics(target, diagnostic)
+    except Exception as exc:
+        print("PHASE232_SLOW_SUCCESS_DIAGNOSTIC_WRITE_FAILED " + type(exc).__name__)
+        return diagnostic
+    summary = {"profile": diagnostic.get("profile"),
+        "threshold_ms": diagnostic.get("threshold_ms", 10_000),
+        "source_witnessed_ack_count": diagnostic.get("acknowledged_live_message_count_with_source_witness"),
+        "slow_ack_count": diagnostic.get("slow_ack_count_over_existing_gate"),
+        "slow_records_written": len(diagnostic.get("slow_ack_records", [])),
+        "omitted_slow_records": diagnostic.get("omitted_slow_ack_records_due_to_bound", 0),
+        "all_slow_records_captured": diagnostic.get("all_slow_ack_records_captured"),
+        "run_completed": bool(run_completed),
+        "diagnostic_capture_error_class": diagnostic.get("diagnostic_capture_error_class"),
+        "live_ack_stage_summaries": diagnostic.get("live_ack_stage_summaries"),
+        "http_pool_wait_observation_counts": diagnostic.get("http_pool_wait_observation_counts"),
+        "ordered_ack_wait_comparison_count": len(diagnostic.get("highest_ordered_ack_wait_comparisons", [])),
+        "http_pool_wait_comparison_count": len(diagnostic.get("highest_http_pool_wait_comparisons", []))}
+    print("PHASE232_SLOW_SUCCESS_STAGE_DIAGNOSTICS " + json.dumps(summary, sort_keys=True,
+        separators=(",", ":"), allow_nan=False))
+    return diagnostic
+
+
 @pytest.mark.integration
 def test_full_3500_gateway_backlog_with_live_sampling_and_restricted_postgres_role(real_api_postgres, tmp_path):
     from gateway_backlog_harness import (HISTORICAL_COUNT, LIVE_MINIMUM_COUNT, LIVE_WINDOW_SECONDS,
@@ -367,8 +462,23 @@ def test_full_3500_gateway_backlog_with_live_sampling_and_restricted_postgres_ro
             api_url=ctx["api_url"], token=ctx["token"], run_id=run_id,
             tenant_id=ctx["tenant_id"], factory_id=ctx["factory_id"], gateway_id=ctx["gateway_id"],
             machine_ids=ctx["machine_ids"]))
+    except BaseException as exc:
+        partial = queue_snapshot(sqlite_path, history_ids)
+        _emit_phase232_slow_success_diagnostics(partial, ctx, [], artifact_dir=tmp_path,
+            run_completed=False, capture_error_class=type(exc).__name__)
+        raise
     finally:
         stop_watch.set(); watcher.join(timeout=5)
+    if slow_success_profile:
+        slow_stage_diagnostics = _emit_phase232_slow_success_diagnostics(
+            result["sqlite"], ctx, result.get("runner_resource_samples", []),
+            artifact_dir=tmp_path, run_completed=True)
+        diagnostic_path = Path(os.getenv("ERPSON_PHASE232_DIAGNOSTICS_PATH",
+            str(tmp_path / "phase232-slow-success-diagnostics.json")))
+        assert diagnostic_path.is_file(), "slow-success diagnostic artifact was not persisted"
+        assert slow_stage_diagnostics.get("all_slow_ack_records_captured") is not False, \
+            "bounded slow-success diagnostic omitted one or more over-ten-second ACK traces"
+    stage_evidence = timing_aggregates(result["sqlite"])
     from cloud_gateway_backlog_e2e import _settle_api
     settlement = asyncio.run(_settle_api(ctx["api_url"], ctx["token"], run_id, timeout=30))
     assert settlement["settled"] is True, f"settlement_counts={settlement}; response_summaries={ctx['state'].response_summaries[-5:]}"
@@ -415,12 +525,13 @@ def test_full_3500_gateway_backlog_with_live_sampling_and_restricted_postgres_ro
     assert report["live_source_to_ack_p95_ms"] is not None
     assert report["historical_ack_throughput_per_second"] > 0
     assert report["server_settlement"] is True
-    stage_evidence = timing_aggregates(result["sqlite"])
     assert stage_evidence["clock_or_stamp_anomaly_count"] == 0
     assert stage_evidence["source_read_without_durable_enqueue_count"] == 0
     assert stage_evidence["source_read_message_count"] == report["live_source_count"]
     assert stage_evidence["server_receive_timestamp_count"] == report["total_source_ids"]
-    assert {"api_authentication_ms", "api_pool_acquisition_ms", "api_transaction_execution_ms", "api_commit_ms"} <= set(stage_evidence["api_reported_stage_durations_ms"])
+    assert {"api_authentication_ms", "api_pool_acquisition_ms", "api_transaction_execution_ms", "api_commit_ms",
+        "api_db_execute_ms"} <= set(stage_evidence["api_reported_stage_durations_ms"])
+    assert stage_evidence["api_reported_stage_durations_ms"]["api_db_execute_ms"]["max"] > 0
     assert result["sqlite"]["live_source_manifest_count"] == report["live_source_count"]
     assert stage_evidence["manifest_source_witness_mismatch_count"] == 0
     if slow_success_profile:

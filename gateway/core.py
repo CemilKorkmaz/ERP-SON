@@ -15,6 +15,36 @@ if str(PROJECT_ROOT) not in sys.path:
 from gateway.shutdown_progress import ShutdownProgress
 
 
+_AUDIT_CONTEXT_KEYS = frozenset({
+    "batch_index", "batch_size", "worker_fingerprint", "lease_active_at_claim",
+    "lease_configured_ms", "lease_remaining_ms", "lease_active_at_ack",
+    "lease_remaining_at_ack_ms", "request_fingerprint", "request_build_ms",
+    "active_live_senders", "active_history_senders", "active_http_requests",
+    "active_ordered_ack_waiters", "live_ack_ticket_depth", "ack_ticket_position",
+    "live_claim_sequence", "ack_ticket_position_at_response",
+    "live_ack_ticket_depth_at_response", "active_ordered_ack_waiters_at_response",
+    "pool_active_requests", "pool_queued_requests", "pool_connection_count",
+    "pool_max_connections", "pool_wait_observed_queued_span_ms", "pool_wait_upper_bound_ms",
+    "pool_wait_observation", "pool_wait_sample_interval_ms", "loop_lag_last_ms",
+    "loop_lag_max_ms", "loop_lag_samples", "sqlite_lock_wait_ms",
+    "sqlite_transaction_ms", "ordered_ack_wait_ms", "ordered_ack_wait_started_monotonic_ns",
+    "claim_transaction_ms",
+    "enqueue_transaction_ms", "delay_seconds_requested", "delay_start_monotonic_ns",
+    "delay_end_monotonic_ns", "api_receive_monotonic_ns", "api_complete_monotonic_ns",
+    "api_response_sent_monotonic_ns", "response_status", "lease_state_at_claim",
+})
+
+
+def _synthetic_fingerprint(value: str, *, length: int = 20) -> str:
+    """Return a one-way identifier for test-only synthetic IDs; never persist the input."""
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:length]
+
+
+def _batch_fingerprint(message_ids: list[str] | tuple[str, ...]) -> str:
+    """Fingerprint an ordered synthetic batch without exposing its member IDs."""
+    return _synthetic_fingerprint("\0".join(message_ids))
+
+
 class MqttPublishFailure(RuntimeError):
     """Sanitized publish rejection with the Paho result code, never the broker message."""
     def __init__(self, return_code: int | None, symbol: str | None,
@@ -114,25 +144,51 @@ class StoreAndForward:
                 event TEXT NOT NULL,
                 message_id TEXT NOT NULL,
                 recorded_at REAL NOT NULL,
-                monotonic_ns INTEGER
+                monotonic_ns INTEGER,
+                duration_ms REAL,
+                remote_utc TEXT,
+                batch_fingerprint TEXT,
+                lane TEXT,
+                context_json TEXT
             )""")
             audit_columns = {row[1] for row in self.db.execute("PRAGMA table_info(gateway_audit)")}
-            if "monotonic_ns" not in audit_columns:
-                self.db.execute("ALTER TABLE gateway_audit ADD COLUMN monotonic_ns INTEGER")
-            if "duration_ms" not in audit_columns:
-                self.db.execute("ALTER TABLE gateway_audit ADD COLUMN duration_ms REAL")
-            if "remote_utc" not in audit_columns:
-                self.db.execute("ALTER TABLE gateway_audit ADD COLUMN remote_utc TEXT")
+            for name, ddl in (("monotonic_ns", "INTEGER"), ("duration_ms", "REAL"),
+                              ("remote_utc", "TEXT"), ("batch_fingerprint", "TEXT"),
+                              ("lane", "TEXT"), ("context_json", "TEXT")):
+                if name not in audit_columns:
+                    self.db.execute(f"ALTER TABLE gateway_audit ADD COLUMN {name} {ddl}")
         self.db.commit()
 
     def _audit_locked(self, event: str, message_id: str, monotonic_ns: int | None = None,
-                      duration_ms: float | None = None, remote_utc: str | None = None) -> None:
-        if self.audit_enabled:
-            self.db.execute("INSERT INTO gateway_audit(event,message_id,recorded_at,monotonic_ns,duration_ms,remote_utc) VALUES(?,?,?,?,?,?)",
-                            (event, message_id, time.time(), monotonic_ns if monotonic_ns is not None else time.monotonic_ns(),
-                             duration_ms, remote_utc))
+                      duration_ms: float | None = None, remote_utc: str | None = None, *,
+                      recorded_at: float | None = None, batch_fingerprint: str | None = None,
+                      lane: str | None = None, context: dict[str, Any] | None = None) -> None:
+        if not self.audit_enabled:
+            return
+        if batch_fingerprint is not None and not re.fullmatch(r"[0-9a-f]{20}", batch_fingerprint):
+            raise ValueError("audit batch fingerprint must be a fixed synthetic digest")
+        if lane not in {None, "live", "history"}:
+            raise ValueError("audit lane is outside the diagnostic allowlist")
+        safe_context = {}
+        for key, value in (context or {}).items():
+            if key not in _AUDIT_CONTEXT_KEYS or not isinstance(key, str):
+                continue
+            if value is None or isinstance(value, (str, bool, int)):
+                safe_context[key] = value
+            elif isinstance(value, float) and math.isfinite(value):
+                safe_context[key] = value
+        context_json = (json.dumps(safe_context, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                        if safe_context else None)
+        self.db.execute("""INSERT INTO gateway_audit
+            (event,message_id,recorded_at,monotonic_ns,duration_ms,remote_utc,batch_fingerprint,lane,context_json)
+            VALUES(?,?,?,?,?,?,?,?,?)""",
+            (event, message_id, time.time() if recorded_at is None else recorded_at,
+             monotonic_ns if monotonic_ns is not None else time.monotonic_ns(), duration_ms,
+             remote_utc, batch_fingerprint, lane, context_json))
 
-    def source_read(self, payload: dict[str, Any], manifest_path: str | None = None) -> None:
+    def source_read(self, payload: dict[str, Any], manifest_path: str | None = None, *,
+                    observation_monotonic_ns: int | None = None,
+                    observation_epoch_seconds: float | None = None) -> None:
         """Record test-only evidence of a successful source read before its durable queue insert."""
         if not self.audit_enabled:
             return
@@ -161,10 +217,16 @@ class StoreAndForward:
                     os.close(descriptor)
                 manifest.chmod(0o600)
             source_stamp = self._parse_stamp(payload)
+            observed_ns = observation_monotonic_ns if observation_monotonic_ns is not None else time.monotonic_ns()
+            observed_epoch = observation_epoch_seconds if observation_epoch_seconds is not None else time.time()
             self._audit_locked("source_sample_utc", message_id,
                                remote_utc=source_stamp.isoformat() if source_stamp else None)
-            self._audit_locked("source_read", message_id)
-            self._audit_locked("gateway_received", message_id)
+            self._audit_locked("source_observed", message_id, monotonic_ns=observed_ns,
+                               recorded_at=observed_epoch)
+            self._audit_locked("source_read", message_id, monotonic_ns=observed_ns,
+                               recorded_at=observed_epoch)
+            self._audit_locked("gateway_received", message_id, monotonic_ns=observed_ns,
+                               recorded_at=observed_epoch)
             self.db.commit()
 
     def audit_measurement(self, event: str, message_id: str, duration_ms: float) -> None:
@@ -214,25 +276,35 @@ class StoreAndForward:
         except (TypeError, ValueError): return None
 
     def enqueue(self, payload: dict[str, Any], live_window_seconds: float = 30) -> str:
+        enqueue_started_ns = time.monotonic_ns() if self.audit_enabled else None
+        lock_wait_started_ns = enqueue_started_ns
         message_id = str(payload.get("message_id") or uuid.uuid4())
         payload["message_id"] = message_id
         now = datetime.now(timezone.utc); stamp = self._parse_stamp(payload)
         lane = "live" if stamp and (now - stamp).total_seconds() <= live_window_seconds else "history"
         with self.lock:
+            lock_acquired_ns = time.monotonic_ns() if self.audit_enabled else None
             if self.db.execute("SELECT 1 FROM outbound WHERE message_id=?",(message_id,)).fetchone():
-                self._audit_locked("duplicate_enqueue", message_id)
+                self._audit_locked("duplicate_enqueue", message_id, lane=lane)
                 self.db.commit()
                 return message_id
             # Recent samples remain live until acknowledged. A newer sample must never demote
             # an older unacknowledged event: live delivery is FIFO and history has its own worker.
             self.db.execute("INSERT OR IGNORE INTO outbound(message_id,payload,created_at,lane) VALUES(?,?,?,?)",
                 (message_id,json.dumps(payload,allow_nan=False),now.isoformat(),lane))
-            if self.db.execute("SELECT changes()").fetchone()[0] == 1:
-                self._audit_locked("generated", message_id)
-                self._audit_locked("lane_assigned_live" if lane == "live" else "lane_assigned_history", message_id)
+            inserted = self.db.execute("SELECT changes()").fetchone()[0] == 1
+            if inserted:
+                self._audit_locked("generated", message_id, lane=lane)
+                self._audit_locked("lane_assigned_live" if lane == "live" else "lane_assigned_history",
+                                   message_id, lane=lane)
             self.db.commit()
-            if self.audit_enabled:
-                self._audit_locked("durable_enqueue_commit", message_id)
+            if inserted and self.audit_enabled:
+                durable_commit_ns = time.monotonic_ns()
+                durable_commit_epoch = time.time()
+                self._audit_locked("durable_enqueue_commit", message_id, monotonic_ns=durable_commit_ns,
+                    recorded_at=durable_commit_epoch, lane=lane,
+                    context={"sqlite_lock_wait_ms": (lock_acquired_ns-lock_wait_started_ns)/1_000_000,
+                             "enqueue_transaction_ms": (durable_commit_ns-enqueue_started_ns)/1_000_000})
                 self.db.commit()
         return message_id
 
@@ -265,19 +337,53 @@ class StoreAndForward:
         if lane not in {"live","history"}: raise ValueError("Unknown outbound lane")
         self.refresh_lanes()
         now=time.time()
+        claim_started_ns=time.monotonic_ns() if self.audit_enabled else None
+        lock_wait_started_ns=claim_started_ns
         with self.lock:
+            lock_acquired_ns=time.monotonic_ns() if self.audit_enabled else None
             self.db.execute("BEGIN IMMEDIATE")
             try:
                 rows=self.db.execute("SELECT message_id,payload FROM outbound WHERE lane=? AND error_blocked=0 AND retry_after<=? AND (lease_owner IS NULL OR lease_until<=?) ORDER BY created_at,message_id LIMIT ?",(lane,now,now,limit)).fetchall()
                 claimed=[]
+                lease_until_by_id={} if self.audit_enabled else None
                 for mid,raw in rows:
-                    cur=self.db.execute("UPDATE outbound SET lease_owner=?,lease_until=? WHERE message_id=? AND (lease_owner IS NULL OR lease_until<=?)",(worker_id,now+lease_seconds,mid,now))
+                    lease_until=now+lease_seconds
+                    cur=self.db.execute("UPDATE outbound SET lease_owner=?,lease_until=? WHERE message_id=? AND (lease_owner IS NULL OR lease_until<=?)",(worker_id,lease_until,mid,now))
                     if cur.rowcount==1:
                         claimed.append((mid,json.loads(raw)))
-                        self._audit_locked("eligible", mid)
-                        self._audit_locked("claimed", mid)
-                        self._audit_locked(f"lane_claimed_{lane}", mid)
-                self.db.commit(); return claimed
+                        if self.audit_enabled:
+                            lease_until_by_id[mid]=lease_until
+                batch_fingerprint=(_batch_fingerprint([mid for mid,_payload in claimed])
+                                   if self.audit_enabled and claimed else None)
+                if self.audit_enabled:
+                    for index,(mid,_payload) in enumerate(claimed):
+                        shared={"batch_index":index,"batch_size":len(claimed),"worker_fingerprint":_synthetic_fingerprint(worker_id),
+                                "lease_active_at_claim":True,"lease_configured_ms":round(lease_seconds*1000,3)}
+                        self._audit_locked("eligible", mid, batch_fingerprint=batch_fingerprint, lane=lane, context=shared)
+                        self._audit_locked("claimed", mid, batch_fingerprint=batch_fingerprint, lane=lane, context=shared)
+                        self._audit_locked(f"lane_claimed_{lane}", mid, batch_fingerprint=batch_fingerprint, lane=lane, context=shared)
+                self.db.commit()
+                if claimed and self.audit_enabled:
+                    claim_committed_ns=time.monotonic_ns()
+                    claim_committed_epoch=time.time()
+                    try:
+                        for index,(mid,_payload) in enumerate(claimed):
+                            context={"batch_index":index,"batch_size":len(claimed),
+                                "worker_fingerprint":_synthetic_fingerprint(worker_id),
+                                "lease_active_at_claim":lease_until_by_id[mid]>claim_committed_epoch,
+                                "lease_configured_ms":round(lease_seconds*1000,3),
+                                "lease_remaining_ms":round(max(0.0,lease_until_by_id[mid]-claim_committed_epoch)*1000,3),
+                                "sqlite_lock_wait_ms":(lock_acquired_ns-lock_wait_started_ns)/1_000_000,
+                                "claim_transaction_ms":(claim_committed_ns-claim_started_ns)/1_000_000}
+                            self._audit_locked("claim_commit_complete", mid, monotonic_ns=claim_committed_ns,
+                                recorded_at=claim_committed_epoch,
+                                duration_ms=(claim_committed_ns-claim_started_ns)/1_000_000,
+                                batch_fingerprint=batch_fingerprint,lane=lane,context=context)
+                        self.db.commit()
+                    except sqlite3.Error:
+                        self.db.rollback()
+                        logging.warning("gateway_audit_write_failed event=claim_commit_complete")
+                return claimed
             except Exception:
                 self.db.rollback(); raise
 
@@ -319,19 +425,56 @@ class StoreAndForward:
                         sort_keys=True, separators=(",", ":")))
         return deleted
 
-    def acknowledged(self, message_id: str, worker_id: str | None = None, duplicate: bool = False) -> bool:
+    def acknowledged(self, message_id: str, worker_id: str | None = None, duplicate: bool = False, *,
+                     batch_fingerprint: str | None = None, lane: str | None = None,
+                     context: dict[str, Any] | None = None) -> bool:
+        if not self.audit_enabled:
+            with self.lock:
+                if worker_id:
+                    cursor=self.db.execute("DELETE FROM outbound WHERE message_id=? AND lease_owner=?",(message_id,worker_id))
+                else:
+                    cursor=self.db.execute("DELETE FROM outbound WHERE message_id=?",(message_id,))
+                self.db.commit()
+                return cursor.rowcount==1
+        lock_wait_started_ns=time.monotonic_ns()
         with self.lock:
+            lock_acquired_ns=time.monotonic_ns()
+            ack_started_ns=lock_acquired_ns
+            row=self.db.execute("SELECT lane,lease_owner,lease_until FROM outbound WHERE message_id=?",
+                                (message_id,)).fetchone()
+            ack_context=dict(context or {})
+            if row is not None:
+                actual_lane=str(row[0]) if row[0] in {"live","history"} else lane
+                ack_context.update({"lease_active_at_ack": bool(row[1] and row[1]==worker_id
+                    and row[2] is not None and float(row[2])>time.time()),
+                    "lease_remaining_at_ack_ms": round(max(0.0,(float(row[2] or 0)-time.time())*1000),3)})
+                lane=actual_lane
             if worker_id:
                 cursor=self.db.execute("DELETE FROM outbound WHERE message_id=? AND lease_owner=?",(message_id,worker_id))
             else:
                 cursor=self.db.execute("DELETE FROM outbound WHERE message_id=?",(message_id,))
             if cursor.rowcount == 1:
-                self._audit_locked("valid_ack_received", message_id)
-                self._audit_locked("duplicate_ack" if duplicate else "acknowledged", message_id)
+                ack_context["sqlite_lock_wait_ms"]=(lock_acquired_ns-lock_wait_started_ns)/1_000_000
+                self._audit_locked("sqlite_ack_commit_started", message_id, batch_fingerprint=batch_fingerprint,
+                                   lane=lane, context=ack_context)
+                self._audit_locked("valid_ack_received", message_id, batch_fingerprint=batch_fingerprint,
+                                   lane=lane, context=ack_context)
+                self._audit_locked("duplicate_ack" if duplicate else "acknowledged", message_id,
+                                   batch_fingerprint=batch_fingerprint,lane=lane,context=ack_context)
             self.db.commit()
+            ack_committed_ns=time.monotonic_ns()
+            ack_committed_epoch=time.time()
             if cursor.rowcount == 1 and self.audit_enabled:
-                self._audit_locked("sqlite_ack_commit_complete", message_id)
-                self.db.commit()
+                ack_context["sqlite_transaction_ms"]=(ack_committed_ns-ack_started_ns)/1_000_000
+                try:
+                    self._audit_locked("sqlite_ack_commit_complete", message_id,
+                        monotonic_ns=ack_committed_ns,recorded_at=ack_committed_epoch,
+                        duration_ms=(ack_committed_ns-ack_started_ns)/1_000_000,
+                        batch_fingerprint=batch_fingerprint,lane=lane,context=ack_context)
+                    self.db.commit()
+                except sqlite3.Error:
+                    self.db.rollback()
+                    logging.warning("gateway_audit_write_failed event=sqlite_ack_commit_complete")
             return cursor.rowcount==1
 
     def failed(self, message_id: str, error: str, permanent: bool = False, worker_id: str | None = None, **_legacy) -> None:
@@ -964,6 +1107,186 @@ class HttpDelivery:
         self._live_claim_lock=threading.Lock()
         self._live_ack_condition=threading.Condition()
         self._live_ack_tickets=[]
+        self._live_claim_sequence=0
+        self._live_ticket_sequences={}
+        self._activity_lock=threading.Lock()
+        self._active_senders={"live":0,"history":0}
+        self._active_http_requests=0
+        self._active_ordered_ack_waiters=0
+        self._event_loop_probe={"last_lag_ms":None,"max_lag_ms":None,"samples":0,
+                                "observed_monotonic_ns":None}
+        self._event_loop_probe_lock=threading.Lock()
+        self._pool_sample_interval_ms=10.0
+        self._pool_monitor_stop=threading.Event()
+        self._pool_wait_lock=threading.Lock()
+        self._pool_wait_active={}
+        self._pool_wait_results={}
+        self._pool_monitor_thread=None
+        if self.store.audit_enabled and self.run_id:
+            self._pool_monitor_thread=threading.Thread(target=self._monitor_http_pool,
+                name="gateway-http-pool-diagnostics",daemon=True)
+            self._pool_monitor_thread.start()
+
+    def set_event_loop_probe(self, *, last_lag_ms: float | None, max_lag_ms: float | None,
+                             samples: int) -> None:
+        with self._event_loop_probe_lock:
+            self._event_loop_probe={"last_lag_ms":last_lag_ms,"max_lag_ms":max_lag_ms,
+                "samples":int(samples),"observed_monotonic_ns":time.monotonic_ns()}
+
+    def _pool_object(self):
+        transport=getattr(self.client,"_transport",None)
+        return getattr(transport,"_pool",None)
+
+    def _pool_snapshot(self) -> dict[str,Any]:
+        pool=self._pool_object()
+        if pool is None:
+            return {"pool_active_requests":None,"pool_queued_requests":None,
+                    "pool_connection_count":None,"pool_max_connections":None}
+        lock=getattr(pool,"_optional_thread_lock",None)
+        try:
+            if lock is None:
+                requests=list(getattr(pool,"_requests",[]))
+                connections=list(getattr(pool,"_connections",[]))
+            else:
+                with lock:
+                    requests=list(getattr(pool,"_requests",[]))
+                    connections=list(getattr(pool,"_connections",[]))
+            queued=sum(1 for item in requests if item.is_queued())
+            return {"pool_active_requests":len(requests)-queued,"pool_queued_requests":queued,
+                    "pool_connection_count":len(connections),
+                    "pool_max_connections":getattr(pool,"_max_connections",None)}
+        except Exception:
+            return {"pool_active_requests":None,"pool_queued_requests":None,
+                    "pool_connection_count":None,"pool_max_connections":None}
+
+    def _monitor_http_pool(self) -> None:
+        """Sample httpcore queue membership only for the explicitly audited E2E profile."""
+        pool=self._pool_object()
+        if pool is None or not hasattr(pool,"_requests"):
+            return
+        while not self._pool_monitor_stop.is_set():
+            now_ns=time.monotonic_ns()
+            queued={}
+            assigned={}
+            lock=getattr(pool,"_optional_thread_lock",None)
+            try:
+                if lock is None:
+                    requests=list(pool._requests)
+                else:
+                    with lock: requests=list(pool._requests)
+                for item in requests:
+                    request=getattr(item,"request",None)
+                    extensions=getattr(request,"extensions",{})
+                    request_fp=extensions.get("phase232_request_fingerprint")
+                    batch_fp=extensions.get("phase232_batch_fingerprint")
+                    send_started_ns=extensions.get("phase232_transport_started_monotonic_ns")
+                    if (not isinstance(request_fp,str) or not re.fullmatch(r"[0-9a-f]{20}",request_fp)
+                            or not isinstance(batch_fp,str) or not re.fullmatch(r"[0-9a-f]{20}",batch_fp)):
+                        continue
+                    item_data={"request_fingerprint":request_fp,"batch_fingerprint":batch_fp,
+                        "send_started_monotonic_ns":send_started_ns if isinstance(send_started_ns,int) else None}
+                    (queued if item.is_queued() else assigned)[request_fp]=item_data
+            except Exception:
+                self._pool_monitor_stop.wait(self._pool_sample_interval_ms/1000)
+                continue
+            with self._pool_wait_lock:
+                for request_fp,item_data in queued.items():
+                    state=self._pool_wait_active.setdefault(request_fp,{**item_data,"queued_first_seen_ns":now_ns})
+                    state["last_queued_seen_ns"]=now_ns
+                for request_fp,item_data in assigned.items():
+                    state=self._pool_wait_active.pop(request_fp,None)
+                    if state is not None:
+                        send_ns=state.get("send_started_monotonic_ns")
+                        first_ns=state.get("queued_first_seen_ns")
+                        last_ns=state.get("last_queued_seen_ns")
+                        self._pool_wait_results[request_fp]={"request_fingerprint":request_fp,
+                            "batch_fingerprint":state.get("batch_fingerprint"),
+                            "observation":"queued_then_assigned",
+                            "pool_wait_observed_queued_span_ms":max(0.0,(last_ns-first_ns)/1_000_000)
+                                if first_ns is not None and last_ns is not None else None,
+                            "pool_wait_upper_bound_ms":max(0.0,(now_ns-send_ns)/1_000_000) if send_ns else None,
+                            "pool_wait_sample_interval_ms":self._pool_sample_interval_ms}
+                    else:
+                        self._pool_wait_results.setdefault(request_fp,{"request_fingerprint":request_fp,
+                            "batch_fingerprint":item_data.get("batch_fingerprint"),
+                            "observation":"assigned_without_queued_sample",
+                            "pool_wait_observed_queued_span_ms":None,"pool_wait_upper_bound_ms":None,
+                            "pool_wait_sample_interval_ms":self._pool_sample_interval_ms})
+                if len(self._pool_wait_results)>4096:
+                    for request_fp in list(self._pool_wait_results)[:len(self._pool_wait_results)-4096]:
+                        self._pool_wait_results.pop(request_fp,None)
+            self._pool_monitor_stop.wait(self._pool_sample_interval_ms/1000)
+
+    def _take_pool_wait_result(self, request_fingerprint: str,
+                               response_received_ns: int | None = None) -> dict[str,Any] | None:
+        with self._pool_wait_lock:
+            result=self._pool_wait_results.pop(request_fingerprint,None)
+            state=self._pool_wait_active.pop(request_fingerprint,None)
+            if result is not None or state is None:
+                return result
+            first_ns=state.get("queued_first_seen_ns")
+            last_ns=state.get("last_queued_seen_ns")
+            send_ns=state.get("send_started_monotonic_ns")
+            return {"request_fingerprint":request_fingerprint,
+                "batch_fingerprint":state.get("batch_fingerprint"),
+                "observation":"queued_assignment_not_sampled",
+                "pool_wait_observed_queued_span_ms":max(0.0,(last_ns-first_ns)/1_000_000)
+                    if first_ns is not None and last_ns is not None else None,
+                "pool_wait_upper_bound_ms":max(0.0,(response_received_ns-send_ns)/1_000_000)
+                    if type(response_received_ns) is int and type(send_ns) is int else None,
+                "pool_wait_sample_interval_ms":self._pool_sample_interval_ms}
+
+    def _activity_snapshot(self, ticket=None) -> dict[str,Any]:
+        with self._activity_lock:
+            snapshot={"active_live_senders":self._active_senders["live"],
+                "active_history_senders":self._active_senders["history"],
+                "active_http_requests":self._active_http_requests,
+                "active_ordered_ack_waiters":self._active_ordered_ack_waiters}
+        with self._live_ack_condition:
+            snapshot["live_ack_ticket_depth"]=len(self._live_ack_tickets)
+            snapshot["ack_ticket_position"]=(self._live_ack_tickets.index(ticket)
+                if ticket is not None and ticket in self._live_ack_tickets else None)
+            snapshot["live_claim_sequence"]=(getattr(self,"_live_ticket_sequences",{}).get(ticket)
+                if ticket is not None else None)
+        with self._event_loop_probe_lock:
+            probe=dict(self._event_loop_probe)
+        snapshot.update({"loop_lag_last_ms":probe.get("last_lag_ms"),
+            "loop_lag_max_ms":probe.get("max_lag_ms"),"loop_lag_samples":probe.get("samples")})
+        snapshot.update(self._pool_snapshot())
+        return snapshot
+
+    def _audit_batch_events(self, batch: list[tuple[str,dict[str,Any]]], *,
+                            batch_fingerprint: str, lane: str, worker_id: str,
+                            request_fingerprint: str | None = None,
+                            events: list[dict[str,Any]]) -> None:
+        if not self.store.audit_enabled or not events:
+            return
+        with self.store.lock:
+            for index,(message_id,_payload) in enumerate(batch):
+                for item in events:
+                    event_context={"batch_index":index,"batch_size":len(batch),
+                        "worker_fingerprint":_synthetic_fingerprint(worker_id)}
+                    if request_fingerprint:
+                        event_context["request_fingerprint"]=request_fingerprint
+                    event_context.update(item.get("context") or {})
+                    self.store._audit_locked(item["event"],message_id,
+                        monotonic_ns=item.get("monotonic_ns"),duration_ms=item.get("duration_ms"),
+                        remote_utc=item.get("remote_utc"),batch_fingerprint=batch_fingerprint,
+                        lane=lane,context=event_context)
+            try:
+                self.store.db.commit()
+            except sqlite3.Error:
+                self.store.db.rollback()
+                logging.warning("gateway_audit_write_failed event=batch_diagnostic")
+
+    def _audit_batch_event(self, event: str, batch: list[tuple[str,dict[str,Any]]], *,
+                           batch_fingerprint: str, lane: str, worker_id: str,
+                           request_fingerprint: str | None = None, monotonic_ns: int | None = None,
+                           duration_ms: float | None = None, context: dict[str,Any] | None = None) -> None:
+        self._audit_batch_events(batch,batch_fingerprint=batch_fingerprint,lane=lane,
+            worker_id=worker_id,request_fingerprint=request_fingerprint,events=[{
+                "event":event,"monotonic_ns":monotonic_ns,"duration_ms":duration_ms,
+                "context":context or {}}])
 
     def _claim_lane_batch(self,lane:str,limit:int,owner:str):
         if lane!="live":
@@ -975,21 +1298,26 @@ class HttpDelivery:
                 row=self.store.db.execute("SELECT created_at FROM outbound WHERE message_id=?",(batch[0][0],)).fetchone()
             ticket=(row[0] if row else "",batch[0][0])
             with self._live_ack_condition:
+                self._live_claim_sequence+=1
+                self._live_ticket_sequences[ticket]=self._live_claim_sequence
                 self._live_ack_tickets.append(ticket)
                 self._live_ack_tickets.sort()
             return batch,ticket
 
     def _wait_live_ack_turn(self,ticket):
-        if ticket is None:return
+        if ticket is None:return 0.0
+        wait_started_ns=time.monotonic_ns()
         with self._live_ack_condition:
             while ticket in self._live_ack_tickets and self._live_ack_tickets[0]!=ticket:
                 self._live_ack_condition.wait()
+        return max(0.0,(time.monotonic_ns()-wait_started_ns)/1_000_000)
 
     def _finish_live_ack_turn(self,ticket):
         if ticket is None:return
         with self._live_ack_condition:
             if ticket in self._live_ack_tickets:
                 self._live_ack_tickets.remove(ticket)
+            getattr(self,"_live_ticket_sequences",{}).pop(ticket,None)
             self._live_ack_condition.notify_all()
 
     def heartbeat(self,metrics:dict[str,Any])->bool:
@@ -1016,26 +1344,118 @@ class HttpDelivery:
         owner=worker_id or f"{self.worker_id}:{lane}:{uuid.uuid4().hex[:8]}"
         batch,ticket=self._claim_lane_batch(lane,self.batch_size,owner)
         if not batch:return 0
+        diagnostic_enabled=bool(self.store.audit_enabled)
+        batch_fingerprint=_batch_fingerprint([message_id for message_id,_payload in batch]) if diagnostic_enabled else None
+        if diagnostic_enabled:
+            with self._activity_lock:
+                self._active_senders[lane]+=1
+        request_fingerprint=None
+        request_started_ns=None
+        response_received_ns=None
+        ordered_ack_wait_ms=0.0
         request_start=time.perf_counter()
         try:
             self.metrics.increment("http_request")
-            if self.store.audit_enabled:
-                with self.store.lock:
-                    for message_id, _payload in batch:
-                        self.store._audit_locked("http_request_started", message_id)
-                    self.store.db.commit()
             headers={"X-Gateway-Token":self.token}
             if self.run_id:
                 headers["X-Benchmark-Run-Id"]=self.run_id
-            response=self.client.post(self.api_url+"/api/telemetry/ingest/batch",
-                json={"messages":[payload for _,payload in batch]},headers=headers)
+            request_build_ms=None
+            if diagnostic_enabled:
+                request_build_started_ns=time.monotonic_ns()
+                request_fingerprint=_synthetic_fingerprint(
+                    f"{batch_fingerprint}:{request_build_started_ns}:{uuid.uuid4().hex}")
+                if self.run_id:
+                    headers["X-Gateway-Diagnostic-Batch"]=batch_fingerprint
+                    headers["X-Gateway-Diagnostic-Request"]=request_fingerprint
+            body={"messages":[payload for _,payload in batch]}
+            if diagnostic_enabled and hasattr(self.client,"build_request") and hasattr(self.client,"send"):
+                request=self.client.build_request("POST",self.api_url+"/api/telemetry/ingest/batch",
+                    json=body,headers=headers)
+                request_build_complete_ns=time.monotonic_ns()
+                request_build_ms=(request_build_complete_ns-request_build_started_ns)/1_000_000 \
+                    if diagnostic_enabled else None
+                if diagnostic_enabled:
+                    request.extensions["phase232_batch_fingerprint"]=batch_fingerprint
+                    request.extensions["phase232_request_fingerprint"]=request_fingerprint
+                request_started_ns=time.monotonic_ns()
+                if diagnostic_enabled:
+                    request.extensions["phase232_transport_started_monotonic_ns"]=request_started_ns
+                with self._activity_lock:
+                    self._active_http_requests+=1
+                http_request_start_context=self._activity_snapshot(ticket)
+                if request_build_ms is not None:
+                    http_request_start_context["request_build_ms"]=round(request_build_ms,3)
+                try:
+                    response=self.client.send(request)
+                finally:
+                    with self._activity_lock:
+                        self._active_http_requests=max(0,self._active_http_requests-1)
+            else:
+                request_started_ns=time.monotonic_ns() if diagnostic_enabled else None
+                if diagnostic_enabled:
+                    with self._activity_lock:
+                        self._active_http_requests+=1
+                    http_request_start_context=self._activity_snapshot(ticket)
+                try:
+                    response=self.client.post(self.api_url+"/api/telemetry/ingest/batch",json=body,headers=headers)
+                finally:
+                    if diagnostic_enabled:
+                        with self._activity_lock:
+                            self._active_http_requests=max(0,self._active_http_requests-1)
+            response_received_ns=time.monotonic_ns() if diagnostic_enabled else None
             elapsed=(time.perf_counter()-request_start)*1000;self.metrics.observe("http_ms",elapsed)
-            if self.store.audit_enabled:
-                with self.store.lock:
-                    for message_id, _payload in batch:
-                        self.store._audit_locked("http_response_received", message_id)
-                    self.store.db.commit()
-            self._wait_live_ack_turn(ticket)
+            if diagnostic_enabled:
+                pool_wait=(self._take_pool_wait_result(request_fingerprint,response_received_ns)
+                           if request_fingerprint else None)
+                response_context=self._activity_snapshot(ticket)
+                response_context["request_build_ms"]=(round(request_build_ms,3)
+                    if request_build_ms is not None else None)
+                if pool_wait:
+                    pool_context={
+                        "pool_wait_observed_queued_span_ms":pool_wait.get("pool_wait_observed_queued_span_ms"),
+                        "pool_wait_upper_bound_ms":pool_wait.get("pool_wait_upper_bound_ms"),
+                        "pool_wait_observation":pool_wait.get("observation"),
+                        "pool_wait_sample_interval_ms":pool_wait.get("pool_wait_sample_interval_ms")}
+                else:
+                    pool_context={"pool_wait_observed_queued_span_ms":None,
+                        "pool_wait_upper_bound_ms":None,"pool_wait_observation":"not_observed",
+                        "pool_wait_sample_interval_ms":self._pool_sample_interval_ms}
+                http_request_start_context.update(pool_context)
+                response_context.update(pool_context)
+                self._audit_batch_events(batch,batch_fingerprint=batch_fingerprint,lane=lane,
+                    worker_id=owner,request_fingerprint=request_fingerprint,events=[
+                        {"event":"http_request_started","monotonic_ns":request_started_ns,
+                         "context":http_request_start_context},
+                        {"event":"http_response_received","monotonic_ns":response_received_ns,
+                         "context":{**response_context,"response_status":int(response.status_code)}},
+                        {"event":"http_pool_acquisition_observation",
+                         "monotonic_ns":request_started_ns,"context":response_context}])
+            if diagnostic_enabled:
+                position=response_context.get("ack_ticket_position")
+                depth_at_response=response_context.get("live_ack_ticket_depth")
+                waiters_at_response=response_context.get("active_ordered_ack_waiters")
+                blocked_on_order=bool(ticket is not None and isinstance(position,int) and position>0)
+                if blocked_on_order:
+                    with self._activity_lock:
+                        self._active_ordered_ack_waiters+=1
+                order_wait_started_ns=time.monotonic_ns()
+                ordered_ack_wait_ms=self._wait_live_ack_turn(ticket)
+                order_turn_ns=time.monotonic_ns()
+                if blocked_on_order:
+                    with self._activity_lock:
+                        self._active_ordered_ack_waiters=max(0,self._active_ordered_ack_waiters-1)
+                order_context=self._activity_snapshot(ticket)
+                order_context["ordered_ack_wait_ms"]=round(ordered_ack_wait_ms,3)
+                order_context["ack_ticket_position_at_response"]=position
+                order_context["live_ack_ticket_depth_at_response"]=depth_at_response
+                order_context["active_ordered_ack_waiters_at_response"]=waiters_at_response
+                order_context["ordered_ack_wait_started_monotonic_ns"]=order_wait_started_ns
+                self._audit_batch_event("ordered_ack_turn_granted",batch,
+                    batch_fingerprint=batch_fingerprint,lane=lane,worker_id=owner,
+                    request_fingerprint=request_fingerprint,monotonic_ns=order_turn_ns,
+                    duration_ms=ordered_ack_wait_ms,context=order_context)
+            else:
+                self._wait_live_ack_turn(ticket)
             if response.status_code>=400:
                 self.metrics.increment("http_error")
                 permanent=response.status_code in (400,401,403,404,413,422)
@@ -1047,36 +1467,57 @@ class HttpDelivery:
             body=response.json(); outcomes={str(item.get("message_id")):item for item in body.get("results",[])}
             perf=body.get("performance",{})
             if self.store.audit_enabled and isinstance(perf, dict):
-                remote_receive = perf.get("server_received_at_utc")
-                duration_fields = {
-                    "api_authentication_ms": "authentication_ms",
-                    "api_pool_acquisition_ms": "pool_acquisition_ms",
-                    "api_transaction_execution_ms": "transaction_execution_ms",
-                    "api_commit_ms": "commit_ms",
-                    "api_advisory_lock_wait_ms": "advisory_lock_wait_ms",
-                    "api_snapshot_lock_wait_ms": "snapshot_lock_wait_ms",
-                    "api_persistence_ms": "persistence_ms",
-                    "api_request_total_ms": "request_total_ms",
+                remote_receive=perf.get("server_received_at_utc")
+                duration_fields={
+                    "api_authentication_ms":"authentication_ms",
+                    "api_pool_acquisition_ms":"pool_acquisition_ms",
+                    "api_transaction_execution_ms":"transaction_execution_ms",
+                    "api_db_transaction_ms":"db_transaction_ms",
+                    "api_db_execute_ms":"db_execute_ms",
+                    "api_commit_ms":"commit_ms",
+                    "api_advisory_lock_wait_ms":"advisory_lock_wait_ms",
+                    "api_advisory_lock_query_ms":"advisory_lock_query_ms",
+                    "api_advisory_lock_round_trip_ms":"advisory_lock_round_trip_ms",
+                    "api_snapshot_lock_wait_ms":"snapshot_lock_wait_ms",
+                    "api_persistence_ms":"persistence_ms",
+                    "api_request_total_ms":"request_total_ms",
                 }
-                with self.store.lock:
-                    for message_id, _payload in batch:
-                        if isinstance(remote_receive, str):
-                            self.store._audit_locked("server_receive_utc", message_id, remote_utc=remote_receive)
-                        for event, field in duration_fields.items():
-                            value = perf.get(field)
-                            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                                self.store._audit_locked(event, message_id, duration_ms=float(value))
-                    self.store.db.commit()
+                api_context={"request_build_ms":round(request_build_ms,3) if request_build_ms is not None else None,
+                    **self._activity_snapshot(ticket)}
+                api_events=[]
+                if isinstance(remote_receive,str):
+                    api_events.append({"event":"server_receive_utc","remote_utc":remote_receive,
+                        "context":api_context})
+                for event,field in duration_fields.items():
+                    value=perf.get(field)
+                    if isinstance(value,(int,float)) and not isinstance(value,bool) and math.isfinite(float(value)) and value>=0:
+                        api_events.append({"event":event,"duration_ms":float(value),"context":api_context})
+                self._audit_batch_events(batch,batch_fingerprint=batch_fingerprint,lane=lane,
+                    worker_id=owner,request_fingerprint=request_fingerprint,events=api_events)
             if perf:
                 self.metrics.observe("backend_ms",float(perf.get("persistence_ms",0)))
                 self.metrics.observe("db_ms",float(perf.get("db_execute_ms",0)))
                 self.metrics.observe("db_tx_ms",float(perf.get("db_transaction_ms",0)))
                 self.metrics.observe("db_statements",float(perf.get("sql_statements",0)))
             self.metrics.observe("batch_size",len(batch)); acked=0
-            for mid,queued_payload in batch:
+            for message_index,(mid,queued_payload) in enumerate(batch):
                 item=outcomes.get(mid)
                 if item and item.get("accepted") is True:
-                    if self.store.acknowledged(mid,worker_id=owner,duplicate=bool(item.get("duplicate"))):
+                    if diagnostic_enabled:
+                        ack_context={"batch_index":message_index,"batch_size":len(batch),
+                            "worker_fingerprint":_synthetic_fingerprint(owner),
+                            "ordered_ack_wait_ms":round(ordered_ack_wait_ms,3),
+                            "request_build_ms":round(request_build_ms,3) if request_build_ms is not None else None,
+                            **self._activity_snapshot(ticket)}
+                        if request_fingerprint:
+                            ack_context["request_fingerprint"]=request_fingerprint
+                        ack_succeeded=self.store.acknowledged(mid,worker_id=owner,
+                            duplicate=bool(item.get("duplicate")),batch_fingerprint=batch_fingerprint,
+                            lane=lane,context=ack_context)
+                    else:
+                        ack_succeeded=self.store.acknowledged(mid,worker_id=owner,
+                            duplicate=bool(item.get("duplicate")))
+                    if ack_succeeded:
                         acked+=1;self.metrics.increment("duplicate" if item.get("duplicate") else "inserted")
                         stamp=self.store._parse_stamp(queued_payload)
                         if stamp:
@@ -1116,8 +1557,17 @@ class HttpDelivery:
             self.metrics.increment("retry",len(batch));logging.error("gateway_batch_retry lane=%s category=%s",lane,type(exc).__name__);return 0
         finally:
             self._finish_live_ack_turn(ticket)
+            if diagnostic_enabled:
+                if request_fingerprint:
+                    self._take_pool_wait_result(request_fingerprint,response_received_ns)
+                with self._activity_lock:
+                    self._active_senders[lane]=max(0,self._active_senders[lane]-1)
 
-    def close(self):self.client.close()
+    def close(self):
+        self._pool_monitor_stop.set()
+        if self._pool_monitor_thread is not None:
+            self._pool_monitor_thread.join(timeout=1.0)
+        self.client.close()
 
 
 def create_delivery(config: dict[str, Any], store: StoreAndForward, token: str | None = None) -> DeliveryTransport:
@@ -1198,6 +1648,8 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
                             if metrics: metrics.increment("opcua_read_error")
                             quality = "BAD"
                     if values:
+                        source_observation_monotonic_ns = time.monotonic_ns() if store.audit_enabled else None
+                        source_observation_epoch_seconds = time.time() if store.audit_enabled else None
                         machine_read_ms = (time.perf_counter() - machine_read_started) * 1000
                         poll_elapsed_to_sample_ms = (time.perf_counter() - poll_started) * 1000
                         if values.get("sensor_quality") == "BAD": quality = "BAD"
@@ -1208,7 +1660,9 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
                             "gateway_received_at": datetime.now(timezone.utc).isoformat(),
                             "source": "simulation" if config.get("source") == "simulation" else "opcua",
                             "values": values, "quality": quality}
-                        store.source_read(sample, config.get("e2e_live_manifest_path"))
+                        store.source_read(sample, config.get("e2e_live_manifest_path"),
+                            observation_monotonic_ns=source_observation_monotonic_ns,
+                            observation_epoch_seconds=source_observation_epoch_seconds)
                         store.audit_measurement("opcua_machine_read_ms", sample["message_id"], machine_read_ms)
                         store.audit_measurement("poll_start_drift_ms", sample["message_id"], poll_start_drift_ms)
                         store.audit_measurement("poll_elapsed_to_sample_ms", sample["message_id"], poll_elapsed_to_sample_ms)
@@ -1302,6 +1756,22 @@ def run_http_gateway(config_path: str) -> None:
             try:await asyncio.wait_for(stop_event.wait(),timeout=seconds)
             except asyncio.TimeoutError:pass
         loop=asyncio.get_running_loop()
+        async def event_loop_schedule_probe():
+            interval=0.1
+            target=loop.time()+interval
+            maximum=0.0
+            samples=0
+            while not stop_event.is_set():
+                await asyncio.sleep(max(0.0,target-loop.time()))
+                observed=loop.time()
+                lag_ms=max(0.0,(observed-target)*1000)
+                maximum=max(maximum,lag_ms)
+                samples+=1
+                delivery.set_event_loop_probe(last_lag_ms=round(lag_ms,3),
+                    max_lag_ms=round(maximum,3),samples=samples)
+                target+=interval
+                if target<=observed:
+                    target=observed+interval
         for sig in (signal.SIGINT,signal.SIGTERM):
             try:loop.add_signal_handler(sig,request_stop,sig)
             except (NotImplementedError,RuntimeError):
@@ -1404,6 +1874,9 @@ def run_http_gateway(config_path: str) -> None:
         heartbeat_task=asyncio.create_task(heartbeat_loop(),name="gateway-heartbeat")
         report_task=asyncio.create_task(report_loop(),name="gateway-metrics")
         background_tasks.extend((heartbeat_task,report_task))
+        if transport=="http" and store.audit_enabled and getattr(delivery,"run_id",None):
+            background_tasks.append(asyncio.create_task(event_loop_schedule_probe(),
+                name="gateway-event-loop-schedule-probe"))
         try:
             await stop_event.wait()
         finally:

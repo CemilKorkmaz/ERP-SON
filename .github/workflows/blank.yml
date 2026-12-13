@@ -163,6 +163,8 @@ jobs:
           retention-days: 14
       - name: Reproduce successful slow responses with exact Gateway backlog and live workload
         shell: bash
+        env:
+          ERPSON_PHASE232_DIAGNOSTICS_PATH: ${{ runner.temp }}/phase232-slow-success-diagnostics.json
         run: |
           set +e
           ERPSON_PHASE232_SLOW_SUCCESS_PROFILE=1 pytest -q -s --tb=short tests/integration/test_gateway_cloud_backlog.py::test_full_3500_gateway_backlog_with_live_sampling_and_restricted_postgres_role > "$RUNNER_TEMP/phase232-slow-success.log" 2>&1
@@ -181,6 +183,14 @@ jobs:
           PY
           fi
           exit "$result"
+      - name: Upload bounded sanitized Phase 2.3.2 slow-success stage traces
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase232-slow-success-stage-diagnostics-${{ github.run_id }}
+          path: ${{ runner.temp }}/phase232-slow-success-diagnostics.json
+          if-no-files-found: warn
+          retention-days: 14
       - run: npm ci --no-audit --no-fund
         working-directory: frontend
       - name: Install headless Chromium for secret-free browser regression
