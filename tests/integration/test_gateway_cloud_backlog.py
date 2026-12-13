@@ -4266,7 +4266,10 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
         remote_delay = remote_latency_evidence.get("database_delay") or {}
         api_health = remote_latency_evidence.get("api_health_sampling") or {}
         api_timing = remote_latency_evidence.get("api_transaction_timing_after") or {}
-        transaction_timing = api_timing.get("db_transaction_ms") or {}
+        persistence_timing = api_timing.get("persistence_timing")
+        persistence_timing = persistence_timing if isinstance(persistence_timing, dict) else {}
+        transaction_timing = persistence_timing.get("db_transaction_ms")
+        transaction_timing = transaction_timing if isinstance(transaction_timing, dict) else {}
         if remote_latency_evidence.get("production_gateway_and_api") is not True:
             remote_latency_failures.append("production_gateway_and_api_workload_not_proven")
         if remote_latency_evidence.get("machine_count") != 3:
