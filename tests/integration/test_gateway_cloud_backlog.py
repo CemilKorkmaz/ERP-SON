@@ -4413,6 +4413,8 @@ def test_phase252_evidence_query_cost_is_measured_on_disposable_postgres(real_ap
     identity = "phase22-int-tenant-a/phase231-ci-factory-a/phase231-ci-gateway-a"
     monkeypatch.setenv("ERPSON_MQTT_TEST_EVIDENCE_TOKEN", token)
     monkeypatch.setattr(main, "APP_ENV", "cloud_test")
+    monkeypatch.setattr(main, "POOL_SIZE", 3)
+    monkeypatch.setattr(main, "MAX_OVERFLOW", 0)
     monkeypatch.setattr(main, "_mqtt_gateway_config", lambda: ({identity: "test-only"}, {}))
     evidence_consumer = type("_EvidenceConsumer", (), {})()
     evidence_consumer.persist_batch = main.persist_batch_sync
