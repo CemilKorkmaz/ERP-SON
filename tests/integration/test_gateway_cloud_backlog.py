@@ -300,8 +300,8 @@ def _run_phase252_cli_with_latency_controller(command, *, cwd: Path, env: dict[s
     result.remote_latency_controller = controller
     result.remote_latency_final_sequence_count = _phase252_read_sequence_count(admin_engine, schema)
     result.remote_latency_transaction_rows = _phase252_read_latency_audit(admin_engine, schema)
-    start_ns = controller.get("start_monotonic_ns")
-    stop_ns = controller.get("stop_monotonic_ns")
+    start_ns = controller.get("sustained_start_monotonic_ns")
+    stop_ns = controller.get("sustained_stop_monotonic_ns")
     result.remote_latency_active_duration_seconds = (
         round((stop_ns - start_ns) / 1_000_000_000, 3)
         if type(start_ns) is int and type(stop_ns) is int and stop_ns >= start_ns else None)
