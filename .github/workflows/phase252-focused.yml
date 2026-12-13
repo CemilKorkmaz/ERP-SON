@@ -152,6 +152,78 @@ jobs:
           remote_summary["queue_during_latency_window"] = remote_queue
           remote_summary["per_id_gateway_stage_trace"] = {
               key: value for key, value in remote_stages.items() if key != "records"}
+          def select_fields(value, keys):
+              value = value if isinstance(value, dict) else {}
+              return {key: value.get(key) for key in keys}
+          def compact_delay(value):
+              value = value if isinstance(value, dict) else {}
+              return {
+                  "trigger_invocation_count": value.get("trigger_invocation_count"),
+                  "committed_delayed_transaction_count": value.get("committed_delayed_transaction_count"),
+                  "requested_values_within_1800_3000_ms": value.get("requested_values_within_1800_3000_ms"),
+                  "requested_ms": select_fields(value.get("requested_ms"), ("count", "min", "max")),
+                  "observed_sleep_ms": select_fields(value.get("observed_sleep_ms"), ("count", "min", "max")),
+              }
+          remote_readiness = remote.get("initial_readiness")
+          remote_readiness = remote_readiness if isinstance(remote_readiness, dict) else {}
+          remote_recovery = remote.get("initial_readiness_recovery_capture")
+          remote_recovery = remote_recovery if isinstance(remote_recovery, dict) else {}
+          remote_readiness_stages = remote.get("per_id_readiness_stage_trace")
+          remote_api_timing = remote.get("api_transaction_timing_after")
+          remote_api_timing = remote_api_timing if isinstance(remote_api_timing, dict) else {}
+          remote_persistence_timing = remote_api_timing.get("persistence_timing")
+          remote_persistence_timing = remote_persistence_timing if isinstance(remote_persistence_timing, dict) else {}
+          remote_clock = remote.get("clock_comparability")
+          remote_clock = remote_clock if isinstance(remote_clock, dict) else {}
+          remote_notice = {
+              "evidence_failed_conditions": remote.get("evidence_failed_conditions"),
+              "remote_latency_passed": remote.get("remote_latency_passed"),
+              "active_latency_window_seconds": remote.get("active_latency_window_seconds"),
+              "healthy_workload_window_seconds": remote.get("healthy_workload_window_seconds"),
+              "at_least_120_seconds_active": remote.get("at_least_120_seconds_active"),
+              "production_gateway_and_api": remote.get("production_gateway_and_api"),
+              "machine_count": remote.get("machine_count"),
+              "poll_interval_seconds": remote.get("poll_interval_seconds"),
+              "readiness_gate_passed_under_latency": remote.get("readiness_gate_passed_under_latency"),
+              "initial_readiness": select_fields(remote_readiness, (
+                  "readiness_passed", "timed_out", "classification", "timeout_seconds",
+                  "waited_seconds", "sample_count", "source_delta", "application_ack_delta",
+                  "peak_pending", "peak_oldest_live_pending_age_seconds",
+                  "max_oldest_live_pending_age_seconds", "reason_codes")),
+              "initial_readiness_database_delay": compact_delay(remote_readiness.get("database_delay")),
+              "initial_readiness_stage_trace": select_fields(remote_readiness_stages, (
+                  "available", "selected_source_ids", "source_ids_truncated",
+                  "truncated_event_message_count", "all_three_machines_observed",
+                  "all_three_machines_completed", "all_three_machines_ordered",
+                  "all_three_machines_fully_correlated", "fully_correlated_ordered_stage_count")),
+              "initial_readiness_recovery_capture": select_fields(remote_recovery, (
+                  "attempted", "wait_succeeded", "wait_seconds", "capture_seconds",
+                  "capture_passed", "capture_timed_out", "capture_classification",
+                  "capture_waited_seconds", "capture_sample_count",
+                  "capture_peak_oldest_live_pending_age_seconds")),
+              "database_delay": compact_delay(remote.get("database_delay")),
+              "api_health_sampling": select_fields(remote.get("api_health_sampling"), (
+                  "sample_count", "available_sample_count", "fresh_sample_count",
+                  "api_process_alive_sample_count", "gateway_process_alive_sample_count",
+                  "transaction_timing_sample_count", "coverage_seconds")),
+              "db_transaction_timing_ms": select_fields(remote_persistence_timing.get("db_transaction_ms"), (
+                  "count", "max", "p50", "p95")),
+              "queue_during_latency_window": select_fields(remote_queue, (
+                  "sample_count", "sample_failures", "coverage_seconds", "source_delta",
+                  "application_ack_delta", "source_throughput_per_second",
+                  "application_ack_throughput_per_second")),
+              "per_id_gateway_stage_trace": select_fields(remote_stages, (
+                  "available", "selected_source_ids", "source_ids_truncated",
+                  "truncated_event_message_count", "source_manifest_read_succeeded",
+                  "source_manifest_id_match_count", "source_manifest_missing_id_count",
+                  "all_three_machines_observed", "all_three_machines_completed",
+                  "all_three_machines_ordered", "all_three_machines_fully_correlated",
+                  "fully_correlated_ordered_stage_count", "complete_required_stage_count",
+                  "ordered_required_stage_count")),
+              "cross_process_clock_comparable": remote_clock.get("cross_process_clock_comparable"),
+              "final_queue_zero": remote.get("final_queue_zero"),
+              "acceptance_outcome": select_fields(remote.get("acceptance_outcome"), ("status", "passed")),
+          }
           safe = {
               "tested_commit": report.get("tested_commit"),
               "status": report.get("status"),
@@ -226,7 +298,7 @@ jobs:
               "initial_drain_delay_probe": readiness.get("delay_probe"),
               "sustained_delay_test": delay,
           })
-          emit_notice("Phase 2.5.2 sanitized remote transaction latency", remote_summary)
+          emit_notice("Phase 2.5.2 sanitized remote transaction latency", remote_notice)
           PY
       - name: Ensure a bounded sanitized Phase 2.5.2 report exists
         if: always()
