@@ -1798,6 +1798,28 @@ def _sanitize_mqtt_runner_startup_diagnostic(startup):
     }
 
 
+def _sanitize_mqtt_precommit_probe_diagnostic(value):
+    """Allowlist count-only evidence for the held telemetry PUBACK polling gate."""
+    if not isinstance(value, dict):
+        return None
+    status = value.get("status")
+    return {
+        "status": status if isinstance(status, str)
+            and status in {"passed", "timeout", "interrupted", "unavailable", "invalid"} else None,
+        "evidence_available": value.get("evidence_available")
+            if isinstance(value.get("evidence_available"), bool) else None,
+        "order_verified": value.get("order_verified")
+            if isinstance(value.get("order_verified"), bool) else None,
+        "outbox_pending": value.get("outbox_pending")
+            if isinstance(value.get("outbox_pending"), bool) else None,
+        "waited_seconds": _mqtt_nonnegative_number(value.get("waited_seconds")),
+        "sample_count": _mqtt_nonnegative_int(value.get("sample_count"), maximum=10000),
+        **{key: _mqtt_nonnegative_int(value.get(key), maximum=1000000) for key in (
+            "publish_started_count", "broker_puback_count", "application_ack_event_count",
+            "valid_ack_event_count", "sqlite_ack_commit_event_count")},
+    }
+
+
 def sanitize_gateway_mqtt(raw, requested=False):
     """Strict field allowlist for Phase 2.5.2 MQTT reports from isolated or protected runs."""
     if not isinstance(raw, dict):
@@ -2074,6 +2096,8 @@ def sanitize_gateway_mqtt(raw, requested=False):
             and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", forged_exception) else None),
         "waited_seconds": _mqtt_nonnegative_number(forged_probe.get("waited_seconds")),
     } if isinstance(raw.get("forged_ack_probe_diagnostic"), dict) else None
+    clean["precommit_probe_diagnostic"] = _sanitize_mqtt_precommit_probe_diagnostic(
+        raw.get("precommit_probe_diagnostic"))
     failure_code = raw.get("failure_code")
     clean["failure_code"] = (failure_code if isinstance(failure_code, str)
         and failure_code in PHASE252_MQTT_FAILURE_CODES else None)
@@ -2787,6 +2811,7 @@ def main():
             f"- Initial witness count / Gateway application ACK / persisted telemetry / receipts / pending / ID-set SHA-256: {witness.get('witness_count')} / {witness.get('gateway_application_ack_count')} / {witness.get('persisted_telemetry_count')} / {witness.get('persisted_receipt_count')} / {witness.get('outbound_pending_count')} / {witness.get('witness_id_set_sha256')}",
             f"- Initial readiness / classification / waited / timeout / samples: {readiness.get('readiness_passed')} / {readiness.get('classification')} / {readiness.get('waited_seconds')} / {readiness.get('timeout_seconds')} s / {readiness.get('sample_count')}",
             f"- Pre-commit forged-ACK probe status / broker PUBACK / failure reason / publisher exception / wait: {forged_probe.get('status')} / {forged_probe.get('broker_puback_observed')} / {forged_probe.get('failure_reason')} / {forged_probe.get('publisher_exception_class')} / {forged_probe.get('waited_seconds')} s",
+            f"- Held telemetry PUBACK evidence status / order verified / publish-start count / broker-PUBACK count / samples / wait: {(r.get('precommit_probe_diagnostic') or {}).get('status')} / {(r.get('precommit_probe_diagnostic') or {}).get('order_verified')} / {(r.get('precommit_probe_diagnostic') or {}).get('publish_started_count')} / {(r.get('precommit_probe_diagnostic') or {}).get('broker_puback_count')} / {(r.get('precommit_probe_diagnostic') or {}).get('sample_count')} / {(r.get('precommit_probe_diagnostic') or {}).get('waited_seconds')} s",
             f"- Progress windows / required / source delta / application-ACK delta / net live backlog growth: {readiness.get('progress_window_count')} / {readiness.get('successive_progress_windows_required')} / {readiness.get('source_delta')} / {readiness.get('application_ack_delta')} / {readiness.get('net_backlog_growth')}",
             f"- Readiness sampling / source batch / source poll interval / nominal rate: {readiness.get('sampling_interval_seconds')} s / {readiness_bounds.get('source_messages_per_poll_batch')} / {readiness_bounds.get('source_poll_interval_seconds')} s / {readiness_bounds.get('nominal_source_rate_per_second')} messages/s",
             f"- Minimum source messages per progress window / Gateway outstanding / consumer capacity / ACK-timeout-plus-boundary source bound: {readiness_bounds.get('minimum_source_messages_per_progress_window')} / {readiness_bounds.get('gateway_outstanding_capacity')} / {readiness_bounds.get('consumer_processing_capacity')} / {readiness_bounds.get('ack_timeout_plus_boundary_source_bound')}",

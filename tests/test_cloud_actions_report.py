@@ -616,6 +616,35 @@ def test_phase252_forged_ack_probe_diagnostic_is_allowlisted_and_secret_free():
     assert "PRIVATE_PAYLOAD" not in json.dumps(clean)
 
 
+def test_phase252_precommit_puback_probe_diagnostic_is_allowlisted_and_secret_free():
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from cloud_integration_report import sanitize_gateway_mqtt
+
+    clean = sanitize_gateway_mqtt({
+        "precommit_probe_diagnostic": {
+            "status": "timeout", "evidence_available": True,
+            "order_verified": False, "outbox_pending": True,
+            "waited_seconds": 3.0, "sample_count": 61,
+            "publish_started_count": 1, "broker_puback_count": 0,
+            "application_ack_event_count": 0, "valid_ack_event_count": 0,
+            "sqlite_ack_commit_event_count": 0,
+            "message_id": "PRIVATE_MESSAGE_ID", "raw_events": ["PRIVATE_EVENT"],
+        },
+    }, requested=True)
+
+    assert clean["precommit_probe_diagnostic"] == {
+        "status": "timeout", "evidence_available": True,
+        "order_verified": False, "outbox_pending": True,
+        "waited_seconds": 3.0, "sample_count": 61,
+        "publish_started_count": 1, "broker_puback_count": 0,
+        "application_ack_event_count": 0, "valid_ack_event_count": 0,
+        "sqlite_ack_commit_event_count": 0,
+    }
+    rendered = json.dumps(clean, sort_keys=True)
+    assert "PRIVATE_MESSAGE_ID" not in rendered
+    assert "PRIVATE_EVENT" not in rendered
+
+
 def test_phase252_initial_delivery_readiness_is_allowlisted_and_keeps_freshness_evidence():
     sys.path.insert(0, str(ROOT / "scripts"))
     from cloud_integration_report import sanitize_gateway_mqtt

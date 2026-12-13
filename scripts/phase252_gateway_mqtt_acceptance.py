@@ -86,6 +86,7 @@ INITIAL_PROGRESS_WINDOW_SECONDS = 5.0
 INITIAL_REQUIRED_PROGRESS_WINDOWS = 3
 INITIAL_MAX_LIVE_PENDING_AGE_SECONDS = 5.0
 FORGED_ACK_PROBE_EVIDENCE_TIMEOUT_SECONDS = 15.0
+PRECOMMIT_PUBACK_EVIDENCE_TIMEOUT_SECONDS = 3.0
 STEADY_SAMPLE_INTERVAL_SECONDS = 5.0
 STEADY_PROGRESS_WINDOW_SECONDS = 10.0
 HISTORICAL_BACKLOG_DRAIN_TIMEOUT_SECONDS = 180.0
@@ -2564,6 +2565,74 @@ def _wait_for_forged_ack_probe_evidence(control_dir: Path, expected_fingerprint:
         time.sleep(min(interval, max(0.0, deadline - now)))
 
 
+def _wait_for_precommit_puback_evidence(sqlite_path: Path, message_id: str, *,
+        timeout: float = PRECOMMIT_PUBACK_EVIDENCE_TIMEOUT_SECONDS,
+        interval: float = 0.05) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Poll the held message's SQLite audit row until its broker-PUBACK trace is durable.
+
+    The ingestion hold marker proves only that the consumer received the telemetry; it can be
+    written before the Gateway's Paho publish-info callback and audit transaction are visible.
+    Do not make the pre-commit acceptance depend on the timing of one read-only SQLite snapshot.
+    """
+    if (not isinstance(timeout, (int, float)) or isinstance(timeout, bool)
+            or not math.isfinite(timeout) or timeout < 0
+            or not isinstance(interval, (int, float)) or isinstance(interval, bool)
+            or not math.isfinite(interval) or interval <= 0):
+        evidence = {"available": False, "outbound": False, "events": []}
+        return evidence, {"status": "invalid", "evidence_available": False,
+            "order_verified": False, "outbox_pending": False,
+            "waited_seconds": 0.0, "sample_count": 0,
+            "publish_started_count": 0, "broker_puback_count": 0,
+            "application_ack_event_count": 0, "valid_ack_event_count": 0,
+            "sqlite_ack_commit_event_count": 0}
+
+    started = time.monotonic()
+    deadline = started + float(timeout)
+    evidence: dict[str, Any] = {"available": False, "outbound": False, "events": []}
+    events: list[str] = []
+    sample_count = 0
+    status = "timeout"
+    while True:
+        evidence = sqlite_mqtt_message_evidence(sqlite_path, message_id)
+        sample_count += 1
+        events = _ordered_mqtt_events(evidence)
+        ordered = _ordered_events(events, ("mqtt_publish_started", "mqtt_broker_puback"))
+        if evidence.get("available") is not True:
+            status = "unavailable"
+            break
+        if ordered:
+            status = "passed"
+            break
+        if (not evidence.get("outbound") or any(_count_event(events, name) > 0 for name in (
+                "mqtt_application_ack_received", "valid_ack_received",
+                "sqlite_ack_commit_started", "sqlite_ack_commit_complete"))):
+            status = "interrupted"
+            break
+        now = time.monotonic()
+        if now >= deadline:
+            status = "timeout"
+            break
+        time.sleep(min(float(interval), max(0.0, deadline - now)))
+
+    waited = round(max(0.0, time.monotonic() - started), 3)
+    diagnostic = {
+        "status": status,
+        "evidence_available": evidence.get("available") is True,
+        "order_verified": _ordered_events(events, ("mqtt_publish_started", "mqtt_broker_puback")),
+        "outbox_pending": evidence.get("outbound") is True,
+        "waited_seconds": waited,
+        "sample_count": min(sample_count, 1_000_000),
+        "publish_started_count": min(_count_event(events, "mqtt_publish_started"), 1_000_000),
+        "broker_puback_count": min(_count_event(events, "mqtt_broker_puback"), 1_000_000),
+        "application_ack_event_count": min(
+            _count_event(events, "mqtt_application_ack_received"), 1_000_000),
+        "valid_ack_event_count": min(_count_event(events, "valid_ack_received"), 1_000_000),
+        "sqlite_ack_commit_event_count": min(
+            _count_event(events, "sqlite_ack_commit_complete"), 1_000_000),
+    }
+    return evidence, diagnostic
+
+
 def _initial_drain_delay_probe(control_dir: Path, drain_evidence: dict[str, Any], *,
                                enabled: bool, requested_delay_ms: int,
                                requested_delay_count: int = 1) -> dict[str, Any]:
@@ -3772,7 +3841,11 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
             raise RuntimeError("mqtt_forged_ack_probe_publish_failed")
         if forged_probe["status"] != "passed":
             raise RuntimeError("mqtt_forged_ack_probe_not_published")
-        hold_sqlite = sqlite_mqtt_message_evidence(mqtt_sqlite, precommit_id)
+        # The forged-ACK probe's PUBACK is separate transport evidence. Poll the telemetry
+        # row independently so the pre-commit gate does not race Gateway-side PUBACK auditing.
+        hold_sqlite, precommit_probe = _wait_for_precommit_puback_evidence(
+            mqtt_sqlite, precommit_id)
+        report["precommit_probe_diagnostic"] = precommit_probe
         hold_events = _ordered_mqtt_events(hold_sqlite)
         hold_db = api_client.query_evidence({precommit_id})
         hold_record_db = _api_evidence_record(hold_db, precommit_id)

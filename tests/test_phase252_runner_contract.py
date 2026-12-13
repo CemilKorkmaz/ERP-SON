@@ -24,6 +24,7 @@ from phase252_gateway_mqtt_acceptance import (  # noqa: E402
     PHASE252_BROKER_CONTAINER,
     INITIAL_READINESS_TIMEOUT_SECONDS,
     MACHINES,
+    _wait_for_precommit_puback_evidence,
     _DisposablePostgresFixtureCleanup,
     _GATEWAY_ENV_KEYS_TO_STRIP,
     _gateway_config,
@@ -874,6 +875,72 @@ def test_forged_ack_probe_returns_safe_publisher_failure_evidence(tmp_path):
     }
     assert "private payload" not in json.dumps(evidence)
     assert fingerprint not in json.dumps(evidence)
+
+
+def test_precommit_puback_probe_waits_for_gateway_audit_event(tmp_path):
+    from uuid import uuid4
+    from gateway.core import StoreAndForward
+
+    path = tmp_path / "precommit-puback.sqlite3"
+    store = StoreAndForward(str(path), audit_enabled=True)
+    message_id = str(uuid4())
+    store.enqueue({"message_id": message_id,
+        "timestamp": datetime.now(timezone.utc).isoformat(), "values": {}})
+    with store.lock:
+        store._audit_locked("mqtt_publish_started", message_id)
+        store.db.commit()
+
+    def record_puback():
+        time.sleep(0.12)
+        with store.lock:
+            store._audit_locked("mqtt_broker_puback", message_id)
+            store.db.commit()
+
+    writer = threading.Thread(target=record_puback)
+    writer.start()
+    try:
+        evidence, diagnostic = _wait_for_precommit_puback_evidence(
+            path, message_id, timeout=0.8, interval=0.01)
+        writer.join(timeout=1)
+        assert not writer.is_alive()
+        assert diagnostic["status"] == "passed"
+        assert diagnostic["order_verified"] is True
+        assert diagnostic["outbox_pending"] is True
+        assert diagnostic["publish_started_count"] == 1
+        assert diagnostic["broker_puback_count"] == 1
+        assert diagnostic["sample_count"] >= 2
+        assert diagnostic["waited_seconds"] >= 0.08
+        assert evidence["outbound"] is True
+        assert message_id not in json.dumps(diagnostic)
+    finally:
+        writer.join(timeout=1)
+        store.close()
+
+
+def test_precommit_puback_probe_reports_timeout_without_claiming_broker_confirmation(tmp_path):
+    from uuid import uuid4
+    from gateway.core import StoreAndForward
+
+    path = tmp_path / "precommit-puback-timeout.sqlite3"
+    store = StoreAndForward(str(path), audit_enabled=True)
+    message_id = str(uuid4())
+    store.enqueue({"message_id": message_id,
+        "timestamp": datetime.now(timezone.utc).isoformat(), "values": {}})
+    with store.lock:
+        store._audit_locked("mqtt_publish_started", message_id)
+        store.db.commit()
+    try:
+        evidence, diagnostic = _wait_for_precommit_puback_evidence(
+            path, message_id, timeout=0.04, interval=0.01)
+        assert evidence["outbound"] is True
+        assert diagnostic["status"] == "timeout"
+        assert diagnostic["order_verified"] is False
+        assert diagnostic["publish_started_count"] == 1
+        assert diagnostic["broker_puback_count"] == 0
+        assert diagnostic["sample_count"] > 1
+        assert message_id not in json.dumps(diagnostic)
+    finally:
+        store.close()
 
 
 def test_runner_samples_initial_delay_after_readiness_without_weakening_the_fixed_bounds():
