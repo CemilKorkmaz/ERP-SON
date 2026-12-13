@@ -104,6 +104,20 @@ MQTT_CONSUMER_BATCH_SIZE = 32
 DEFAULT_DURATION_SECONDS = 120
 DEFAULT_BROKER_OUTAGE_SECONDS = 120
 PHASE252_BROKER_CONTAINER = "erp-son-phase252-mqtt"
+REMOTE_LATENCY_TEST_ENV = "ERPSON_PHASE252_REMOTE_TXN_LATENCY_TEST"
+REMOTE_LATENCY_CONTROL_DIR_ENV = "ERPSON_PHASE252_REMOTE_LATENCY_CONTROL_DIR"
+REMOTE_LATENCY_CONTROL_FILES = {
+    "readiness_start_request": "phase252-remote-latency-readiness-start-requested.json",
+    "readiness_start_ack": "phase252-remote-latency-readiness-start-ack.json",
+    "readiness_stop_request": "phase252-remote-latency-readiness-stop-requested.json",
+    "readiness_stop_ack": "phase252-remote-latency-readiness-stop-ack.json",
+    "start_request": "phase252-remote-latency-start-requested.json",
+    "start_ack": "phase252-remote-latency-start-ack.json",
+    "stop_request": "phase252-remote-latency-stop-requested.json",
+    "stop_ack": "phase252-remote-latency-stop-ack.json",
+}
+REMOTE_LATENCY_MIN_MS = 1800
+REMOTE_LATENCY_MAX_MS = 3000
 EVIDENCE_BATCH_SIZE = 250
 REPORT_MAX_BYTES = 2 * 1024 * 1024
 REPORT_FORBIDDEN = re.compile(
@@ -133,7 +147,8 @@ _GATEWAY_ENV_KEYS_TO_STRIP = _GATEWAY_DATABASE_ENV_KEYS + (
     "ERPSON_MQTT_TEST_CONTAINER", "MQTT_DATA_DIR", "MQTT_TLS_CERT", "MQTT_TLS_KEY",
     "ERPSON_PG_TEST_URL", "ERPSON_CI_ROLE_TEST_URL", "ERPSON_PHASE252_TEST_DATABASE_URL",
     "ERPSON_PHASE252_TEST_ROLE", "ERPSON_PHASE252_TEST_SCHEMA",
-    "ERPSON_CLOUD_CONNECTION_BUDGET_REPORT",
+    "ERPSON_CLOUD_CONNECTION_BUDGET_REPORT", REMOTE_LATENCY_TEST_ENV,
+    REMOTE_LATENCY_CONTROL_DIR_ENV,
 )
 _GATEWAY_DATABASE_CONFIG_KEYS = {
     "database_url", "database_uri", "sqlalchemy_database_uri", "postgres_url",
@@ -214,6 +229,145 @@ def _runner_startup_diagnostic(exc: BaseException, *, stage: str,
 
 def _sha256(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _request_remote_latency_boundary(action: str, control_dir: Path, *, timeout_seconds: float = 20.0) -> dict[str, Any]:
+    if action not in {"readiness_start", "readiness_stop", "start", "stop"}:
+        raise ValueError("mqtt_remote_latency_boundary_action_invalid")
+    request_path = control_dir / REMOTE_LATENCY_CONTROL_FILES[f"{action}_request"]
+    ack_path = control_dir / REMOTE_LATENCY_CONTROL_FILES[f"{action}_ack"]
+    if request_path.exists() or ack_path.exists():
+        raise RuntimeError("mqtt_remote_latency_boundary_reused")
+    request = {"schema_version": 1, "action": action,
+        "requested_monotonic_ns": time.monotonic_ns(), "requested_unix_seconds": time.time()}
+    write_private_json(request_path, request)
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        if ack_path.is_file():
+            try:
+                ack = json.loads(ack_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raise RuntimeError("mqtt_remote_latency_boundary_ack_invalid") from None
+            enabled = action.endswith("_start") or action == "start"
+            phase = "readiness" if action.startswith("readiness_") else "sustained"
+            controller_ns = ack.get("controller_monotonic_ns") if isinstance(ack, dict) else None
+            controller_unix = ack.get("controller_unix_seconds") if isinstance(ack, dict) else None
+            ack_request_ns = ack.get("request_monotonic_ns") if isinstance(ack, dict) else None
+            ack_request_unix = ack.get("request_unix_seconds") if isinstance(ack, dict) else None
+            if (not isinstance(ack, dict) or ack.get("schema_version") != 1
+                    or ack.get("action") != action or ack.get("phase") != phase
+                    or ack.get("enabled") is not enabled
+                    or type(controller_ns) is not int or controller_ns <= 0
+                    or type(ack_request_ns) is not int or ack_request_ns != request["requested_monotonic_ns"]
+                    or not isinstance(controller_unix, (int, float))
+                    or isinstance(controller_unix, bool) or not math.isfinite(float(controller_unix))
+                    or not isinstance(ack_request_unix, (int, float))
+                    or isinstance(ack_request_unix, bool)
+                    or not math.isfinite(float(ack_request_unix))
+                    or ack_request_unix != request["requested_unix_seconds"]):
+                raise RuntimeError("mqtt_remote_latency_boundary_ack_invalid")
+            monotonic_delta_ns = controller_ns - request["requested_monotonic_ns"]
+            wall_delta = float(controller_unix) - request["requested_unix_seconds"]
+            if (monotonic_delta_ns < 0 or monotonic_delta_ns > 5_000_000_000
+                    or abs(wall_delta - monotonic_delta_ns / 1_000_000_000) > 1.0):
+                raise RuntimeError("mqtt_remote_latency_clock_comparability_failed")
+            clock_sample = ack.get("database_clock_sample")
+            if (not isinstance(clock_sample, dict)
+                    or clock_sample.get("phase") != action
+                    or not all(isinstance(clock_sample.get(key), (int, float))
+                        and not isinstance(clock_sample.get(key), bool)
+                        and math.isfinite(float(clock_sample[key]))
+                        for key in ("round_trip_ms", "offset_lower_bound_ms", "offset_upper_bound_ms"))
+                    or clock_sample["round_trip_ms"] < 0
+                    or clock_sample["offset_lower_bound_ms"] > clock_sample["offset_upper_bound_ms"]
+                    or clock_sample["offset_upper_bound_ms"] - clock_sample["offset_lower_bound_ms"]
+                        > clock_sample["round_trip_ms"] + 2.0):
+                raise RuntimeError("mqtt_remote_latency_database_clock_sample_invalid")
+            return {"action": action, "phase": phase, "enabled": enabled,
+                "request_monotonic_ns": request["requested_monotonic_ns"],
+                "request_unix_seconds": request["requested_unix_seconds"],
+                "controller_monotonic_ns": controller_ns,
+                "controller_unix_seconds": float(controller_unix),
+                "controller_response_delay_ms": round(monotonic_delta_ns / 1_000_000, 3),
+                "wall_monotonic_delta_error_ms": round(
+                    (wall_delta - monotonic_delta_ns / 1_000_000_000) * 1000, 3),
+                "database_clock_sample": clock_sample}
+        time.sleep(0.025)
+    raise TimeoutError("mqtt_remote_latency_boundary_timeout")
+
+
+def _remote_latency_api_timing_sample(value: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    timing = value.get("persistence_timing")
+    clean_timing = {}
+    if isinstance(timing, dict):
+        for name in ("batch_wall_ms", "db_transaction_ms", "transaction_execution_ms",
+                     "commit_ms", "pool_acquisition_ms"):
+            metrics = timing.get(name)
+            if not isinstance(metrics, dict):
+                continue
+            clean_timing[name] = {key: metrics.get(key) for key in ("count", "p50", "p95", "max")
+                if ((type(metrics.get(key)) is int and metrics[key] >= 0)
+                    or (isinstance(metrics.get(key), (int, float))
+                        and not isinstance(metrics.get(key), bool)
+                        and math.isfinite(float(metrics[key])) and metrics[key] >= 0))}
+    activity = value.get("worker_activity")
+    activity = activity if isinstance(activity, dict) else {}
+    metrics = value.get("metrics")
+    metrics = metrics if isinstance(metrics, dict) else {}
+
+    def count(candidate: Any) -> int | None:
+        return candidate if type(candidate) is int and 0 <= candidate <= 1_000_000_000 else None
+
+    return {"sampled_unix_seconds": _finite_nonnegative(value.get("sampled_unix_seconds")),
+        "sample_age_seconds": _finite_nonnegative(value.get("sample_age_seconds")),
+        "persistence_timing_window_batches": count(value.get("persistence_timing_window_batches")),
+        "persistence_timing": clean_timing,
+        "active_workers": count(activity.get("active_workers")),
+        "pool_size": count(value.get("pool_size")),
+        "max_overflow": count(value.get("max_overflow")),
+        "pool_checked_out": count(value.get("pool_checked_out")),
+        "peak_checked_out_connections": count(value.get("peak_checked_out_connections")),
+        "peak_overflow": count(value.get("peak_overflow")),
+        "persist_batch_count": count(metrics.get("persist_batch_count")),
+        "persist_message_count": count(metrics.get("persist_message_count")),
+        "persist_failure_count": count(metrics.get("persist_failure_count"))}
+
+
+def _remote_latency_api_health_sample(value: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {"available": False, "sampled_unix_seconds": None,
+            "sample_age_seconds": None, "persistence_timing": None}
+    activity = value.get("worker_activity")
+    activity = activity if isinstance(activity, dict) else {}
+    metrics = value.get("metrics")
+    metrics = metrics if isinstance(metrics, dict) else {}
+    timing = _remote_latency_api_timing_sample(value) or {}
+
+    def count(candidate: Any) -> int | None:
+        return candidate if type(candidate) is int and 0 <= candidate <= 1_000_000_000 else None
+
+    return {"available": True,
+        "sampled_unix_seconds": _finite_nonnegative(value.get("sampled_unix_seconds")),
+        "sample_age_seconds": _finite_nonnegative(value.get("sample_age_seconds")),
+        "enabled": value.get("enabled") if isinstance(value.get("enabled"), bool) else None,
+        "connected": value.get("connected") if isinstance(value.get("connected"), bool) else None,
+        "network_loop_alive": value.get("network_loop_alive")
+            if isinstance(value.get("network_loop_alive"), bool) else None,
+        "worker_count": count(value.get("worker_count")),
+        "workers_alive": count(value.get("workers_alive")),
+        "active_workers": count(activity.get("active_workers")),
+        "pool_size": count(value.get("pool_size")),
+        "max_overflow": count(value.get("max_overflow")),
+        "pool_checked_out": count(value.get("pool_checked_out")),
+        "peak_checked_out_connections": count(value.get("peak_checked_out_connections")),
+        "peak_overflow": count(value.get("peak_overflow")),
+        "persist_batch_count": count(metrics.get("persist_batch_count")),
+        "persist_message_count": count(metrics.get("persist_message_count")),
+        "persist_failure_count": count(metrics.get("persist_failure_count")),
+        "persistence_timing_window_batches": count(timing.get("persistence_timing_window_batches")),
+        "persistence_timing": timing.get("persistence_timing")}
 
 
 def _hash_values(values: dict[str, Any]) -> str:
@@ -1715,6 +1869,54 @@ def _wait_for(predicate, timeout: float, interval: float = 0.25) -> bool:
     return bool(predicate())
 
 
+def _capture_remote_latency_readiness_recovery(readiness_result: dict[str, Any], *,
+        capture_readiness_window, recovered_from_remote_latency,
+        recovery_timeout_seconds: float = 45.0,
+        poll_interval_seconds: float = 0.25) -> dict[str, Any]:
+    """After turning off the latency trigger, retain the bounded recovery wait and fresh gate."""
+    if readiness_result.get("readiness_passed") is True:
+        return {"attempted": False, "wait_succeeded": None, "wait_seconds": 0.0,
+            "capture_start_monotonic_ns": None, "capture_stop_monotonic_ns": None,
+            "result": None}
+    recovery_started = time.monotonic()
+    wait_succeeded = _wait_for(recovered_from_remote_latency,
+        recovery_timeout_seconds, poll_interval_seconds)
+    wait_seconds = round(max(0.0, time.monotonic() - recovery_started), 3)
+    capture_start_ns = time.monotonic_ns()
+    recovery_result = capture_readiness_window()
+    capture_stop_ns = time.monotonic_ns()
+    return {"attempted": True,
+        "wait_succeeded": wait_succeeded is True,
+        "wait_seconds": wait_seconds,
+        "capture_start_monotonic_ns": capture_start_ns,
+        "capture_stop_monotonic_ns": capture_stop_ns,
+        "result": recovery_result}
+
+
+def _remote_latency_readiness_recovery_failed(recovery: dict[str, Any]) -> bool:
+    """A bounded retry cannot substitute for a failed recovery wait or readiness gate."""
+    if recovery.get("attempted") is not True:
+        return False
+    result = recovery.get("result")
+    return (recovery.get("wait_succeeded") is not True
+        or not isinstance(result, dict) or result.get("readiness_passed") is not True)
+
+
+def _remote_latency_queue_recovered(queue: dict[str, Any] | None) -> bool:
+    """Require a sub-guard live age; accept a missing age only for a fully empty queue."""
+    if not isinstance(queue, dict):
+        return False
+    live_pending = queue.get("live_pending")
+    if type(live_pending) is not int or live_pending < 0:
+        return False
+    oldest_age = queue.get("oldest_live_pending_age_seconds")
+    if oldest_age is None:
+        return _queue_is_empty(queue)
+    return (isinstance(oldest_age, (int, float)) and not isinstance(oldest_age, bool)
+        and math.isfinite(float(oldest_age)) and 0 <= float(oldest_age)
+        < INITIAL_MAX_LIVE_PENDING_AGE_SECONDS)
+
+
 def _queue_is_empty(state: dict[str, Any] | None) -> bool:
     return (isinstance(state, dict)
         and all(type(state.get(key)) is int and state[key] == 0 for key in PHASE252_QUEUE_KEYS))
@@ -2316,6 +2518,11 @@ def _capture_initial_delivery_readiness(sqlite_path: Path, *, timeout: float,
                 "unfinished_tasks": consumer_raw.get("unfinished_tasks"),
                 "worker_count": consumer_raw.get("worker_count"),
                 "workers_alive": consumer_raw.get("workers_alive"),
+                "pool_size": consumer_raw.get("pool_size"),
+                "max_overflow": consumer_raw.get("max_overflow"),
+                "pool_checked_out": consumer_raw.get("pool_checked_out"),
+                "peak_checked_out_connections": consumer_raw.get("peak_checked_out_connections"),
+                "peak_overflow": consumer_raw.get("peak_overflow"),
                 "metrics": {key: metrics.get(key) for key in (
                     "worker_active", "received", "accepted", "rejected", "queue_full",
                     "ack_published", "ack_publish_error", "persist_failure_count")},
@@ -2329,6 +2536,7 @@ def _capture_initial_delivery_readiness(sqlite_path: Path, *, timeout: float,
             "sample_stage": sample_stage,
             "elapsed_seconds": round(max(0.0, sample_started - started), 3),
             "sampled_unix_seconds": round(sampled_unix, 3),
+            "sampled_monotonic_ns": time.monotonic_ns(),
             "sample_completed_unix_seconds": round(time.time(), 3),
             "queue_sampled_unix_seconds": round(queue_sampled_unix, 3),
             "sender_sampled_unix_seconds": round(sender_sampled_unix, 3),
@@ -3561,6 +3769,33 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
     http_compare_start_utc = http_compare_end_utc = None
     healthy_started = healthy_finished = 0.0
     healthy_start_utc = healthy_end_utc = None
+    remote_latency_enabled = False
+    remote_latency_control_dir: Path | None = None
+    remote_latency_readiness_start_boundary: dict[str, Any] | None = None
+    remote_latency_readiness_stop_boundary: dict[str, Any] | None = None
+    remote_latency_readiness_api_timing_start: dict[str, Any] | None = None
+    remote_latency_readiness_api_timing_end: dict[str, Any] | None = None
+    remote_latency_readiness_capture_start_monotonic_ns: int | None = None
+    remote_latency_readiness_capture_stop_monotonic_ns: int | None = None
+    remote_latency_readiness_result: dict[str, Any] | None = None
+    remote_latency_readiness_stage_trace: dict[str, Any] | None = None
+    remote_latency_readiness_recovery_wait_seconds = 0.0
+    remote_latency_readiness_recovery: dict[str, Any] = {
+        "attempted": False, "wait_succeeded": None, "wait_seconds": 0.0,
+        "capture_start_monotonic_ns": None, "capture_stop_monotonic_ns": None,
+        "result": None,
+    }
+    remote_latency_readiness_health_samples: list[dict[str, Any]] = []
+    remote_latency_readiness_queue_samples: list[dict[str, Any]] = []
+    remote_latency_readiness_queue_sample_failures = 0
+    remote_latency_start_boundary: dict[str, Any] | None = None
+    remote_latency_stop_boundary: dict[str, Any] | None = None
+    remote_latency_api_timing_start: dict[str, Any] | None = None
+    remote_latency_api_timing_end: dict[str, Any] | None = None
+    remote_latency_health_samples: list[dict[str, Any]] = []
+    remote_latency_queue_samples: list[dict[str, Any]] = []
+    remote_latency_queue_sample_failures = 0
+    remote_latency_sustained_stage_trace: dict[str, Any] | None = None
     history_enqueue_started: datetime | None = None
     history_enqueue_started_mono = history_drain_finished_mono = 0.0
     outage_started_utc = outage_finished_utc = None
@@ -3590,6 +3825,24 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
         protected_cloud_mode = os.getenv("ERPSON_CLOUD_GATEWAY_MQTT_E2E_ENABLED") == "1"
         if disposable_pg_mode == protected_cloud_mode:
             raise RuntimeError("phase252_execution_profile_invalid")
+        remote_latency_mode = os.getenv(REMOTE_LATENCY_TEST_ENV, "0")
+        if remote_latency_mode not in {"0", "1"}:
+            raise RuntimeError("mqtt_remote_latency_profile_invalid")
+        remote_latency_enabled = remote_latency_mode == "1"
+        if remote_latency_enabled:
+            if not disposable_pg_mode:
+                raise RuntimeError("mqtt_remote_latency_requires_disposable_postgres")
+            raw_control_dir = os.getenv(REMOTE_LATENCY_CONTROL_DIR_ENV, "").strip()
+            remote_latency_control_dir = Path(raw_control_dir).resolve() if raw_control_dir else None
+            if (remote_latency_control_dir is None
+                    or remote_latency_control_dir == runner_temp
+                    or not remote_latency_control_dir.is_relative_to(runner_temp)):
+                raise RuntimeError("mqtt_remote_latency_control_dir_invalid")
+            remote_latency_control_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            remote_latency_control_dir.chmod(0o700)
+            if any((remote_latency_control_dir / name).exists()
+                    for name in REMOTE_LATENCY_CONTROL_FILES.values()):
+                raise RuntimeError("mqtt_remote_latency_control_files_preexist")
         mqtt_values = _mqtt_environment(runner_temp)
         control_dir = Path(mqtt_values["ERPSON_MQTT_TEST_FAULT_CONTROL_DIR"]).resolve()
         _reset_fault_control(control_dir, runner_temp)
@@ -3630,6 +3883,8 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
         stage = "api_startup"
         api_env = _api_environment(mqtt_values, control_dir, runner_temp, work,
             api_port, api_evidence_token, app_identity_token)
+        api_env.pop(REMOTE_LATENCY_TEST_ENV, None)
+        api_env.pop(REMOTE_LATENCY_CONTROL_DIR_ENV, None)
         api_process = _start_api(api_env, api_port, api_log, runner_temp)
         api_client = _ApiClient(base_url, api_evidence_token)
         initial_api_state = api_client.wait_ready(process=api_process)
@@ -3655,6 +3910,15 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
         if not _gateway_database_isolation_proven(gateway_config, gateway_env):
             raise RuntimeError("mqtt_gateway_database_client_isolation_unverified")
         gateway_direct_database_clients = 0
+        if remote_latency_enabled:
+            if remote_latency_control_dir is None:
+                raise RuntimeError("mqtt_remote_latency_control_dir_invalid")
+            remote_latency_readiness_api_timing_start = _remote_latency_api_timing_sample(
+                api_client.latest_consumer_diagnostic())
+            # Enable the disposable transaction delay before the production Gateway starts
+            # polling. This covers the cold initial source/ACK flow and its 20-second readiness gate.
+            remote_latency_readiness_start_boundary = _request_remote_latency_boundary(
+                "readiness_start", remote_latency_control_dir)
         stage = "mqtt_gateway_startup"
         mqtt_gateway_startup_offset = mqtt_gateway_log.stat().st_size if mqtt_gateway_log.exists() else 0
         gateway = MqttGatewayProcess(config_path=gateway_config, log_path=mqtt_gateway_log,
@@ -3721,42 +3985,124 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
             "all_gateway_application_acked", "all_sqlite_acknowledged",
             "all_persisted", "all_receipts_present"))
         delay_probe_enabled = _initial_drain_delay_test_enabled()
-        try:
-            initial_delivery_readiness = _capture_initial_delivery_readiness(
-                mqtt_sqlite, timeout=INITIAL_READINESS_TIMEOUT_SECONDS,
-                initial_source_count=len(initial_live_ids),
-                initial_application_ack_count=initial_ack_count,
-                initial_witnesses_verified=initial_witnesses_verified,
-                gateway_log_path=mqtt_gateway_log, gateway_log_offset=mqtt_gateway_startup_offset,
-                gateway_process=gateway.process,
-                api_client=api_client, poll_interval=INITIAL_READINESS_SAMPLE_INTERVAL_SECONDS)
-        except Exception as diagnostic_exc:
-            # Diagnostics are acceptance evidence, not optional decoration. Never fall back
-            # to an instantaneous-zero queue predicate when the evidence path is unavailable.
-            initial_delivery_readiness = {
-                "readiness_passed": False, "timed_out": True,
-                "classification": "diagnostics_unavailable_or_stale",
-                "reason_codes": ["readiness_diagnostics_collection_failed"],
-                "initial_witnesses_verified": initial_witnesses_verified,
-                "timeout_seconds": INITIAL_READINESS_TIMEOUT_SECONDS,
-                "waited_seconds": None, "sample_count": 0, "samples": [],
-                "progress_window_count": 0, "progress_windows": [],
-                "source_delta": None, "application_ack_delta": None,
-                "net_backlog_growth": None, "source_rate_per_second": None,
-                "application_ack_rate_per_second": None,
-                "initial_live_inflight": None, "final_live_inflight": None,
-                "peak_pending": None, "peak_live_pending": None,
-                "max_live_pending_bound": _initial_readiness_bounds()["max_live_pending"],
-                "peak_oldest_live_pending_age_seconds": None,
-                "diagnostic_collection_complete": False,
-                "diagnostic_collection_error_class": type(diagnostic_exc).__name__,
-                "failure_time_queue_measurements": None,
-                "failure_time_sender_progress": None,
-                "failure_time_consumer_state": None,
-                "failure_time_paho_summary": None,
-                "paho_failure_summary": None,
-                "delay_probe": None,
+
+        def capture_readiness_window() -> dict[str, Any]:
+            try:
+                return _capture_initial_delivery_readiness(
+                    mqtt_sqlite, timeout=INITIAL_READINESS_TIMEOUT_SECONDS,
+                    initial_source_count=len(initial_live_ids),
+                    initial_application_ack_count=initial_ack_count,
+                    initial_witnesses_verified=initial_witnesses_verified,
+                    gateway_log_path=mqtt_gateway_log, gateway_log_offset=mqtt_gateway_startup_offset,
+                    gateway_process=gateway.process,
+                    api_client=api_client, poll_interval=INITIAL_READINESS_SAMPLE_INTERVAL_SECONDS)
+            except Exception as diagnostic_exc:
+                # Diagnostics are acceptance evidence, not optional decoration. Never fall back
+                # to an instantaneous-zero queue predicate when the evidence path is unavailable.
+                return {
+                    "readiness_passed": False, "timed_out": True,
+                    "classification": "diagnostics_unavailable_or_stale",
+                    "reason_codes": ["readiness_diagnostics_collection_failed"],
+                    "initial_witnesses_verified": initial_witnesses_verified,
+                    "timeout_seconds": INITIAL_READINESS_TIMEOUT_SECONDS,
+                    "waited_seconds": None, "sample_count": 0, "samples": [],
+                    "progress_window_count": 0, "progress_windows": [],
+                    "source_delta": None, "application_ack_delta": None,
+                    "net_backlog_growth": None, "source_rate_per_second": None,
+                    "application_ack_rate_per_second": None,
+                    "initial_live_inflight": None, "final_live_inflight": None,
+                    "peak_pending": None, "peak_live_pending": None,
+                    "max_live_pending_bound": _initial_readiness_bounds()["max_live_pending"],
+                    "peak_oldest_live_pending_age_seconds": None,
+                    "diagnostic_collection_complete": False,
+                    "diagnostic_collection_error_class": type(diagnostic_exc).__name__,
+                    "failure_time_queue_measurements": None,
+                    "failure_time_sender_progress": None,
+                    "failure_time_consumer_state": None,
+                    "failure_time_paho_summary": None,
+                    "paho_failure_summary": None,
+                    "delay_probe": None,
+                }
+
+        if remote_latency_enabled:
+            remote_latency_readiness_capture_start_monotonic_ns = time.monotonic_ns()
+        readiness_candidate = capture_readiness_window()
+        if remote_latency_enabled:
+            remote_latency_readiness_capture_stop_monotonic_ns = time.monotonic_ns()
+            remote_latency_readiness_result = readiness_candidate
+            remote_latency_readiness_stage_trace = readiness_candidate.get("synthetic_ack_stage_trace")
+            remote_latency_readiness_api_timing_end = _remote_latency_api_timing_sample(
+                api_client.latest_consumer_diagnostic() if api_client is not None else None)
+            readiness_queue_keys = set(PHASE252_QUEUE_KEYS) | {
+                "eligible_pending", "eligible_live", "eligible_history", "lease_owned",
+                "active_leases", "expired_leases", "oldest_pending_age_seconds",
+                "oldest_live_pending_age_seconds", "live_source_count",
+                "live_application_ack_count", "live_publish_attempt_count",
+                "live_broker_puback_count", "live_inflight_count",
             }
+            for sample in readiness_candidate.get("samples", []):
+                if not isinstance(sample, dict):
+                    continue
+                sample_ns = sample.get("sampled_monotonic_ns")
+                queue = sample.get("queue")
+                if type(sample_ns) is int and sample_ns >= 0 and isinstance(queue, dict):
+                    remote_latency_readiness_queue_samples.append({
+                        "sampled_monotonic_ns": sample_ns,
+                        **{key: queue.get(key) for key in readiness_queue_keys},
+                    })
+                consumer = sample.get("consumer")
+                if isinstance(consumer, dict):
+                    health = _remote_latency_api_health_sample(consumer)
+                    health.update({
+                        "observed_monotonic_ns": sample_ns if type(sample_ns) is int else None,
+                        "api_process_alive": bool(api_process is not None and api_process.poll() is None),
+                        "gateway_process_alive": sample.get("gateway_process_alive") is True,
+                    })
+                    remote_latency_readiness_health_samples.append(health)
+            if remote_latency_control_dir is None:
+                raise RuntimeError("mqtt_remote_latency_control_dir_invalid")
+            remote_latency_readiness_stop_boundary = _request_remote_latency_boundary(
+                "readiness_stop", remote_latency_control_dir)
+
+        initial_delivery_readiness = readiness_candidate
+        if remote_latency_enabled:
+            report["remote_latency_readiness_recovery"] = remote_latency_readiness_recovery
+        if (remote_latency_enabled
+                and readiness_candidate.get("readiness_passed") is not True):
+            # Preserve the first, under-latency gate as independent evidence. Turn off the
+            # trigger at readiness_stop, wait a bounded interval for the 5-second live-age
+            # guard to recover, then capture the original 20-second gate again. Both the wait
+            # result and second capture are mandatory before acceptance can proceed.
+            def recovered_from_remote_latency() -> bool:
+                try:
+                    queue = sqlite_mqtt_queue_state(
+                        mqtt_sqlite, include_audit_counts=False, timeout_seconds=0.25)
+                except Exception:
+                    return False
+                return _remote_latency_queue_recovered(queue)
+            remote_latency_readiness_recovery = _capture_remote_latency_readiness_recovery(
+                readiness_candidate, capture_readiness_window=capture_readiness_window,
+                recovered_from_remote_latency=recovered_from_remote_latency)
+            remote_latency_readiness_recovery_wait_seconds = remote_latency_readiness_recovery[
+                "wait_seconds"]
+            initial_delivery_readiness = remote_latency_readiness_recovery["result"]
+            report["initial_delivery_readiness"] = initial_delivery_readiness
+            report["remote_latency_readiness_recovery"] = remote_latency_readiness_recovery
+            if _remote_latency_readiness_recovery_failed(remote_latency_readiness_recovery):
+                stage = "initial_delivery_readiness"
+                report["failure_time_queue_measurements"] = initial_delivery_readiness.get(
+                    "failure_time_queue_measurements")
+                report["failure_time_sender_health"] = initial_delivery_readiness.get(
+                    "failure_time_sender_progress")
+                report["failure_time_consumer_state"] = initial_delivery_readiness.get(
+                    "failure_time_consumer_state")
+                report["failure_time_paho_summary"] = initial_delivery_readiness.get(
+                    "failure_time_paho_summary")
+                failure_queue = report.get("failure_time_queue_measurements")
+                report["failure_time_retry_categories"] = (failure_queue.get("retry_categories")
+                    if isinstance(failure_queue, dict) else None)
+                raise TimeoutError("mqtt_initial_delivery_readiness_timeout")
+
         delay_probe_evidence: dict[str, Any] = {"samples": []}
         if delay_probe_enabled:
             # Run the deliberate 4.5-second delay after the readiness window. This keeps
@@ -3779,6 +4125,8 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
             requested_delay_ms=INITIAL_DRAIN_DELAY_TEST_MS,
             requested_delay_count=INITIAL_DRAIN_DELAY_TEST_COUNT)
         report["initial_delivery_readiness"] = initial_delivery_readiness
+        if remote_latency_enabled:
+            report["remote_latency_readiness_recovery"] = remote_latency_readiness_recovery
         if initial_delivery_readiness.get("readiness_passed") is not True:
             stage = "initial_delivery_readiness"
             report["failure_time_queue_measurements"] = initial_delivery_readiness.get(
@@ -3793,7 +4141,8 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
             report["failure_time_retry_categories"] = (failure_queue.get("retry_categories")
                 if isinstance(failure_queue, dict) else None)
             raise TimeoutError("mqtt_initial_delivery_readiness_timeout")
-        if delay_probe_enabled and initial_delivery_readiness["delay_probe"].get("passed") is not True:
+        if (delay_probe_enabled
+                and initial_delivery_readiness["delay_probe"].get("passed") is not True):
             stage = "initial_drain_delay_probe"
             raise RuntimeError("mqtt_initial_drain_delay_not_observed")
 
@@ -3932,16 +4281,77 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
             and _count_event(lost_events, "duplicate_ack") >= 1)
 
         # Required healthy MQTT window: source polling continues for at least 120 seconds.
+        # The opt-in disposable-only profile enables a per-transaction PostgreSQL trigger for
+        # the separately bounded readiness and sustained windows; no production or Supabase
+        # setting is changed, and the regular acceptance profile remains unmodified.
         stage = "steady_workload_window"
+        if remote_latency_enabled:
+            if remote_latency_control_dir is None:
+                raise RuntimeError("mqtt_remote_latency_control_dir_invalid")
+            remote_latency_api_timing_start = _remote_latency_api_timing_sample(
+                api_client.latest_consumer_diagnostic())
+            remote_latency_start_boundary = _request_remote_latency_boundary(
+                "start", remote_latency_control_dir)
         healthy_started = time.monotonic()
         healthy_start_utc = datetime.now(timezone.utc)
         deadline = healthy_started + duration
+        next_queue_sample = healthy_started
+        next_health_sample = healthy_started
         while time.monotonic() < deadline:
             if gateway.process is None or gateway.process.poll() is not None:
                 raise RuntimeError("mqtt_gateway_exited_during_steady_window")
+            now = time.monotonic()
+            if remote_latency_enabled and now >= next_health_sample:
+                health = _remote_latency_api_health_sample(
+                    api_client.latest_consumer_diagnostic() if api_client is not None else None)
+                health.update({
+                    "observed_monotonic_ns": time.monotonic_ns(),
+                    "api_process_alive": bool(api_process is not None and api_process.poll() is None),
+                    "gateway_process_alive": bool(gateway.process is not None
+                        and gateway.process.poll() is None),
+                })
+                remote_latency_health_samples.append(health)
+                if len(remote_latency_health_samples) > 32:
+                    del remote_latency_health_samples[:-32]
+                next_health_sample += 5.0
+                if next_health_sample <= now:
+                    next_health_sample = now + 5.0
+            if remote_latency_enabled and now >= next_queue_sample:
+                queue_sample = sqlite_mqtt_queue_state(
+                    mqtt_sqlite, include_audit_counts=False, timeout_seconds=0.25)
+                if isinstance(queue_sample, dict):
+                    queue_keys = set(PHASE252_QUEUE_KEYS) | {"eligible_pending", "eligible_live",
+                        "eligible_history", "lease_owned", "active_leases", "expired_leases",
+                        "oldest_pending_age_seconds", "oldest_live_pending_age_seconds"}
+                    remote_latency_queue_samples.append({
+                        "sampled_monotonic_ns": time.monotonic_ns(),
+                        **{key: queue_sample.get(key) for key in queue_keys},
+                    })
+                else:
+                    remote_latency_queue_sample_failures += 1
+                next_queue_sample += 1.0
+                if next_queue_sample <= now:
+                    next_queue_sample = now + 1.0
             time.sleep(min(1.0, max(0.05, deadline - time.monotonic())))
         healthy_finished = time.monotonic()
         healthy_end_utc = datetime.now(timezone.utc)
+        if remote_latency_enabled:
+            end_health = api_client.latest_consumer_diagnostic() if api_client is not None else None
+            remote_latency_api_timing_end = _remote_latency_api_timing_sample(end_health)
+            health = _remote_latency_api_health_sample(end_health)
+            health.update({
+                "observed_monotonic_ns": time.monotonic_ns(),
+                "api_process_alive": bool(api_process is not None and api_process.poll() is None),
+                "gateway_process_alive": bool(gateway.process is not None
+                    and gateway.process.poll() is None),
+            })
+            remote_latency_health_samples.append(health)
+            if len(remote_latency_health_samples) > 32:
+                del remote_latency_health_samples[:-32]
+            if remote_latency_control_dir is None:
+                raise RuntimeError("mqtt_remote_latency_control_dir_invalid")
+            remote_latency_stop_boundary = _request_remote_latency_boundary(
+                "stop", remote_latency_control_dir)
         report["steady_workload_duration_seconds"] = round(healthy_finished - healthy_started, 3)
         report["scenario_results"]["normal_120s"] = {
             "status": "passed" if report["steady_workload_duration_seconds"] >= 120 else "failed",
@@ -4575,6 +4985,70 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
                 report["scenario_results"][name] = {"status": "failed", "duration_seconds": None}
     finally:
         report["_active_failure_stage"] = "runner_cleanup"
+        if (remote_latency_enabled and remote_latency_control_dir is not None
+                and remote_latency_readiness_start_boundary is not None
+                and remote_latency_readiness_stop_boundary is None):
+            try:
+                remote_latency_readiness_api_timing_end = _remote_latency_api_timing_sample(
+                    api_client.latest_consumer_diagnostic() if api_client is not None else None)
+                remote_latency_readiness_stop_boundary = _request_remote_latency_boundary(
+                    "readiness_stop", remote_latency_control_dir, timeout_seconds=10.0)
+            except Exception:
+                pass
+        if (remote_latency_enabled and remote_latency_control_dir is not None
+                and remote_latency_start_boundary is not None
+                and remote_latency_stop_boundary is None):
+            try:
+                remote_latency_api_timing_end = _remote_latency_api_timing_sample(
+                    api_client.latest_consumer_diagnostic() if api_client is not None else None)
+                remote_latency_stop_boundary = _request_remote_latency_boundary(
+                    "stop", remote_latency_control_dir, timeout_seconds=10.0)
+            except Exception:
+                pass
+        if (remote_latency_enabled and remote_latency_sustained_stage_trace is None
+                and remote_latency_stop_boundary is not None and mqtt_sqlite.is_file()
+                and api_client is not None):
+            try:
+                remote_latency_sustained_stage_trace = _collect_synthetic_ack_stage_trace(
+                    mqtt_sqlite, api_client)
+            except Exception:
+                pass
+        if remote_latency_enabled:
+            try:
+                write_private_json(work / "remote-latency-window-private.json", {
+                    "schema_version": 2,
+                    "profile": "disposable_postgresql_remote_transaction_latency",
+                    "requested_transaction_delay_ms": {
+                        "minimum": REMOTE_LATENCY_MIN_MS, "maximum": REMOTE_LATENCY_MAX_MS},
+                    "readiness": {
+                        "activation_start_boundary": remote_latency_readiness_start_boundary,
+                        "activation_stop_boundary": remote_latency_readiness_stop_boundary,
+                        "capture_start_monotonic_ns": remote_latency_readiness_capture_start_monotonic_ns,
+                        "capture_stop_monotonic_ns": remote_latency_readiness_capture_stop_monotonic_ns,
+                        "recovery_wait_seconds": remote_latency_readiness_recovery_wait_seconds,
+                        "result": remote_latency_readiness_result,
+                        "recovery_capture": remote_latency_readiness_recovery,
+                        "stage_trace": remote_latency_readiness_stage_trace,
+                        "queue_sample_failures": remote_latency_readiness_queue_sample_failures,
+                        "queue_samples": remote_latency_readiness_queue_samples[:48],
+                        "api_health_samples": remote_latency_readiness_health_samples[:48],
+                        "api_transaction_timing_before": remote_latency_readiness_api_timing_start,
+                        "api_transaction_timing_after": remote_latency_readiness_api_timing_end,
+                    },
+                    "healthy_workload_duration_seconds": (
+                        round(healthy_finished - healthy_started, 3)
+                        if healthy_started > 0 and healthy_finished > 0 else None),
+                    "start_boundary": remote_latency_start_boundary,
+                    "stop_boundary": remote_latency_stop_boundary,
+                    "queue_sample_failures": remote_latency_queue_sample_failures,
+                    "queue_samples": remote_latency_queue_samples[:600],
+                    "api_health_samples": remote_latency_health_samples[:32],
+                    "api_transaction_timing_before": remote_latency_api_timing_start,
+                    "api_transaction_timing_after": remote_latency_api_timing_end,
+                    "sustained_stage_trace": remote_latency_sustained_stage_trace,
+                })
+            except Exception:
+                pass
         if control_dir is not None and control_dir.is_dir():
             try:
                 (control_dir / "release-persist-hold").touch(mode=0o600, exist_ok=True)
@@ -4817,6 +5291,7 @@ def write_report(raw: dict[str, Any], path: Path) -> dict[str, Any]:
     readiness = clean.get("initial_delivery_readiness") or {}
     readiness_bounds = readiness.get("bounds") or {}
     delay_probe = readiness.get("delay_probe") or {}
+    readiness_recovery = clean.get("remote_latency_readiness_recovery") or {}
     readiness_samples = readiness.get("samples") or []
     readiness_queues = [item.get("queue") for item in readiness_samples
         if isinstance(item, dict) and isinstance(item.get("queue"), dict)]
@@ -4877,6 +5352,7 @@ def write_report(raw: dict[str, Any], path: Path) -> dict[str, Any]:
         f"- Consumer ack_published is Paho publish() rc=0 only (not broker PUBACK or Gateway validation); Gateway callback-valid counts signed/correlated ACKs, while SQLite counts durable ACK decisions.",
         f"- Synthetic per-message ACK trace (captured Unix seconds / Gateway records / consumer records / matched / per-source cap): {ack_stage_trace.get('captured_unix_seconds')} / {ack_stage_trace.get('gateway_trace_message_count')} / {ack_stage_trace.get('consumer_trace_message_count')} / {ack_stage_trace.get('matched_consumer_gateway_message_count')} / {ack_stage_trace.get('message_limit_per_source')}; IDs are SHA-256 only.",
         f"- Consumer peak active workers / database transaction max observed: {active_worker_peak} / {database_transaction_max} ms",
+        f"- Remote-latency recovery attempted / wait succeeded / wait seconds / recovery readiness: {readiness_recovery.get('attempted')} / {readiness_recovery.get('wait_succeeded')} / {readiness_recovery.get('wait_seconds')} / {readiness_recovery.get('capture_passed')}",
         f"- Controlled delay enabled / passed / requested / observed / samples / active-worker samples: {delay_probe.get('enabled')} / {delay_probe.get('passed')} / {delay_probe.get('requested_delay_ms')} ms / {delay_probe.get('observed_delay_ms')} ms / {delay_probe.get('sample_count_during_delay')} / {delay_probe.get('active_worker_sample_count')}",
         f"- Delay-window peak queue / oldest age / source rate / application-ACK rate: {delay_probe.get('queue_peak_pending_during_delay')} / {delay_probe.get('oldest_pending_age_peak_seconds_during_delay')} s / {delay_probe.get('source_generation_rate_per_second')} / {delay_probe.get('application_ack_rate_per_second')} per second",
         f"- Readiness Paho summary / retry categories: {json.dumps(readiness.get('paho_failure_summary'), sort_keys=True)} / {json.dumps(readiness.get('failure_time_retry_categories'), sort_keys=True)}",

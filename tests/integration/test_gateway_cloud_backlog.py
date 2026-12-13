@@ -22,10 +22,296 @@ from sqlalchemy import create_engine, delete, event, select, text
 from sqlalchemy.orm import sessionmaker
 
 ROOT = Path(__file__).resolve().parents[2]
+PHASE252_REMOTE_LATENCY_TEST_ENV = "ERPSON_PHASE252_REMOTE_TXN_LATENCY_TEST"
+PHASE252_REMOTE_LATENCY_CONTROL_TABLE = "phase252_remote_latency_control"
+PHASE252_REMOTE_LATENCY_COUNTER_SEQUENCE = "phase252_remote_latency_transaction_count"
+PHASE252_REMOTE_LATENCY_AUDIT_TABLE = "phase252_remote_latency_audit"
+PHASE252_REMOTE_LATENCY_TRIGGER_FUNCTION = "phase252_remote_latency_trigger"
+PHASE252_REMOTE_LATENCY_MIN_MS = 1800
+PHASE252_REMOTE_LATENCY_MAX_MS = 3000
+PHASE252_REMOTE_LATENCY_FILES = {
+    "readiness_start_request": "phase252-remote-latency-readiness-start-requested.json",
+    "readiness_start_ack": "phase252-remote-latency-readiness-start-ack.json",
+    "readiness_stop_request": "phase252-remote-latency-readiness-stop-requested.json",
+    "readiness_stop_ack": "phase252-remote-latency-readiness-stop-ack.json",
+    "start_request": "phase252-remote-latency-start-requested.json",
+    "start_ack": "phase252-remote-latency-start-ack.json",
+    "stop_request": "phase252-remote-latency-stop-requested.json",
+    "stop_ack": "phase252-remote-latency-stop-ack.json",
+}
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from api_fixture_lifecycle import (ApiFixtureLifecycleError, reset_fault_state, start_fixture_server,
     stop_fixture_server, stop_subprocess, verify_fixture_readiness)
+from phase252_remote_latency_evidence import build_remote_latency_evidence, write_remote_latency_evidence
+
+
+def _install_phase252_remote_latency_trigger(admin_engine, schema: str) -> None:
+    """Install a disabled, per-transaction latency trigger in this disposable schema only."""
+    table = f'"{schema}"."{PHASE252_REMOTE_LATENCY_CONTROL_TABLE}"'
+    sequence = f'"{schema}"."{PHASE252_REMOTE_LATENCY_COUNTER_SEQUENCE}"'
+    audit = f'"{schema}"."{PHASE252_REMOTE_LATENCY_AUDIT_TABLE}"'
+    function = f'"{schema}"."{PHASE252_REMOTE_LATENCY_TRIGGER_FUNCTION}"'
+    telemetry = f'"{schema}"."telemetry"'
+    sequence_regclass = f"'{schema}.{PHASE252_REMOTE_LATENCY_COUNTER_SEQUENCE}'::regclass"
+    with admin_engine.begin() as connection:
+        connection.exec_driver_sql(f"""
+            CREATE TABLE {table} (
+                singleton boolean PRIMARY KEY CHECK (singleton),
+                enabled boolean NOT NULL,
+                active_phase text NOT NULL CHECK (active_phase IN ('idle', 'readiness', 'sustained')),
+                min_delay_ms integer NOT NULL CHECK (min_delay_ms BETWEEN {PHASE252_REMOTE_LATENCY_MIN_MS} AND {PHASE252_REMOTE_LATENCY_MAX_MS}),
+                max_delay_ms integer NOT NULL CHECK (max_delay_ms BETWEEN min_delay_ms AND {PHASE252_REMOTE_LATENCY_MAX_MS})
+            )
+        """)
+        connection.exec_driver_sql(f"""
+            INSERT INTO {table} (singleton, enabled, active_phase, min_delay_ms, max_delay_ms)
+            VALUES (TRUE, FALSE, 'idle', {PHASE252_REMOTE_LATENCY_MIN_MS},
+                {PHASE252_REMOTE_LATENCY_MAX_MS})
+        """)
+        connection.exec_driver_sql(f"CREATE SEQUENCE {sequence} START WITH 1")
+        connection.exec_driver_sql(f"""
+            CREATE TABLE {audit} (
+                transaction_id bigint PRIMARY KEY,
+                active_phase text NOT NULL CHECK (active_phase IN ('readiness', 'sustained')),
+                requested_delay_ms integer NOT NULL CHECK (requested_delay_ms BETWEEN {PHASE252_REMOTE_LATENCY_MIN_MS} AND {PHASE252_REMOTE_LATENCY_MAX_MS}),
+                delay_started_at timestamptz NOT NULL,
+                delay_finished_at timestamptz NOT NULL,
+                CHECK (delay_finished_at >= delay_started_at)
+            )
+        """)
+        connection.exec_driver_sql(f"""
+            CREATE FUNCTION {function}() RETURNS trigger
+            LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog
+            AS $phase252_latency$
+            DECLARE
+                latency_enabled boolean;
+                latency_phase text;
+                minimum_ms integer;
+                maximum_ms integer;
+                delay_ms integer;
+                tx_id bigint;
+                delay_started_at timestamptz;
+                delay_finished_at timestamptz;
+            BEGIN
+                IF current_setting('erp_son.phase252_latency_applied', true) = 'yes' THEN
+                    RETURN NEW;
+                END IF;
+                PERFORM set_config('erp_son.phase252_latency_applied', 'yes', true);
+                SELECT enabled, active_phase, min_delay_ms, max_delay_ms
+                  INTO latency_enabled, latency_phase, minimum_ms, maximum_ms
+                  FROM {table} WHERE singleton = TRUE;
+                IF latency_enabled AND latency_phase IN ('readiness', 'sustained') THEN
+                    delay_ms := minimum_ms + floor(random() * (maximum_ms - minimum_ms + 1))::integer;
+                    tx_id := txid_current();
+                    delay_started_at := clock_timestamp();
+                    PERFORM nextval({sequence_regclass});
+                    PERFORM pg_sleep(delay_ms::double precision / 1000.0);
+                    delay_finished_at := clock_timestamp();
+                    INSERT INTO {audit} (transaction_id, active_phase, requested_delay_ms,
+                        delay_started_at, delay_finished_at)
+                    VALUES (tx_id, latency_phase, delay_ms, delay_started_at, delay_finished_at)
+                    ON CONFLICT (transaction_id) DO NOTHING;
+                END IF;
+                RETURN NEW;
+            END
+            $phase252_latency$
+        """)
+        connection.exec_driver_sql(f"REVOKE ALL ON FUNCTION {function}() FROM PUBLIC")
+        connection.exec_driver_sql(f"GRANT EXECUTE ON FUNCTION {function}() TO \"{schema}\"")
+        connection.exec_driver_sql(f"""
+            CREATE TRIGGER phase252_remote_transaction_latency
+            BEFORE INSERT ON {telemetry}
+            FOR EACH ROW EXECUTE FUNCTION {function}()
+        """)
+
+
+def _phase252_atomic_json(path: Path, value: dict) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+    temporary.chmod(0o600)
+    temporary.replace(path)
+
+
+def _phase252_read_sequence_count(admin_engine, schema: str) -> int:
+    sequence = f'"{schema}"."{PHASE252_REMOTE_LATENCY_COUNTER_SEQUENCE}"'
+    with admin_engine.connect() as connection:
+        result = connection.exec_driver_sql(
+            f"SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM {sequence}").scalar_one()
+    return int(result)
+
+
+def _phase252_read_latency_audit(admin_engine, schema: str) -> list[dict]:
+    audit = f'"{schema}"."{PHASE252_REMOTE_LATENCY_AUDIT_TABLE}"'
+    with admin_engine.connect() as connection:
+        rows = connection.exec_driver_sql(f"""
+            SELECT active_phase, requested_delay_ms,
+                extract(epoch FROM (delay_finished_at - delay_started_at)) * 1000.0
+            FROM {audit} ORDER BY transaction_id
+        """).fetchall()
+    return [{"phase": str(row[0]), "requested_delay_ms": int(row[1]),
+        "observed_sleep_ms": float(row[2])} for row in rows]
+
+
+def _run_phase252_cli_with_latency_controller(command, *, cwd: Path, env: dict[str, str],
+        log_path: Path, admin_engine, schema: str, control_dir: Path,
+        runtime_role: str, runtime_application_name: str) -> subprocess.CompletedProcess:
+    """Toggle the disposable PostgreSQL trigger for readiness and sustained-flow windows."""
+    log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    log_path.chmod(0o600) if log_path.exists() else None
+    paths = {key: control_dir / name for key, name in PHASE252_REMOTE_LATENCY_FILES.items()}
+    controller = {"active": False, "active_phase": "idle", "update_count": 0,
+        "clock_samples": [], "boundary_acks": {}, "phase_durations_seconds": {},
+        "database_activity_samples": [], "database_activity_sample_failures": 0}
+
+    def set_enabled(enabled: bool, action: str, phase: str) -> dict:
+        table = f'"{schema}"."{PHASE252_REMOTE_LATENCY_CONTROL_TABLE}"'
+        sequence = f'"{schema}"."{PHASE252_REMOTE_LATENCY_COUNTER_SEQUENCE}"'
+        local_before_unix = time.time()
+        local_before_ns = time.monotonic_ns()
+        with admin_engine.begin() as connection:
+            sequence_state = connection.exec_driver_sql(
+                f"SELECT is_called, last_value FROM {sequence}").one()
+            sequence_count = int(sequence_state[1]) if sequence_state[0] else 0
+            updated = connection.execute(text(
+                f"UPDATE {table} SET enabled = :enabled, active_phase = :active_phase WHERE singleton = TRUE"),
+                {"enabled": enabled, "active_phase": phase if enabled else "idle"})
+            if updated.rowcount != 1:
+                raise RuntimeError("phase252_latency_control_row_missing")
+            database_unix = float(connection.exec_driver_sql(
+                "SELECT extract(epoch FROM clock_timestamp())::double precision").scalar_one())
+            local_after_ns = time.monotonic_ns()
+            local_after_unix = time.time()
+        controller["update_count"] += 1
+        controller["active"] = enabled
+        controller["active_phase"] = phase if enabled else "idle"
+        stamp_ns = time.monotonic_ns()
+        clock_sample = {"phase": action, "database_unix_seconds": database_unix,
+            "local_before_unix_seconds": local_before_unix,
+            "local_after_unix_seconds": local_after_unix,
+            "round_trip_ms": max(0.0, (local_after_ns - local_before_ns) / 1_000_000),
+            "offset_lower_bound_ms": (database_unix - local_after_unix) * 1000,
+            "offset_upper_bound_ms": (database_unix - local_before_unix) * 1000}
+        controller["clock_samples"].append(clock_sample)
+        result = {"schema_version": 1, "action": action, "phase": phase,
+            "enabled": enabled, "controller_monotonic_ns": stamp_ns,
+            "controller_unix_seconds": time.time(), "sequence_count": sequence_count,
+            "database_clock_sample": clock_sample}
+        if enabled:
+            result["sequence_count_before"] = sequence_count
+            controller[f"{phase}_start_monotonic_ns"] = stamp_ns
+            controller[f"{phase}_sequence_before"] = sequence_count
+        elif phase in {"readiness", "sustained"}:
+            result["sequence_count_after"] = sequence_count
+            controller[f"{phase}_stop_monotonic_ns"] = stamp_ns
+            controller[f"{phase}_sequence_after"] = sequence_count
+            start_ns = controller.get(f"{phase}_start_monotonic_ns")
+            controller["phase_durations_seconds"][phase] = (
+                round((stamp_ns - start_ns) / 1_000_000_000, 3)
+                if type(start_ns) is int and stamp_ns >= start_ns else None)
+        return result
+
+    def sample_database_activity() -> None:
+        query = text("""
+            SELECT count(*) AS runtime_connection_count,
+                count(*) FILTER (WHERE state = 'active') AS active_query_count,
+                count(*) FILTER (WHERE xact_start IS NOT NULL) AS open_transaction_count,
+                count(*) FILTER (WHERE wait_event = 'PgSleep') AS pg_sleep_waiter_count,
+                count(*) FILTER (WHERE wait_event_type = 'Lock') AS lock_waiter_count,
+                max(extract(epoch FROM (clock_timestamp() - xact_start)))
+                    FILTER (WHERE xact_start IS NOT NULL) AS max_transaction_age_seconds,
+                (SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+                    WHERE a.datname = current_database() AND a.usename = :role
+                        AND a.application_name = :application_name AND l.granted) AS granted_lock_count,
+                (SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+                    WHERE a.datname = current_database() AND a.usename = :role
+                        AND a.application_name = :application_name AND NOT l.granted) AS waiting_lock_count
+            FROM pg_stat_activity
+            WHERE datname = current_database() AND usename = :role
+                AND application_name = :application_name
+        """)
+        with admin_engine.connect() as connection:
+            row = connection.execute(query, {"role": runtime_role,
+                "application_name": runtime_application_name}).mappings().one()
+        sample = {key: (int(row[key]) if type(row[key]) is int or isinstance(row[key], int) else
+                float(row[key]) if isinstance(row[key], (int, float)) and row[key] is not None else None)
+            for key in ("runtime_connection_count", "active_query_count", "open_transaction_count",
+                "pg_sleep_waiter_count", "lock_waiter_count", "max_transaction_age_seconds",
+                "granted_lock_count", "waiting_lock_count")}
+        sample.update({"phase": controller.get("active_phase", "idle"),
+            "sampled_monotonic_ns": time.monotonic_ns()})
+        controller["database_activity_samples"].append(sample)
+
+    def handle_request(action: str, enabled: bool, phase: str) -> bool:
+        request_path = paths[f"{action}_request"]
+        ack_path = paths[f"{action}_ack"]
+        if not request_path.is_file() or ack_path.exists():
+            return False
+        request = json.loads(request_path.read_text(encoding="utf-8"))
+        if request.get("action") != action or request.get("schema_version") != 1:
+            raise RuntimeError("phase252_latency_controller_request_invalid")
+        ack = set_enabled(enabled, action, phase)
+        ack["request_monotonic_ns"] = request.get("requested_monotonic_ns")
+        ack["request_unix_seconds"] = request.get("requested_unix_seconds")
+        controller["boundary_acks"][action] = ack
+        controller[f"{action}_ack"] = ack
+        if action == "start":
+            controller["start_ack"] = ack
+        elif action == "stop":
+            controller["stop_ack"] = ack
+        _phase252_atomic_json(ack_path, ack)
+        return True
+
+    with log_path.open("wb") as log_stream:
+        os.chmod(log_path, 0o600)
+        process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+            stdout=log_stream, stderr=subprocess.STDOUT)
+        try:
+            next_database_sample = 0.0
+            while process.poll() is None:
+                handle_request("readiness_start", True, "readiness")
+                handle_request("readiness_stop", False, "readiness")
+                handle_request("start", True, "sustained")
+                handle_request("stop", False, "sustained")
+                now = time.monotonic()
+                if controller["active"] and now >= next_database_sample:
+                    try:
+                        sample_database_activity()
+                    except Exception:
+                        controller["database_activity_sample_failures"] += 1
+                    next_database_sample = time.monotonic() + 1.0
+                time.sleep(0.025)
+            return_code = process.wait()
+        except BaseException:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+            raise
+        finally:
+            if controller["active"]:
+                controller["emergency_stop_ack"] = set_enabled(
+                    False, "emergency_stop", controller.get("active_phase", "idle"))
+    output = log_path.read_text(encoding="utf-8", errors="replace")
+    result = subprocess.CompletedProcess(command, return_code, stdout=output, stderr="")
+    result.remote_latency_controller = controller
+    result.remote_latency_final_sequence_count = _phase252_read_sequence_count(admin_engine, schema)
+    result.remote_latency_transaction_rows = _phase252_read_latency_audit(admin_engine, schema)
+    start_ns = controller.get("start_monotonic_ns")
+    stop_ns = controller.get("stop_monotonic_ns")
+    result.remote_latency_active_duration_seconds = (
+        round((stop_ns - start_ns) / 1_000_000_000, 3)
+        if type(start_ns) is int and type(stop_ns) is int and stop_ns >= start_ns else None)
+    readiness_start_ns = controller.get("readiness_start_monotonic_ns")
+    readiness_stop_ns = controller.get("readiness_stop_monotonic_ns")
+    result.remote_latency_readiness_duration_seconds = (
+        round((readiness_stop_ns - readiness_start_ns) / 1_000_000_000, 3)
+        if type(readiness_start_ns) is int and type(readiness_stop_ns) is int
+            and readiness_stop_ns >= readiness_start_ns else None)
+    return result
 
 
 class ApiFaultAndDelayASGI:
@@ -178,8 +464,15 @@ class ApiFaultAndDelayASGI:
 
 @pytest.fixture(scope="module")
 def real_api_postgres(tmp_path_factory):
+    remote_latency_mode = os.getenv(PHASE252_REMOTE_LATENCY_TEST_ENV, "0")
+    if remote_latency_mode not in {"0", "1"}:
+        raise RuntimeError("phase252_remote_latency_profile_invalid")
     if os.getenv("ERPSON_PG_TEST_ENABLE") != "1" or not os.getenv("ERPSON_PG_TEST_URL"):
         pytest.skip("requires disposable PostgreSQL 17 and ERPSON_PG_TEST_ENABLE=1")
+    if remote_latency_mode == "1" and (
+            os.getenv("ERPSON_DISPOSABLE_PG_E2E") != "1"
+            or os.getenv("ERPSON_CI_ROLE_SETUP_E2E") != "1"):
+        raise RuntimeError("phase252_remote_latency_requires_disposable_postgres")
     from sqlalchemy.engine import make_url
     from backend.app.database import Base, instrument_pool
     from backend.app import main
@@ -187,7 +480,24 @@ def real_api_postgres(tmp_path_factory):
     from backend.scripts.cloud_ci_roles import FACTORY, GATEWAY, MACHINES, PLC, TENANT_A
 
     admin_url = make_url(os.environ["ERPSON_PG_TEST_URL"])
-    admin = create_engine(admin_url, pool_pre_ping=True)
+    if remote_latency_mode == "1" and (
+            not admin_url.drivername.startswith("postgresql")
+            or admin_url.host not in {"localhost", "127.0.0.1", "::1"}
+            or admin_url.port not in {None, 5432}
+            or admin_url.database not in {"erp_phase231", "erp_phase252_focused"}
+            or admin_url.username != "postgres"):
+        raise RuntimeError("phase252_remote_latency_database_scope_invalid")
+    admin = create_engine(admin_url, connect_args={"connect_timeout": 5}, pool_pre_ping=True)
+    if remote_latency_mode == "1":
+        try:
+            with admin.connect() as connection:
+                version_num = int(connection.exec_driver_sql(
+                    "SELECT current_setting('server_version_num')::integer").scalar_one())
+            if version_num // 10000 != 17:
+                raise RuntimeError("phase252_remote_latency_postgres_version_invalid")
+        except Exception:
+            admin.dispose()
+            raise RuntimeError("phase252_remote_latency_disposable_postgres_preflight_failed") from None
     suffix = uuid4().hex[:12]
     schema, role = f"phase232_{suffix}", f"phase232_{suffix}"
     password, app_name = uuid4().hex + uuid4().hex, "erp-son-ci-api-" + suffix
@@ -290,9 +600,14 @@ def real_api_postgres(tmp_path_factory):
         "state": state, "server": None, "server_thread": None,
         "registry": registry, "diagnostics_file": diagnostics_file,
         "main": main, "runtime_url": runtime_url,
+        "remote_latency_mode": remote_latency_mode == "1",
+        "remote_latency_control_table": PHASE252_REMOTE_LATENCY_CONTROL_TABLE,
+        "remote_latency_counter_sequence": PHASE252_REMOTE_LATENCY_COUNTER_SEQUENCE,
         "machine_ids": tuple(MACHINES), "tenant_id": TENANT_A,
         "factory_id": FACTORY, "gateway_id": GATEWAY}
     try:
+        if fixture_context["remote_latency_mode"]:
+            _install_phase252_remote_latency_trigger(admin_schema, schema)
         assert start_fixture_server(fixture_context, timeout=15) == 200
         yield fixture_context
     finally:
@@ -3768,8 +4083,12 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
     runner_temp = Path(os.environ.get("RUNNER_TEMP", "/tmp")).resolve()
     workdir = runner_temp / "phase252-gateway-mqtt"
     report_path = workdir / "phase252-mqtt-postgres-report.json"
+    remote_latency_control_dir = workdir / "remote-latency-controller"
     report_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     report_path.parent.chmod(0o700)
+    if ctx["remote_latency_mode"]:
+        remote_latency_control_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        remote_latency_control_dir.chmod(0o700)
     sha = os.getenv("GITHUB_SHA", "")
     run_id = os.getenv("GITHUB_RUN_ID", "")
     if not re.fullmatch(r"[0-9a-f]{40}", sha) or not re.fullmatch(r"[0-9]{1,20}", run_id):
@@ -3842,7 +4161,8 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
         cli_env_keys = (
             "PATH", "HOME", "TMPDIR", "RUNNER_TEMP", "GITHUB_SHA", "GITHUB_RUN_ID",
             "APP_ENV", "ERPSON_DISPOSABLE_PG_E2E", "PHASE252_INITIAL_DRAIN_DELAY_TEST",
-            "ERPSON_PG_TEST_ENABLE", "ERPSON_CI_ROLE_SETUP_E2E",
+            "ERPSON_PHASE252_REMOTE_TXN_LATENCY_TEST", "ERPSON_PG_TEST_ENABLE",
+            "ERPSON_CI_ROLE_SETUP_E2E",
             "ERPSON_PHASE252_TEST_ROLE", "ERPSON_PHASE252_TEST_SCHEMA",
             "DATABASE_URL", "ERPSON_PG_TEST_URL", "ERPSON_EXPECTED_DB_HOST",
             "ERPSON_DB_PROCESS_LABEL", "ERPSON_DB_POOL_SIZE", "ERPSON_DB_MAX_OVERFLOW",
@@ -3867,6 +4187,11 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
             "GITHUB_RUN_ATTEMPT": os.getenv("GITHUB_RUN_ATTEMPT", "1"),
             "PYTHONUNBUFFERED": "1",
         })
+        if ctx["remote_latency_mode"]:
+            cli_env.update({
+                PHASE252_REMOTE_LATENCY_TEST_ENV: "1",
+                "ERPSON_PHASE252_REMOTE_LATENCY_CONTROL_DIR": str(remote_latency_control_dir),
+            })
         for forbidden in (
             "ERPSON_CLOUD_RUNTIME_DATABASE_URL", "ERPSON_CLOUD_RUNTIME_DATABASE_URL_RAW",
             "ERPSON_CLOUD_CLEANUP_DATABASE_URL", "ERPSON_FIXTURE_DATABASE_URL",
@@ -3874,11 +4199,20 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
             "SUPABASE_URL",
         ):
             cli_env.pop(forbidden, None)
-        cli_result = subprocess.run([
+        cli_command = [
             sys.executable, str(ROOT / "scripts/cloud_gateway_mqtt_e2e.py"),
             "--workdir", str(workdir), "--report", str(report_path), "--tested-commit", sha,
-        ], cwd=ROOT, env=cli_env, stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, check=False)
+        ]
+        if ctx["remote_latency_mode"]:
+            cli_result = _run_phase252_cli_with_latency_controller(
+                cli_command, cwd=ROOT, env=cli_env,
+                log_path=workdir / "phase252-remote-latency-controller.log",
+                admin_engine=ctx["admin_engine"], schema=ctx["schema"],
+                control_dir=remote_latency_control_dir,
+                runtime_role=ctx["role"], runtime_application_name=ctx["app_name"])
+        else:
+            cli_result = subprocess.run(cli_command, cwd=ROOT, env=cli_env,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
         raw_report = json.loads(report_path.read_text(encoding="utf-8"))
         if raw_report.get("failure_category") == "disposable_test_setup_incomplete":
             raise RuntimeError("protected_cli_report_not_written")
@@ -3892,6 +4226,16 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
             "failure_category": "disposable_test_setup_failed",
             "failed_conditions": ["disposable_test_setup_failed"]})
         clean_failed = write_report(failed, report_path)
+        if ctx["remote_latency_mode"]:
+            write_remote_latency_evidence(workdir / "phase252-remote-transaction-latency.json", {
+                "schema_version": 1,
+                "profile": "disposable_postgresql_remote_transaction_latency",
+                "enabled": False,
+                "remote_latency_passed": False,
+                "acceptance_outcome": {"status": "failed", "passed": False,
+                    "failure_category": "disposable_test_setup_failed"},
+                "evidence_failed_conditions": ["remote_latency_workload_not_started"],
+            })
         setup_evidence = {"stage": setup_stage, "exception_class": safe_exception_class,
             "failure_category": clean_failed.get("failure_category")}
         print("::error title=Phase 2.5.2 disposable setup::"
@@ -3899,6 +4243,158 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
         raise AssertionError("Phase 2.5.2 disposable test setup failed; sanitized report was retained") from None
 
     clean = sanitize_gateway_mqtt(raw_report, requested=True)
+    remote_latency_evidence = None
+    remote_latency_failures: list[str] = []
+    if ctx["remote_latency_mode"]:
+        from phase252_gateway_mqtt_acceptance import MACHINES as PHASE252_MACHINE_IDS
+        remote_latency_evidence = build_remote_latency_evidence(
+            controller=getattr(cli_result, "remote_latency_controller", {}),
+            final_sequence_count=getattr(cli_result, "remote_latency_final_sequence_count", None),
+            transaction_rows=getattr(cli_result, "remote_latency_transaction_rows", []),
+            active_duration_seconds=getattr(cli_result, "remote_latency_active_duration_seconds", None),
+            workdir=workdir, cli_report=clean, machine_ids=PHASE252_MACHINE_IDS)
+        remote_queue = remote_latency_evidence.get("queue_during_latency_window") or {}
+        remote_queue_summary = {key: value for key, value in remote_queue.items()
+            if key != "measurements"}
+        remote_stages = remote_latency_evidence.get("per_id_gateway_stage_trace") or {}
+        remote_readiness = remote_latency_evidence.get("initial_readiness") or {}
+        remote_readiness_recovery = remote_latency_evidence.get(
+            "initial_readiness_recovery_capture") or {}
+        remote_readiness_stages = remote_latency_evidence.get("per_id_readiness_stage_trace") or {}
+        remote_readiness_delay = remote_readiness.get("database_delay") or {}
+        remote_clock = remote_latency_evidence.get("clock_comparability") or {}
+        remote_delay = remote_latency_evidence.get("database_delay") or {}
+        api_health = remote_latency_evidence.get("api_health_sampling") or {}
+        api_timing = remote_latency_evidence.get("api_transaction_timing_after") or {}
+        transaction_timing = api_timing.get("db_transaction_ms") or {}
+        if remote_latency_evidence.get("production_gateway_and_api") is not True:
+            remote_latency_failures.append("production_gateway_and_api_workload_not_proven")
+        if remote_latency_evidence.get("machine_count") != 3:
+            remote_latency_failures.append("remote_latency_machine_count_not_three")
+        if remote_latency_evidence.get("poll_interval_seconds") != 2:
+            remote_latency_failures.append("remote_latency_poll_interval_not_two_seconds")
+        if remote_latency_evidence.get("at_least_120_seconds_active") is not True:
+            remote_latency_failures.append("remote_latency_active_window_under_120_seconds")
+        if (remote_readiness.get("readiness_passed") is not True
+                or remote_readiness.get("timed_out") is not False):
+            remote_latency_failures.append("remote_latency_initial_readiness_gate_not_passed")
+        if (remote_readiness.get("timeout_seconds") != 20.0
+                or remote_readiness.get("max_oldest_live_pending_age_seconds") != 5.0
+                or remote_readiness.get("waited_seconds") is None
+                or remote_readiness.get("waited_seconds") > 20.0):
+            remote_latency_failures.append("remote_latency_initial_readiness_bounds_invalid")
+        if (type(remote_readiness_recovery.get("attempted")) is not bool
+                or (remote_readiness_recovery.get("attempted") is True
+                    and (remote_readiness_recovery.get("wait_succeeded") is not True
+                        or remote_readiness_recovery.get("capture_passed") is not True))):
+            remote_latency_failures.append("remote_latency_readiness_recovery_capture_not_proven")
+        readiness_observed = remote_readiness_delay.get("observed_sleep_ms") or {}
+        if (remote_readiness_stages.get("available") is not True
+                or remote_readiness_stages.get("all_three_machines_observed") is not True
+                or remote_readiness_stages.get("all_three_machines_completed") is not True
+                or remote_readiness_stages.get("all_three_machines_ordered") is not True
+                or remote_readiness_stages.get("all_three_machines_fully_correlated") is not True
+                or type(remote_readiness_stages.get("selected_source_ids")) is not int
+                or remote_readiness_stages["selected_source_ids"] < 3
+                or type(remote_readiness_stages.get("fully_correlated_ordered_stage_count")) is not int
+                or remote_readiness_stages["fully_correlated_ordered_stage_count"] < 3
+                or remote_readiness_stages.get("source_ids_truncated") is not False
+                or remote_readiness_stages.get("truncated_event_message_count") != 0):
+            remote_latency_failures.append("remote_latency_initial_readiness_stage_trace_incomplete")
+        if (type(remote_readiness_delay.get("committed_delayed_transaction_count")) is not int
+                or remote_readiness_delay["committed_delayed_transaction_count"] < 1
+                or remote_readiness_delay.get("requested_values_within_1800_3000_ms") is not True
+                or type(readiness_observed.get("min")) not in {int, float}
+                or readiness_observed["min"] < 1700):
+            remote_latency_failures.append("remote_latency_initial_readiness_database_delay_not_proven")
+        if (remote_latency_evidence.get("healthy_workload_window_seconds") is None
+                or remote_latency_evidence["healthy_workload_window_seconds"] < 120):
+            remote_latency_failures.append("healthy_workload_window_under_120_seconds")
+        observed_delay = remote_delay.get("observed_sleep_ms") or {}
+        if (type(remote_delay.get("committed_delayed_transaction_count")) is not int
+                or remote_delay["committed_delayed_transaction_count"] < 1
+                or remote_delay.get("requested_values_within_1800_3000_ms") is not True
+                or type(observed_delay.get("count")) is not int
+                or observed_delay["count"] < 1
+                or type(observed_delay.get("min")) not in {int, float}
+                or observed_delay["min"] < 1700):
+            remote_latency_failures.append("remote_transaction_delay_not_proven")
+        if (type(api_health.get("sample_count")) is not int or api_health["sample_count"] < 20
+                or type(api_health.get("available_sample_count")) is not int
+                or api_health["available_sample_count"] < 20
+                or type(api_health.get("fresh_sample_count")) is not int
+                or api_health["fresh_sample_count"] < 20
+                or type(api_health.get("api_process_alive_sample_count")) is not int
+                or api_health["api_process_alive_sample_count"] < 20
+                or type(api_health.get("gateway_process_alive_sample_count")) is not int
+                or api_health["gateway_process_alive_sample_count"] < 20
+                or type(api_health.get("coverage_seconds")) not in {int, float}
+                or api_health["coverage_seconds"] < 100):
+            remote_latency_failures.append("remote_latency_api_health_sampling_incomplete")
+        if (type(transaction_timing.get("count")) is not int
+                or transaction_timing["count"] < 1
+                or type(transaction_timing.get("max")) not in {int, float}
+                or transaction_timing["max"] < 1700):
+            remote_latency_failures.append("remote_latency_api_transaction_timing_not_proven")
+        if (type(remote_queue.get("coverage_seconds")) not in {int, float}
+                or remote_queue["coverage_seconds"] < 100
+                or type(remote_queue.get("sample_count")) is not int
+                or remote_queue["sample_count"] < 90):
+            remote_latency_failures.append("remote_latency_queue_sampling_incomplete")
+        selected_stage_id_count = remote_stages.get("selected_source_ids")
+        complete_stage_id_count = remote_stages.get("complete_required_stage_count")
+        ordered_stage_id_count = remote_stages.get("ordered_required_stage_count")
+        if (remote_stages.get("available") is not True
+                or remote_stages.get("all_three_machines_observed") is not True
+                or remote_stages.get("all_three_machines_completed") is not True
+                or remote_stages.get("all_three_machines_ordered") is not True
+                or remote_stages.get("source_ids_truncated") is not False
+                or remote_stages.get("truncated_event_message_count") != 0
+                or remote_stages.get("source_manifest_read_succeeded") is not True
+                or remote_stages.get("source_manifest_missing_id_count") != 0
+                or remote_stages.get("source_manifest_id_match_count") != selected_stage_id_count
+                or remote_stages.get("all_three_machines_fully_correlated") is not True
+                or type(remote_stages.get("fully_correlated_ordered_stage_count")) is not int
+                or remote_stages["fully_correlated_ordered_stage_count"] < 3
+                or type(selected_stage_id_count) is not int or selected_stage_id_count < 3
+                or type(complete_stage_id_count) is not int
+                or complete_stage_id_count != selected_stage_id_count
+                or type(ordered_stage_id_count) is not int
+                or ordered_stage_id_count != selected_stage_id_count):
+            remote_latency_failures.append("remote_latency_per_id_stage_trace_incomplete")
+        if remote_clock.get("cross_process_clock_comparable") is not True:
+            remote_latency_failures.append("remote_latency_cross_process_clock_comparability_unverified")
+        remote_latency_evidence["evidence_failed_conditions"] = remote_latency_failures
+        remote_latency_evidence["remote_latency_passed"] = not remote_latency_failures
+        write_remote_latency_evidence(
+            workdir / "phase252-remote-transaction-latency.json", remote_latency_evidence)
+        remote_summary = {
+            "status": clean.get("status"), "passed": clean.get("passed"),
+            "remote_latency_passed": not remote_latency_failures,
+            "evidence_failed_conditions": remote_latency_failures,
+            "active_latency_window_seconds": remote_latency_evidence.get("active_latency_window_seconds"),
+            "healthy_workload_window_seconds": remote_latency_evidence.get("healthy_workload_window_seconds"),
+            "initial_readiness": remote_readiness,
+            "initial_readiness_recovery_capture": remote_readiness_recovery,
+            "per_id_readiness_stage_trace": {key: value for key, value in remote_readiness_stages.items()
+                if key != "records"},
+            "database_delay": remote_latency_evidence.get("database_delay"),
+            "database_activity_during_latency_window": remote_latency_evidence.get(
+                "database_activity_during_latency_window"),
+            "api_transaction_timing_after": remote_latency_evidence.get("api_transaction_timing_after"),
+            "api_health_sampling": remote_latency_evidence.get("api_health_sampling"),
+            "queue_during_latency_window": remote_queue_summary,
+            "batch_scheduling": remote_latency_evidence.get("batch_scheduling"),
+            "per_id_gateway_stage_trace": {key: value for key, value in
+                (remote_latency_evidence.get("per_id_gateway_stage_trace") or {}).items()
+                if key != "records"},
+            "clock_comparability": remote_latency_evidence.get("clock_comparability"),
+            "final_queue_zero": remote_latency_evidence.get("final_queue_zero"),
+            "scenario_results": clean.get("scenario_results"),
+            "connection_budget": clean.get("connection_budget"),
+        }
+        print("PHASE252_REMOTE_LATENCY_SUMMARY " +
+            json.dumps(remote_summary, sort_keys=True, separators=(",", ":")))
     assert (cli_result.returncode == 0) is (clean.get("passed") is True)
     evidence = {"status": clean.get("status"), "passed": clean.get("passed"),
         "cli_exit_code": cli_result.returncode,
@@ -3932,6 +4428,7 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
         "telemetry_count": clean.get("telemetry_count"), "receipt_count": clean.get("receipt_count"),
         "connection_budget": clean.get("connection_budget"),
         "final_queue": clean.get("final_queue_measurements"),
+        "remote_transaction_latency": remote_summary if remote_latency_evidence is not None else None,
         "failed_condition_count": len(clean.get("failed_conditions", []))}
     print("PHASE252_DISPOSABLE_ACCEPTANCE " + json.dumps(evidence, sort_keys=True, separators=(",", ":")))
     if clean.get("passed") is not True:
@@ -3960,6 +4457,7 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
             "cleanup_succeeded": clean.get("cleanup_succeeded"),
             "shutdown_components": clean.get("shutdown_components"),
             "failed_conditions": clean.get("failed_conditions"),
+            "remote_latency_evidence_failed_conditions": remote_latency_failures,
             "scenario_results": clean.get("scenario_results"),
             "initial_witness_evidence": clean.get("initial_witness_evidence"),
             "initial_queue_drain_evidence": clean.get("initial_queue_drain_evidence"),
@@ -3975,3 +4473,5 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
         print("::error title=Phase 2.5.2 disposable acceptance::"
             + json.dumps(failure_evidence, sort_keys=True, separators=(",", ":")), flush=True)
         raise AssertionError("Phase 2.5.2 acceptance failed; sanitized evidence is in the report")
+    if remote_latency_failures:
+        raise AssertionError("Phase 2.5.2 remote-latency evidence is incomplete; sanitized evidence was retained")

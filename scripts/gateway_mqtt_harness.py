@@ -1,8 +1,11 @@
 """Secret-free helpers for the real Gateway → SQLite → MQTT production publisher path."""
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
+import re
 from pathlib import Path
 import signal
 import socket
@@ -392,6 +395,115 @@ def sqlite_mqtt_synthetic_stage_trace(path: Path, *, max_messages: int = 128) ->
         "captured_message_count": sum(bool(events) for events in grouped.values()),
         "records": [{"message_id": message_id, "events": events[:32]}
             for message_id, events in grouped.items() if events]}
+
+
+def sqlite_mqtt_remote_latency_stage_trace(path: Path, *, start_monotonic_ns: int,
+        stop_monotonic_ns: int, max_messages: int = 512,
+        max_events_per_message: int = 64) -> dict[str, Any]:
+    """Return bounded, hash-only Gateway stages for source observations in one shared-clock window."""
+    limit = min(512, max(0, int(max_messages)))
+    event_limit = min(64, max(1, int(max_events_per_message)))
+    allowed_events = (
+        "source_observed", "durable_enqueue_commit", "eligible", "claim_commit_complete",
+        "mqtt_publish_started", "mqtt_broker_puback", "mqtt_application_ack_received",
+        "sqlite_ack_commit_complete",
+    )
+    if (not path.is_file() or type(start_monotonic_ns) is not int
+            or type(stop_monotonic_ns) is not int or start_monotonic_ns < 0
+            or stop_monotonic_ns <= start_monotonic_ns):
+        return {"available": False, "message_limit": limit,
+            "event_limit_per_message": event_limit, "source_observation_event_count": 0,
+            "selected_message_count": 0, "source_ids_truncated": False,
+            "truncated_event_message_count": 0, "source_message_id_sha256s": [], "records": []}
+    try:
+        with sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True, timeout=3) as db:
+            db.execute("PRAGMA query_only=ON")
+            source_rows = db.execute("""
+                SELECT message_id, min(event_id) AS first_event_id
+                FROM gateway_audit
+                WHERE event='source_observed' AND monotonic_ns BETWEEN ? AND ?
+                GROUP BY message_id ORDER BY first_event_id LIMIT ?
+            """, (start_monotonic_ns, stop_monotonic_ns, limit + 1)).fetchall()
+            selected = [str(row[0]) for row in source_rows[:limit]]
+            source_ids_truncated = len(source_rows) > limit
+            grouped: dict[str, list[dict[str, Any]]] = {message_id: [] for message_id in selected}
+            for batch_start in range(0, len(selected), 100):
+                chunk = selected[batch_start:batch_start + 100]
+                placeholders = ",".join("?" for _ in chunk)
+                event_placeholders = ",".join("?" for _ in allowed_events)
+                rows = db.execute(f"""
+                    WITH selected_events AS (
+                        SELECT event_id,event,message_id,recorded_at,monotonic_ns,duration_ms,
+                               batch_fingerprint,lane,context_json,
+                               row_number() OVER (PARTITION BY message_id ORDER BY event_id) AS stage_row
+                        FROM gateway_audit
+                        WHERE message_id IN ({placeholders}) AND event IN ({event_placeholders})
+                    )
+                    SELECT event_id,event,message_id,recorded_at,monotonic_ns,duration_ms,
+                           batch_fingerprint,lane,context_json
+                    FROM selected_events WHERE stage_row<=? ORDER BY message_id,event_id
+                """, (*chunk, *allowed_events, event_limit + 1)).fetchall()
+                for (_event_id, event, message_id, recorded_at, monotonic_ns, duration_ms,
+                     batch_fingerprint, lane, context_json) in rows:
+                    if message_id not in grouped or event not in allowed_events:
+                        continue
+                    item = {"event": str(event),
+                        "recorded_at_unix_seconds": (float(recorded_at)
+                            if isinstance(recorded_at, (int, float)) else None),
+                        "monotonic_ns": (int(monotonic_ns)
+                            if type(monotonic_ns) is int and monotonic_ns >= 0 else None)}
+                    if isinstance(duration_ms, (int, float)) and not isinstance(duration_ms, bool):
+                        item["duration_ms"] = float(duration_ms)
+                    if isinstance(batch_fingerprint, str) and re.fullmatch(r"[0-9a-f]{20}", batch_fingerprint):
+                        item["batch_fingerprint"] = batch_fingerprint
+                    if lane in {"live", "history"}:
+                        item["lane"] = lane
+                    try:
+                        context = json.loads(context_json) if isinstance(context_json, str) else {}
+                    except (ValueError, TypeError):
+                        context = {}
+                    if isinstance(context, dict):
+                        safe_context = {}
+                        for key in ("batch_index", "batch_size", "lease_active_at_claim",
+                                "lease_configured_ms", "lease_remaining_ms", "sqlite_lock_wait_ms",
+                                "claim_transaction_ms"):
+                            candidate = context.get(key)
+                            if key in {"batch_index", "batch_size"}:
+                                if type(candidate) is int and 0 <= candidate <= 1_000_000:
+                                    safe_context[key] = candidate
+                            elif key == "lease_active_at_claim":
+                                if isinstance(candidate, bool):
+                                    safe_context[key] = candidate
+                            elif isinstance(candidate, (int, float)) and not isinstance(candidate, bool) \
+                                    and math.isfinite(float(candidate)) and 0 <= float(candidate) < 3_600_000:
+                                safe_context[key] = float(candidate)
+                        worker_fingerprint = context.get("worker_fingerprint")
+                        if isinstance(worker_fingerprint, str) and re.fullmatch(r"[0-9a-f]{20}", worker_fingerprint):
+                            safe_context["worker_fingerprint"] = worker_fingerprint
+                        if safe_context:
+                            item["context"] = safe_context
+                    grouped[str(message_id)].append(item)
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        return {"available": False, "message_limit": limit,
+            "event_limit_per_message": event_limit, "source_observation_event_count": 0,
+            "selected_message_count": 0, "source_ids_truncated": False,
+            "truncated_event_message_count": 0, "source_message_id_sha256s": [], "records": []}
+    records = []
+    truncated_event_message_count = 0
+    for message_id, events in grouped.items():
+        if len(events) > event_limit:
+            truncated_event_message_count += 1
+        fingerprint = hashlib.sha256(message_id.encode("utf-8")).hexdigest()
+        records.append({"message_id_sha256": fingerprint, "events": events[:event_limit]})
+    records.sort(key=lambda item: item["message_id_sha256"])
+    return {"available": True, "message_limit": limit,
+        "event_limit_per_message": event_limit,
+        "source_observation_event_count": len(selected),
+        "selected_message_count": len(records),
+        "source_ids_truncated": source_ids_truncated,
+        "truncated_event_message_count": truncated_event_message_count,
+        "source_message_id_sha256s": [item["message_id_sha256"] for item in records],
+        "records": records}
 
 
 def db_integrity(path: Path) -> str | None:

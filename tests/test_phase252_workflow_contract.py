@@ -133,6 +133,13 @@ def test_focused_workflow_keeps_cloud_mqtt_opt_in_and_adds_secret_free_disposabl
     assert "tests/test_mqtt_worker.py" in workflow
     assert "PHASE252_INITIAL_DRAIN_DELAY_TEST: '1'" in workflow
     assert "ERPSON_PHASE252_SUSTAINED_DELAY_TEST: '1'" in workflow
+    assert "ERPSON_PHASE252_REMOTE_TXN_LATENCY_TEST: '1'" in workflow
+    assert "phase252-remote-transaction-latency.json" in workflow
+    assert "remote_latency_workload_did_not_produce_evidence" in workflow
+    assert "Remote transaction latency evidence missing" in workflow
+    assert '"initial_readiness_recovery_capture"' in workflow
+    assert "exit 1" in workflow
+    assert '"remote_latency_passed"' in workflow
     assert "test_phase252_sustained_mqtt_persistence_delay_exposes_backlog_and_preserves_commit_ack_order" in workflow
     delay_step = re.search(
         r"(?ms)^      - name: Verify sustained MQTT persistence delay over TLS and disposable PostgreSQL\n(?P<step>.*?)(?=^      - name:|\Z)",
@@ -144,6 +151,8 @@ def test_focused_workflow_keeps_cloud_mqtt_opt_in_and_adds_secret_free_disposabl
     assert 'emit_notice("Phase 2.5.2 sanitized outcome"' in workflow
     assert 'emit_notice("Phase 2.5.2 sanitized delivery metrics"' in workflow
     assert 'emit_notice("Phase 2.5.2 sanitized persistence delay"' in workflow
+    assert 'emit_notice("Phase 2.5.2 sanitized remote transaction latency"' in workflow
+    assert '"api_health_sampling"' in workflow
     assert '"forged_ack_probe": report.get("forged_ack_probe_diagnostic")' in workflow
     assert '"precommit_probe": report.get("precommit_probe_diagnostic")' in workflow
     assert "source_ack_measurements" in workflow

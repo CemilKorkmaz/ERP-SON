@@ -21,6 +21,7 @@ on:
       - 'scripts/mqtt_acceptance.py'
       - 'scripts/prepare_cloud_ci_env.py'
       - 'tests/integration/test_gateway_cloud_backlog.py'
+      - 'tests/integration/phase252_remote_latency_evidence.py'
       - 'tests/integration/api_fixture_lifecycle.py'
       - 'tests/integration/mqtt_security_helpers.py'
       - 'tests/test_mqtt_acceptance.py'
@@ -103,6 +104,8 @@ jobs:
           tests/test_phase252_workflow_contract.py
           tests/test_cloud_ci_setup.py
       - name: Run the protected MQTT CLI contract with real Gateway, OPC UA, TLS MQTT, SQLite, FastAPI, and disposable PostgreSQL
+        env:
+          ERPSON_PHASE252_REMOTE_TXN_LATENCY_TEST: '1'
         shell: bash
         run: |
           set -euo pipefail
@@ -122,15 +125,33 @@ jobs:
         shell: bash
         run: |
           python - "$RUNNER_TEMP/phase252-gateway-mqtt/phase252-mqtt-postgres-report.json" \
-            "$RUNNER_TEMP/phase252-sustained-delay.json" "$GITHUB_STEP_SUMMARY" <<'PY'
+            "$RUNNER_TEMP/phase252-sustained-delay.json" \
+            "$RUNNER_TEMP/phase252-gateway-mqtt/phase252-remote-transaction-latency.json" \
+            "$GITHUB_STEP_SUMMARY" <<'PY'
           import json, sys
           from pathlib import Path
-          report_path, delay_path, summary_path = map(Path, sys.argv[1:])
+          report_path, delay_path, remote_path, summary_path = map(Path, sys.argv[1:])
           report = json.loads(report_path.read_text()) if report_path.is_file() else {}
           readiness = report.get("initial_delivery_readiness")
           readiness = readiness if isinstance(readiness, dict) else {}
           queue = report.get("queue_after_graceful_shutdown")
           delay = json.loads(delay_path.read_text()) if delay_path.is_file() else {}
+          remote = json.loads(remote_path.read_text()) if remote_path.is_file() else {}
+          remote_stages = remote.get("per_id_gateway_stage_trace")
+          remote_stages = remote_stages if isinstance(remote_stages, dict) else {}
+          remote_queue = remote.get("queue_during_latency_window")
+          remote_queue = remote_queue if isinstance(remote_queue, dict) else {}
+          remote_queue = {key: value for key, value in remote_queue.items() if key != "measurements"}
+          remote_summary = {key: remote.get(key) for key in (
+              "active_latency_window_seconds", "healthy_workload_window_seconds",
+              "at_least_120_seconds_active", "remote_latency_passed", "initial_readiness",
+              "initial_readiness_recovery_capture", "database_delay",
+              "api_transaction_timing_after", "api_health_sampling", "queue_during_latency_window",
+              "clock_comparability", "final_queue",
+              "final_queue_zero", "acceptance_outcome", "evidence_failed_conditions")}
+          remote_summary["queue_during_latency_window"] = remote_queue
+          remote_summary["per_id_gateway_stage_trace"] = {
+              key: value for key, value in remote_stages.items() if key != "records"}
           safe = {
               "tested_commit": report.get("tested_commit"),
               "status": report.get("status"),
@@ -153,6 +174,7 @@ jobs:
               "final_queue_after_graceful_shutdown": queue,
               "phase_cohort_reconciliation": report.get("phase_cohort_reconciliation"),
               "sustained_delay": delay,
+              "remote_transaction_latency": remote_summary,
           }
           text = "# Phase 2.5.2 sanitized CI evidence\n\n```json\n" + \
               json.dumps(safe, sort_keys=True, separators=(",", ":")) + "\n```\n"
@@ -204,6 +226,7 @@ jobs:
               "initial_drain_delay_probe": readiness.get("delay_probe"),
               "sustained_delay_test": delay,
           })
+          emit_notice("Phase 2.5.2 sanitized remote transaction latency", remote_summary)
           PY
       - name: Ensure a bounded sanitized Phase 2.5.2 report exists
         if: always()
@@ -245,6 +268,29 @@ jobs:
           path.with_suffix('.md').chmod(0o600)
           PY
           fi
+          remote="$RUNNER_TEMP/phase252-gateway-mqtt/phase252-remote-transaction-latency.json"
+          if [[ ! -f "$remote" ]]; then
+            mkdir -p "$(dirname "$remote")"
+            chmod 700 "$(dirname "$remote")"
+            python - "$remote" <<'PY'
+          import json, sys
+          from pathlib import Path
+          path = Path(sys.argv[1])
+          evidence = {
+              "schema_version": 1,
+              "profile": "disposable_postgresql_remote_transaction_latency",
+              "enabled": False,
+              "remote_latency_passed": False,
+              "postgres_trigger_scope": "disposable_test_schema_only",
+              "acceptance_outcome": {"status": "blocked", "passed": False},
+              "evidence_failed_conditions": ["remote_latency_workload_did_not_produce_evidence"],
+          }
+          path.write_text(json.dumps(evidence, indent=2, sort_keys=True) + chr(10), encoding="utf-8")
+          path.chmod(0o600)
+          PY
+            echo "::error title=Remote transaction latency evidence missing::The protected runner produced no latency report."
+            exit 1
+          fi
       - name: Upload sanitized Phase 2.5.2 disposable PostgreSQL diagnostics
         if: always()
         uses: actions/upload-artifact@v7
@@ -253,6 +299,7 @@ jobs:
           path: |
             ${{ runner.temp }}/phase252-gateway-mqtt/phase252-mqtt-postgres-report.json
             ${{ runner.temp }}/phase252-gateway-mqtt/phase252-mqtt-postgres-report.md
+            ${{ runner.temp }}/phase252-gateway-mqtt/phase252-remote-transaction-latency.json
             ${{ runner.temp }}/phase252-sustained-delay.json
             ${{ runner.temp }}/phase252-disposable-database-diagnostics.jsonl
           if-no-files-found: warn

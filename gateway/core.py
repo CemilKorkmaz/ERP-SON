@@ -447,7 +447,7 @@ class StoreAndForward:
                     continue
                 if self.audit_enabled:
                     traced = message_id in self._synthetic_stage_trace_ids
-                    batch_fingerprint = evidence.get("batch_fingerprint") if traced else None
+                    batch_fingerprint = evidence.get("batch_fingerprint")
                     if not isinstance(batch_fingerprint, str):
                         batch_fingerprint = None
                     if traced:
@@ -492,7 +492,8 @@ class StoreAndForward:
                         if message_id not in deleted:
                             continue
                         if message_id not in self._synthetic_stage_trace_ids:
-                            self._audit_locked("sqlite_ack_commit_complete", message_id)
+                            self._audit_locked("sqlite_ack_commit_complete", message_id,
+                                batch_fingerprint=evidence.get("batch_fingerprint"))
                             continue
                         callback_ns = evidence.get("application_ack_callback_started_monotonic_ns")
                         if type(callback_ns) is not int:
@@ -962,7 +963,7 @@ class MqttDelivery:
                 if track_trace_id(message_id, payload):
                     trace_ids.add(message_id)
         batch_fingerprint = (_batch_fingerprint([message_id for message_id, _payload in batch])
-            if trace_ids else None)
+            if self.store.audit_enabled else None)
         now = time.monotonic()
         registered_ns = time.monotonic_ns()
         registered_epoch = time.time()
@@ -1010,7 +1011,8 @@ class MqttDelivery:
                                 monotonic_ns=registered_ns, recorded_at=registered_epoch,
                                 batch_fingerprint=batch_fingerprint)
                         self.store._audit_locked("mqtt_publish_started", message_id,
-                            monotonic_ns=registered_ns, recorded_at=registered_epoch)
+                            monotonic_ns=registered_ns, recorded_at=registered_epoch,
+                            batch_fingerprint=batch_fingerprint)
                     self.store.db.commit()
             for message_id, payload in batch:
                 stage = "telemetry_envelope_encode"
@@ -1093,8 +1095,7 @@ class MqttDelivery:
                     for message_id, latency_ms, observed_ns, observed_epoch in puback_audit_events:
                         self.store._audit_locked("mqtt_broker_puback", message_id,
                             monotonic_ns=observed_ns, recorded_at=observed_epoch,
-                            duration_ms=latency_ms,
-                            batch_fingerprint=(batch_fingerprint if message_id in trace_ids else None))
+                            duration_ms=latency_ms, batch_fingerprint=batch_fingerprint)
                     self.store.db.commit()
             stage = "application_ack_wait"
             ack_wait_started_monotonic = time.monotonic()
@@ -1152,7 +1153,7 @@ class MqttDelivery:
                                 "application_ack_latency_ms": max(0.0,
                                     (active.get("application_ack_received_monotonic", published_at)
                                      - published_at) * 1000),
-                                "batch_fingerprint": batch_fingerprint if message_id in trace_ids else None,
+                                "batch_fingerprint": batch_fingerprint,
                             })
                             accepted_acks.append((message_id, evidence))
                         elif active.get("ack") is None:

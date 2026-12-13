@@ -39,6 +39,9 @@ from phase252_gateway_mqtt_acceptance import (  # noqa: E402
     _evaluate_initial_delivery_readiness,
     _initial_readiness_bounds,
     _initial_drain_delay_probe,
+    _capture_remote_latency_readiness_recovery,
+    _remote_latency_readiness_recovery_failed,
+    _remote_latency_queue_recovered,
     _queue_drain_classification,
     HISTORICAL_BACKLOG_DRAIN_TIMEOUT_SECONDS,
     MQTT_COMPARISON_DRAIN_TIMEOUT_SECONDS,
@@ -403,6 +406,345 @@ def test_synthetic_ack_stage_trace_join_hashes_ids_and_keeps_publish_semantics_b
     assert trace["records"][0]["consumer_events"][0]["paho_return_code"] == 0
     encoded = json.dumps(trace)
     assert message_id not in encoded and "MUST_NOT_LEAK" not in encoded
+
+
+def test_remote_latency_controller_handshake_proves_shared_monotonic_and_wall_clocks(tmp_path):
+    import phase252_gateway_mqtt_acceptance as runner
+
+    control_dir = tmp_path / "controller"
+    control_dir.mkdir(mode=0o700)
+
+    def reply():
+        request_path = control_dir / runner.REMOTE_LATENCY_CONTROL_FILES["start_request"]
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not request_path.is_file():
+            time.sleep(0.005)
+        request = json.loads(request_path.read_text(encoding="utf-8"))
+        ack_path = control_dir / runner.REMOTE_LATENCY_CONTROL_FILES["start_ack"]
+        controller_ns = request["requested_monotonic_ns"] + 10_000_000
+        controller_unix = request["requested_unix_seconds"] + 0.01
+        runner.write_private_json(ack_path, {
+            "schema_version": 1, "action": "start", "phase": "sustained", "enabled": True,
+            "request_monotonic_ns": request["requested_monotonic_ns"],
+            "request_unix_seconds": request["requested_unix_seconds"],
+            "controller_monotonic_ns": controller_ns,
+            "controller_unix_seconds": controller_unix,
+            "database_clock_sample": {"phase": "start", "round_trip_ms": 5.0,
+                "offset_lower_bound_ms": -1.0, "offset_upper_bound_ms": 2.0},
+        })
+
+    thread = threading.Thread(target=reply, daemon=True)
+    thread.start()
+    boundary = runner._request_remote_latency_boundary("start", control_dir, timeout_seconds=2)
+    thread.join(timeout=2)
+    assert boundary["action"] == "start" and boundary["enabled"] is True
+    assert boundary["controller_response_delay_ms"] == 10.0
+    assert abs(boundary["wall_monotonic_delta_error_ms"]) < 0.01
+
+
+def test_remote_latency_controller_rejects_wall_clock_offset(tmp_path):
+    import phase252_gateway_mqtt_acceptance as runner
+
+    control_dir = tmp_path / "controller"
+    control_dir.mkdir(mode=0o700)
+
+    def reply():
+        request_path = control_dir / runner.REMOTE_LATENCY_CONTROL_FILES["stop_request"]
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not request_path.is_file():
+            time.sleep(0.005)
+        request = json.loads(request_path.read_text(encoding="utf-8"))
+        runner.write_private_json(control_dir / runner.REMOTE_LATENCY_CONTROL_FILES["stop_ack"], {
+            "schema_version": 1, "action": "stop", "phase": "sustained", "enabled": False,
+            "request_monotonic_ns": request["requested_monotonic_ns"],
+            "request_unix_seconds": request["requested_unix_seconds"],
+            "controller_monotonic_ns": request["requested_monotonic_ns"] + 10_000_000,
+            "controller_unix_seconds": request["requested_unix_seconds"] + 2.0,
+            "database_clock_sample": {"phase": "stop", "round_trip_ms": 5.0,
+                "offset_lower_bound_ms": -1.0, "offset_upper_bound_ms": 2.0},
+        })
+
+    thread = threading.Thread(target=reply, daemon=True)
+    thread.start()
+    with pytest.raises(RuntimeError, match="mqtt_remote_latency_clock_comparability_failed"):
+        runner._request_remote_latency_boundary("stop", control_dir, timeout_seconds=2)
+    thread.join(timeout=2)
+
+
+def test_remote_latency_gateway_trace_is_windowed_hash_only_and_includes_all_stages(tmp_path):
+    import sqlite3
+    from gateway_mqtt_harness import sqlite_mqtt_remote_latency_stage_trace
+
+    path = tmp_path / "gateway.sqlite3"
+    message_id = "11111111-1111-4111-8111-111111111111"
+    outside_id = "22222222-2222-4222-8222-222222222222"
+    events = (
+        ("source_observed", 100), ("durable_enqueue_commit", 110),
+        ("claim_commit_complete", 120), ("mqtt_publish_started", 130),
+        ("mqtt_broker_puback", 140), ("mqtt_application_ack_received", 150),
+        ("sqlite_ack_commit_complete", 160),
+    )
+    with sqlite3.connect(path) as db:
+        db.execute("""CREATE TABLE gateway_audit (
+            event_id INTEGER PRIMARY KEY AUTOINCREMENT,event TEXT,message_id TEXT,
+            recorded_at REAL,monotonic_ns INTEGER,duration_ms REAL,
+            batch_fingerprint TEXT,lane TEXT,context_json TEXT
+        )""")
+        for event, stamp in events:
+            db.execute("INSERT INTO gateway_audit(event,message_id,recorded_at,monotonic_ns) VALUES(?,?,?,?)",
+                (event, message_id, 1_800_000_000 + stamp / 1e9, stamp))
+        db.execute("INSERT INTO gateway_audit(event,message_id,recorded_at,monotonic_ns) VALUES(?,?,?,?)",
+            ("source_observed", outside_id, 1_800_000_000, 90))
+    trace = sqlite_mqtt_remote_latency_stage_trace(path, start_monotonic_ns=99,
+        stop_monotonic_ns=200)
+    assert trace["available"] is True
+    assert trace["selected_message_count"] == 1
+    assert trace["source_ids_truncated"] is False
+    assert trace["records"][0]["message_id_sha256"] == hashlib.sha256(message_id.encode()).hexdigest()
+    encoded = json.dumps(trace)
+    assert message_id not in encoded and outside_id not in encoded
+    assert [event["event"] for event in trace["records"][0]["events"]] == [name for name, _ in events]
+    truncated = sqlite_mqtt_remote_latency_stage_trace(path, start_monotonic_ns=99,
+        stop_monotonic_ns=200, max_events_per_message=6)
+    assert truncated["truncated_event_message_count"] == 1
+    assert len(truncated["records"][0]["events"]) == 6
+
+
+def test_remote_latency_api_health_sample_keeps_allowlisted_database_timing():
+    import phase252_gateway_mqtt_acceptance as runner
+
+    sample = runner._remote_latency_api_health_sample({
+        "sampled_unix_seconds": 1700000000.0, "sample_age_seconds": 0.5,
+        "enabled": True, "connected": True, "network_loop_alive": True,
+        "worker_count": 2, "workers_alive": 2,
+        "worker_activity": {"active_workers": 1, "untrusted": "must-not-survive"},
+        "metrics": {"persist_batch_count": 8, "persist_message_count": 64,
+            "persist_failure_count": 0, "dsn": "postgresql://private"},
+        "persistence_timing_window_batches": 8,
+        "persistence_timing": {"db_transaction_ms": {
+            "count": 4, "p50": 2400.0, "p95": 3000.0, "max": 3000.0,
+            "private_field": "must-not-survive"}},
+        "private_field": "must-not-survive",
+    })
+    assert sample["available"] is True
+    assert sample["persistence_timing_window_batches"] == 8
+    assert sample["persistence_timing"]["db_transaction_ms"]["max"] == 3000.0
+    encoded = json.dumps(sample, sort_keys=True)
+    assert "private" not in encoded and "untrusted" not in encoded
+
+
+def test_remote_latency_evidence_reports_stage_intervals_and_only_hashed_ids(tmp_path):
+    import sqlite3
+    sys.path.insert(0, str(ROOT / "tests" / "integration"))
+    from phase252_remote_latency_evidence import build_remote_latency_evidence
+    from gateway_mqtt_harness import write_private_json
+
+    machine_ids = ("machine-a", "machine-b", "machine-c")
+    readiness_ids = tuple(f"11111111-1111-4111-8111-{index:012d}" for index in range(1, 4))
+    sustained_ids = tuple(f"22222222-2222-4222-8222-{index:012d}" for index in range(1, 4))
+    message_ids = readiness_ids + sustained_ids
+    sqlite_path = tmp_path / "gateway-mqtt.sqlite3"
+    manifest_path = tmp_path / "mqtt-live-source-manifest.jsonl"
+    source_stamps = {}
+    consumer_traces = {"readiness": [], "sustained": []}
+    with sqlite3.connect(sqlite_path) as db:
+        db.execute("""CREATE TABLE gateway_audit (
+            event_id INTEGER PRIMARY KEY AUTOINCREMENT,event TEXT,message_id TEXT,
+            recorded_at REAL,monotonic_ns INTEGER,duration_ms REAL,
+            batch_fingerprint TEXT,lane TEXT,context_json TEXT
+        )""")
+        for phase, ids, phase_start_ns in (
+                ("readiness", readiness_ids, 2_000_000_000),
+                ("sustained", sustained_ids, 23_000_000_000)):
+            for index, message_id in enumerate(ids):
+                source_ns = phase_start_ns + index * 1_000_000
+                source_stamps[message_id] = source_ns
+                batch_fp = hashlib.sha256(f"{phase}:{index}".encode()).hexdigest()[:20]
+                worker_fp = "a" * 20
+                stages = (
+                    ("source_observed", source_ns, None, "live", None),
+                    ("durable_enqueue_commit", source_ns + 10_000_000, None, "live", None),
+                    ("eligible", source_ns + 15_000_000, batch_fp, "live", None),
+                    ("claim_commit_complete", source_ns + 20_000_000, batch_fp, "live",
+                        {"batch_index": 0, "batch_size": 1, "worker_fingerprint": worker_fp}),
+                    ("mqtt_publish_started", source_ns + 30_000_000, batch_fp, "live", None),
+                    ("mqtt_broker_puback", source_ns + 40_000_000, batch_fp, "live", None),
+                    ("mqtt_application_ack_received", source_ns + 50_000_000, batch_fp, "live", None),
+                    ("sqlite_ack_commit_complete", source_ns + 60_000_000, batch_fp, "live", None),
+                )
+                for event, stamp, fp, lane, context in stages:
+                    wall = 1000.0 + stamp / 1_000_000_000
+                    db.execute("""INSERT INTO gateway_audit
+                        (event,message_id,recorded_at,monotonic_ns,batch_fingerprint,lane,context_json)
+                        VALUES(?,?,?,?,?,?,?)""", (event, message_id, wall, stamp, fp, lane,
+                            json.dumps(context, separators=(",", ":")) if context else None))
+                fingerprint = hashlib.sha256(message_id.encode()).hexdigest()
+                consumer_traces[phase].append({"message_id_sha256": fingerprint,
+                    "consumer_events": [
+                        {"event": "consumer_database_commit_returned", "monotonic_ns": source_ns + 45_000_000},
+                        {"event": "consumer_ack_publish_called", "monotonic_ns": source_ns + 46_000_000},
+                        {"event": "consumer_ack_publish_returned", "monotonic_ns": source_ns + 47_000_000},
+                    ]})
+
+    from datetime import datetime, timezone
+    manifest_rows = []
+    for index, message_id in enumerate(message_ids):
+        source_epoch = 1000.0 + source_stamps[message_id] / 1_000_000_000
+        manifest_rows.append({"message_id": message_id, "machine_id": machine_ids[index % 3],
+            "source_read_at": datetime.fromtimestamp(source_epoch, timezone.utc).isoformat()})
+    manifest_path.write_text("".join(json.dumps(row) + "\n" for row in manifest_rows), encoding="utf-8")
+
+    def queue_sample(stamp, source_count, ack_count, pending, age):
+        return {"sampled_monotonic_ns": stamp, "pending": pending,
+            "live_pending": pending, "history_pending": 0, "in_flight": pending,
+            "blocked_pending": 0, "failed": 0, "error_queue": 0, "retry_deferred": 0,
+            "eligible_pending": pending, "eligible_live": pending, "eligible_history": 0,
+            "lease_owned": 0, "active_leases": 0, "expired_leases": 0,
+            "oldest_pending_age_seconds": age, "oldest_live_pending_age_seconds": age,
+            "live_source_count": source_count, "live_application_ack_count": ack_count,
+            "live_publish_attempt_count": ack_count, "live_broker_puback_count": ack_count,
+            "live_inflight_count": pending}
+
+    def health_sample(stamp, epoch, active_workers, checked_out, transaction_max):
+        return {"available": True, "observed_monotonic_ns": stamp,
+            "sampled_unix_seconds": epoch, "sample_age_seconds": 0.1,
+            "api_process_alive": True, "gateway_process_alive": True,
+            "enabled": True, "connected": True, "network_loop_alive": True,
+            "worker_count": 2, "workers_alive": 2, "active_workers": active_workers,
+            "pool_size": 3, "max_overflow": 0, "pool_checked_out": checked_out,
+            "peak_checked_out_connections": max(checked_out, 1), "peak_overflow": 0,
+            "persist_batch_count": 3, "persist_message_count": 24,
+            "persist_failure_count": 0, "persistence_timing_window_batches": 3,
+            "persistence_timing": {"db_transaction_ms": {"count": 2, "p50": 2400.0,
+                "p95": 2800.0, "max": transaction_max},
+                "pool_acquisition_ms": {"count": 2, "p50": 4.0, "p95": 10.0, "max": 10.0}}}
+
+    def phase_boundary(action, phase, enabled, controller_ns, seq_count):
+        request_ns = controller_ns - 10_000_000
+        request_unix = 1000.0 + request_ns / 1_000_000_000
+        controller_unix = 1000.0 + controller_ns / 1_000_000_000
+        result = {"action": action, "phase": phase, "enabled": enabled,
+            "request_monotonic_ns": request_ns, "request_unix_seconds": request_unix,
+            "controller_monotonic_ns": controller_ns, "controller_unix_seconds": controller_unix,
+            "database_clock_sample": {"phase": action, "round_trip_ms": 2.0,
+                "offset_lower_bound_ms": -1.0, "offset_upper_bound_ms": 1.0}}
+        if enabled:
+            result["sequence_count_before"] = seq_count
+        else:
+            result["sequence_count_after"] = seq_count
+        return result
+
+    readiness_start = phase_boundary("readiness_start", "readiness", True, 500_000_000, 0)
+    readiness_stop = phase_boundary("readiness_stop", "readiness", False, 21_000_000_000, 1)
+    sustained_start = phase_boundary("start", "sustained", True, 22_000_000_000, 1)
+    sustained_stop = phase_boundary("stop", "sustained", False, 142_000_000_000, 2)
+    controller = {"readiness_start_ack": readiness_start, "readiness_stop_ack": readiness_stop,
+        "start_ack": sustained_start, "stop_ack": sustained_stop,
+        "clock_samples": [
+            {"phase": action, "round_trip_ms": 2.0,
+                "offset_lower_bound_ms": -1.0, "offset_upper_bound_ms": 1.0}
+            for action in ("readiness_start", "readiness_stop", "start", "stop")],
+        "database_activity_samples": [
+            {"phase": phase, "sampled_monotonic_ns": stamp,
+                "runtime_connection_count": 1, "active_query_count": 1,
+                "open_transaction_count": 1, "pg_sleep_waiter_count": 1,
+                "lock_waiter_count": 0, "granted_lock_count": 3,
+                "waiting_lock_count": 0, "max_transaction_age_seconds": 2.4}
+            for phase, stamp in (("readiness", 2_500_000_000), ("sustained", 23_500_000_000))],
+        "database_activity_sample_failures": 0,
+        "phase_durations_seconds": {"readiness": 20.5, "sustained": 120.0}}
+    readiness_result = {"readiness_passed": True, "timed_out": False,
+        "classification": "bounded_live_progress", "timeout_seconds": 20.0,
+        "waited_seconds": 20.0, "sample_count": 2, "source_delta": 15,
+        "application_ack_delta": 15, "net_backlog_growth": 0,
+        "source_rate_per_second": 1.5, "application_ack_rate_per_second": 1.5,
+        "initial_live_inflight": 0, "final_live_inflight": 0, "peak_pending": 1,
+        "peak_live_pending": 1, "peak_oldest_live_pending_age_seconds": 1.0,
+        "max_oldest_live_pending_age_seconds": 5.0, "reason_codes": []}
+    readiness_queue = [queue_sample(1_000_000_000, 10, 10, 0, 0.0),
+        queue_sample(21_000_000_000, 25, 25, 0, 0.5)]
+    sustained_queue = [queue_sample(22_000_000_000, 30, 30, 0, 0.0),
+        queue_sample(142_000_000_000, 210, 210, 1, 1.0)]
+    readiness_health = [health_sample(1_000_000_000, 1001.0, 0, 0, 0.0),
+        health_sample(21_000_000_000, 1021.0, 1, 1, 2800.0)]
+    sustained_health = [health_sample(22_000_000_000, 1022.0, 1, 1, 2800.0),
+        health_sample(142_000_000_000, 1142.0, 2, 2, 3000.0)]
+    write_private_json(tmp_path / "remote-latency-window-private.json", {
+        "schema_version": 2, "queue_sample_failures": 0,
+        "queue_samples": sustained_queue,
+        "api_health_samples": sustained_health,
+        "api_transaction_timing_before": {"persistence_timing": {
+            "db_transaction_ms": {"count": 2, "p50": 2400.0, "p95": 2800.0, "max": 2800.0}}},
+        "api_transaction_timing_after": {"persistence_timing": {
+            "db_transaction_ms": {"count": 4, "p50": 2400.0, "p95": 3000.0, "max": 3000.0}}},
+        "healthy_workload_duration_seconds": 120.0,
+        "readiness": {
+            "capture_start_monotonic_ns": 1_000_000_000,
+            "capture_stop_monotonic_ns": 21_000_000_000,
+            "recovery_wait_seconds": 0.0, "result": readiness_result,
+            "recovery_capture": {"attempted": False, "wait_succeeded": None,
+                "wait_seconds": 0.0, "capture_start_monotonic_ns": None,
+                "capture_stop_monotonic_ns": None, "result": None},
+            "queue_sample_failures": 0, "queue_samples": readiness_queue,
+            "api_health_samples": readiness_health,
+            "api_transaction_timing_before": {"persistence_timing": {
+                "db_transaction_ms": {"count": 0, "p50": None, "p95": None, "max": None}}},
+            "api_transaction_timing_after": {"persistence_timing": {
+                "db_transaction_ms": {"count": 3, "p50": 2400.0, "p95": 2800.0, "max": 2800.0}}},
+            "stage_trace": {"records": consumer_traces["readiness"]},
+        },
+        "sustained_stage_trace": {"records": consumer_traces["sustained"]},
+    })
+    report = build_remote_latency_evidence(controller=controller, final_sequence_count=2,
+        transaction_rows=[
+            {"phase": "readiness", "requested_delay_ms": 2400, "observed_sleep_ms": 2400.5},
+            {"phase": "sustained", "requested_delay_ms": 2500, "observed_sleep_ms": 2501.5}],
+        active_duration_seconds=120.0, workdir=tmp_path, machine_ids=machine_ids,
+        cli_report={"status": "passed", "passed": True, "workload_started": True,
+            "machine_count": 3, "configured_sample_interval_seconds": 2,
+            "steady_workload_duration_seconds": 120.0,
+            "scenario_results": {}, "final_queue_measurements": {
+                key: 0 for key in ("pending", "live_pending", "history_pending", "in_flight",
+                    "blocked_pending", "failed", "error_queue", "retry_deferred")},
+            "connection_budget": {"role_limit": 4, "api_pool_size": 3,
+                "max_overflow": 0, "reserved_connections": 1,
+                "shared_api_mqtt_engine": True}})
+    assert report["clock_comparability"]["cross_process_clock_comparable"] is True
+    assert report["database_delay"]["committed_delayed_transaction_count"] == 1
+    assert report["initial_readiness"]["database_delay"]["committed_delayed_transaction_count"] == 1
+    assert report["initial_readiness"]["readiness_passed"] is True
+    assert report["initial_readiness"]["timeout_seconds"] == 20.0
+    assert report["initial_readiness_recovery_capture"]["attempted"] is False
+    assert report["poll_interval_seconds"] == 2.0 and report["machine_count"] == 3
+    assert report["api_health_sampling"]["sample_count"] == 2
+    assert report["api_health_sampling"]["fresh_sample_count"] == 2
+    assert report["api_health_sampling"]["coverage_seconds"] == 120.0
+    assert len(report["queue_during_latency_window"]["measurements"]) == 2
+    assert report["queue_during_latency_window"]["measurements"][1]["counts"]["live_pending"] == 1
+    assert report["api_health_samples"][0]["persistence_timing"] == {
+        "db_transaction_ms": {"count": 2, "p50": 2400.0, "p95": 2800.0, "max": 2800.0},
+        "pool_acquisition_ms": {"count": 2, "p50": 4.0, "p95": 10.0, "max": 10.0}}
+    assert report["api_health_sampling"]["worker_utilization"]["active_workers"]["max"] == 2.0
+    assert report["database_activity_during_latency_window"]["metrics"]["pg_sleep_waiter_count"]["max"] == 1.0
+    assert report["per_id_gateway_stage_trace"]["all_three_machines_observed"] is True
+    assert report["per_id_gateway_stage_trace"]["all_three_machines_completed"] is True
+    assert report["per_id_gateway_stage_trace"]["all_three_machines_ordered"] is True
+    assert report["per_id_gateway_stage_trace"]["all_three_machines_fully_correlated"] is True
+    assert report["per_id_gateway_stage_trace"]["source_ids_truncated"] is False
+    assert report["per_id_gateway_stage_trace"]["truncated_event_message_count"] == 0
+    assert report["per_id_gateway_stage_trace"]["selected_source_ids"] == 3
+    assert report["per_id_gateway_stage_trace"]["source_manifest_id_match_count"] == 3
+    assert report["per_id_gateway_stage_trace"]["complete_required_stage_count"] == 3
+    assert report["per_id_gateway_stage_trace"]["ordered_required_stage_count"] == 3
+    assert report["per_id_gateway_stage_trace"]["complete_required_stages_by_machine_slot"] == {
+        "1": 1, "2": 1, "3": 1}
+    assert report["per_id_gateway_stage_trace"]["intervals_ms"][
+        "durable_enqueue_to_publish_ms"]["p50"] == 20.0
+    assert report["per_id_gateway_stage_trace"]["intervals_ms"][
+        "consumer_commit_to_application_ack_ms"]["p50"] == 5.0
+    encoded = json.dumps(report, sort_keys=True)
+    assert all(message_id not in encoded for message_id in message_ids)
+    assert "message_id_sha256" in encoded
 
 
 def _map_original_trace_samples(trace):
@@ -951,9 +1293,103 @@ def test_runner_samples_initial_delay_after_readiness_without_weakening_the_fixe
     readiness = run_body.index("_capture_initial_delivery_readiness(")
     fault_plan = run_body.index("_write_fault_plan(control_dir, {", readiness)
     delay_samples = run_body.index("_capture_initial_drain_delay_samples(", fault_plan)
+    recovery_fail_closed = run_body.index("_remote_latency_readiness_recovery_failed(", readiness)
+    history_seed = run_body.index('stage = "historical_seed"', readiness)
     assert readiness < fault_plan < delay_samples
+    assert recovery_fail_closed < history_seed
+    assert "and not remote_latency_enabled" not in run_body[readiness:history_seed]
+    delay_gate = run_body.index('raise RuntimeError("mqtt_initial_drain_delay_not_observed")', delay_samples)
+    delay_gate_start = run_body.rindex("if (delay_probe_enabled", delay_samples, delay_gate)
+    delay_gate_source = run_body[delay_gate_start:delay_gate]
+    assert "if (delay_probe_enabled" in delay_gate_source
+    assert "remote_latency_enabled" not in delay_gate_source
     assert INITIAL_READINESS_TIMEOUT_SECONDS == 20.0
     assert _initial_readiness_bounds()["max_oldest_live_pending_age_seconds"] == 5.0
+
+
+def test_remote_latency_recovery_wait_requires_a_valid_live_queue_age_or_empty_queue():
+    assert _remote_latency_queue_recovered({
+        "live_pending": 1, "oldest_live_pending_age_seconds": 4.999}) is True
+    assert _remote_latency_queue_recovered({
+        "live_pending": 1, "oldest_live_pending_age_seconds": 5.0}) is False
+    assert _remote_latency_queue_recovered({
+        "live_pending": 1, "oldest_live_pending_age_seconds": None}) is False
+    empty_queue = {"pending": 0, "live_pending": 0, "history_pending": 0,
+        "in_flight": 0, "blocked_pending": 0, "failed": 0,
+        "error_queue": 0, "retry_deferred": 0,
+        "oldest_live_pending_age_seconds": None}
+    assert _remote_latency_queue_recovered(empty_queue) is True
+    assert _remote_latency_queue_recovered({**empty_queue, "failed": 1}) is False
+    assert _remote_latency_queue_recovered({
+        "oldest_live_pending_age_seconds": None}) is False
+    assert _remote_latency_queue_recovered({
+        "live_pending": True, "oldest_live_pending_age_seconds": 0.0}) is False
+    assert _remote_latency_queue_recovered(None) is False
+
+
+def test_remote_latency_readiness_recovery_records_capture_and_fails_closed():
+    recovery_passed = {"readiness_passed": True, "timed_out": False,
+        "waited_seconds": 20.0, "sample_count": 41}
+    calls = []
+
+    def capture_passed():
+        calls.append("capture")
+        return recovery_passed
+
+    recovered = _capture_remote_latency_readiness_recovery(
+        {"readiness_passed": False}, capture_readiness_window=capture_passed,
+        recovered_from_remote_latency=lambda: calls.append("recovered") or True,
+        recovery_timeout_seconds=1)
+    assert recovered["attempted"] is True
+    assert recovered["wait_succeeded"] is True
+    assert recovered["result"] is recovery_passed
+    assert calls == ["recovered", "capture"]
+    assert recovered["capture_start_monotonic_ns"] <= recovered["capture_stop_monotonic_ns"]
+    assert _remote_latency_readiness_recovery_failed(recovered) is False
+
+    calls.clear()
+    timed_out_wait = _capture_remote_latency_readiness_recovery(
+        {"readiness_passed": False}, capture_readiness_window=capture_passed,
+        recovered_from_remote_latency=lambda: calls.append("not-recovered") or False,
+        recovery_timeout_seconds=0)
+    # Capture is still retained after the bounded recovery wait expires, but the gate fails.
+    assert timed_out_wait["wait_succeeded"] is False
+    assert timed_out_wait["result"] is recovery_passed
+    assert calls == ["not-recovered", "capture"]
+    assert _remote_latency_readiness_recovery_failed(timed_out_wait) is True
+
+    failed_capture = _capture_remote_latency_readiness_recovery(
+        {"readiness_passed": False},
+        capture_readiness_window=lambda: {"readiness_passed": False, "timed_out": True},
+        recovered_from_remote_latency=lambda: True, recovery_timeout_seconds=1)
+    assert failed_capture["wait_succeeded"] is True
+    assert _remote_latency_readiness_recovery_failed(failed_capture) is True
+    not_needed = _capture_remote_latency_readiness_recovery(
+        {"readiness_passed": True},
+        capture_readiness_window=lambda: pytest.fail("unexpected recovery capture"),
+        recovered_from_remote_latency=lambda: pytest.fail("unexpected recovery wait"))
+    assert not_needed["attempted"] is False
+    assert _remote_latency_readiness_recovery_failed(not_needed) is False
+
+
+def test_remote_latency_readiness_recovery_summary_is_sanitized():
+    from cloud_integration_report import sanitize_gateway_mqtt
+
+    clean = sanitize_gateway_mqtt({"remote_latency_readiness_recovery": {
+        "attempted": True, "wait_succeeded": False, "wait_seconds": 45.0,
+        "capture_start_monotonic_ns": 123, "private_id": "must-not-survive",
+        "result": {"readiness_passed": False, "timed_out": True,
+            "classification": "diagnostics_unavailable_or_stale", "waited_seconds": 20.0,
+            "sample_count": 41, "peak_oldest_live_pending_age_seconds": 5.488,
+            "samples": [{"private_id": "must-not-survive"}]}}}, requested=True)
+    recovery = clean["remote_latency_readiness_recovery"]
+    assert recovery == {
+        "attempted": True, "wait_succeeded": False, "wait_seconds": 45.0,
+        "capture_passed": False, "capture_timed_out": True,
+        "capture_classification": "diagnostics_unavailable_or_stale",
+        "capture_waited_seconds": 20.0, "capture_sample_count": 41,
+        "capture_peak_oldest_live_pending_age_seconds": 5.488}
+    assert "private_id" not in json.dumps(clean)
 
 
 def test_sustained_delay_probe_requires_matching_bounded_event_cohorts_and_reports_aggregate_time(tmp_path):
@@ -1593,6 +2029,8 @@ def test_actual_phase252_gateway_config_and_source_keep_database_access_local(tm
     assert not _gateway_database_isolation_proven(config_path, {"PGPASSWORD": "inherited-secret"})
     assert not any(key in config for key in _GATEWAY_DATABASE_ENV_KEYS)
     assert {"MQTT_TLS_CERT", "MQTT_TLS_KEY"}.issubset(_GATEWAY_ENV_KEYS_TO_STRIP)
+    assert {"ERPSON_PHASE252_REMOTE_TXN_LATENCY_TEST",
+            "ERPSON_PHASE252_REMOTE_LATENCY_CONTROL_DIR"}.issubset(_GATEWAY_ENV_KEYS_TO_STRIP)
 
     forbidden_clients = {"sqlalchemy", "psycopg", "psycopg2", "asyncpg", "supabase"}
     imported = set()
