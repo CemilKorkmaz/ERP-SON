@@ -180,6 +180,20 @@ class MqttIngestionConsumer:
             "event_limit_per_message": SYNTHETIC_ACK_STAGE_EVENTS_PER_ID,
             "captured_message_count": len(records), "records": records}
 
+    def reset_synthetic_ack_stage_trace(self) -> dict[str, Any]:
+        """Clear only the bounded synthetic trace before a separately measured test window."""
+        with self._metrics_lock:
+            cleared_message_count = len(self._synthetic_ack_stage_trace)
+            cleared_event_count = sum(len(events)
+                for events in self._synthetic_ack_stage_trace.values())
+            self._synthetic_ack_stage_trace.clear()
+            self._synthetic_ack_stage_trace_order.clear()
+        return {"enabled": self._synthetic_ack_stage_trace_enabled,
+            "message_limit": SYNTHETIC_ACK_STAGE_TRACE_LIMIT,
+            "event_limit_per_message": SYNTHETIC_ACK_STAGE_EVENTS_PER_ID,
+            "cleared_message_count": cleared_message_count,
+            "cleared_event_count": cleared_event_count}
+
     def _worker_batch_started(self) -> None:
         now = time.monotonic()
         with self._metrics_lock:

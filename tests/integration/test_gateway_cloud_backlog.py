@@ -162,6 +162,7 @@ def _run_phase252_cli_with_latency_controller(command, *, cwd: Path, env: dict[s
     paths = {key: control_dir / name for key, name in PHASE252_REMOTE_LATENCY_FILES.items()}
     controller = {"active": False, "active_phase": "idle", "update_count": 0,
         "clock_samples": [], "boundary_acks": {}, "phase_durations_seconds": {},
+        "phase_delay_ranges_ms": {},
         "database_activity_samples": [], "database_activity_sample_failures": 0}
 
     def set_enabled(enabled: bool, action: str, phase: str) -> dict:
@@ -169,13 +170,26 @@ def _run_phase252_cli_with_latency_controller(command, *, cwd: Path, env: dict[s
         sequence = f'"{schema}"."{PHASE252_REMOTE_LATENCY_COUNTER_SEQUENCE}"'
         local_before_unix = time.time()
         local_before_ns = time.monotonic_ns()
+        requested_delay_range = None
+        if enabled:
+            minimum_ms = PHASE252_REMOTE_LATENCY_MIN_MS
+            maximum_ms = (minimum_ms if phase == "readiness"
+                else PHASE252_REMOTE_LATENCY_MAX_MS)
+            requested_delay_range = {"minimum": minimum_ms, "maximum": maximum_ms}
         with admin_engine.begin() as connection:
             sequence_state = connection.exec_driver_sql(
                 f"SELECT is_called, last_value FROM {sequence}").one()
             sequence_count = int(sequence_state[1]) if sequence_state[0] else 0
-            updated = connection.execute(text(
-                f"UPDATE {table} SET enabled = :enabled, active_phase = :active_phase WHERE singleton = TRUE"),
-                {"enabled": enabled, "active_phase": phase if enabled else "idle"})
+            if requested_delay_range is None:
+                updated = connection.execute(text(
+                    f"UPDATE {table} SET enabled = FALSE, active_phase = 'idle' WHERE singleton = TRUE"))
+            else:
+                updated = connection.execute(text(f"""UPDATE {table}
+                    SET enabled = TRUE, active_phase = :active_phase,
+                        min_delay_ms = :minimum_ms, max_delay_ms = :maximum_ms
+                    WHERE singleton = TRUE"""),
+                    {"active_phase": phase, "minimum_ms": requested_delay_range["minimum"],
+                     "maximum_ms": requested_delay_range["maximum"]})
             if updated.rowcount != 1:
                 raise RuntimeError("phase252_latency_control_row_missing")
             database_unix = float(connection.exec_driver_sql(
@@ -185,6 +199,8 @@ def _run_phase252_cli_with_latency_controller(command, *, cwd: Path, env: dict[s
         controller["update_count"] += 1
         controller["active"] = enabled
         controller["active_phase"] = phase if enabled else "idle"
+        if requested_delay_range is not None:
+            controller["phase_delay_ranges_ms"][phase] = dict(requested_delay_range)
         stamp_ns = time.monotonic_ns()
         clock_sample = {"phase": action, "database_unix_seconds": database_unix,
             "local_before_unix_seconds": local_before_unix,
@@ -197,6 +213,8 @@ def _run_phase252_cli_with_latency_controller(command, *, cwd: Path, env: dict[s
             "enabled": enabled, "controller_monotonic_ns": stamp_ns,
             "controller_unix_seconds": time.time(), "sequence_count": sequence_count,
             "database_clock_sample": clock_sample}
+        if requested_delay_range is not None:
+            result["requested_delay_range_ms"] = dict(requested_delay_range)
         if enabled:
             result["sequence_count_before"] = sequence_count
             controller[f"{phase}_start_monotonic_ns"] = stamp_ns
@@ -2125,7 +2143,7 @@ def test_phase252_concurrent_multimachine_batches_keep_ordered_snapshots(real_ap
                 if previous_snapshots[machine_id] is None:
                     db.add(MachineLatestValue(tenant_id=ctx["tenant_id"], machine_id=machine_id,
                         factory_id=ctx["factory_id"], gateway_id=ctx["gateway_id"],
-                        timestamp=base_stamp - timedelta(minutes=1), message_id=f"baseline-{uuid4()}",
+                        timestamp=base_stamp - timedelta(minutes=1), message_id=str(uuid4()),
                         quality="GOOD", source="opcua", values_json={"temperature_actual": 700.0}))
         with ctx["admin_engine"].begin() as connection:
             connection.execute(text(f"""UPDATE {control_table}
@@ -2197,7 +2215,7 @@ def test_phase252_concurrent_multimachine_batches_keep_ordered_snapshots(real_ap
             ordered = sorted(float(value) for value in values)
             return {"count": len(ordered), "p50": round(ordered[int((len(ordered) - 1) * .5)], 3),
                 "p95": round(ordered[int((len(ordered) - 1) * .95)], 3), "max": round(ordered[-1], 3)}
-        print("PHASE252_MULTIMACHINE_POSTGRES " + json.dumps({
+        profile = {
             "transactions": len(new_rows), "requested_delay_ms": [row[1] for row in new_rows],
             "trigger_overlap_ms": round(trigger_overlap_ms, 3),
             "advisory_lock_wait_ms": timing_summary(advisory_waits),
@@ -2208,7 +2226,13 @@ def test_phase252_concurrent_multimachine_batches_keep_ordered_snapshots(real_ap
             "commit_ms": timing_summary([timings["commit_ms"] for timings in timing_sets]),
             "telemetry_rows": sum(telemetry_counts.values()),
             "receipt_rows": sum(receipt_counts.values()), "ordered_latest_snapshots": True,
-        }, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        }
+        encoded_profile = json.dumps(profile, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        print("PHASE252_MULTIMACHINE_POSTGRES " + encoded_profile)
+        if os.getenv("GITHUB_ACTIONS") == "true":
+            safe_profile = encoded_profile.replace("%", "%25").replace("\r", "%0D") \
+                .replace("\n", "%0A").replace(":", "%3A")
+            print("::notice title=Phase 2.5.2 multi-machine PostgreSQL::" + safe_profile)
     finally:
         try:
             with ctx["admin_engine"].begin() as connection:
@@ -4561,6 +4585,13 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
         transaction_timing = transaction_timing if isinstance(transaction_timing, dict) else {}
         if remote_latency_evidence.get("production_gateway_and_api") is not True:
             remote_latency_failures.append("production_gateway_and_api_workload_not_proven")
+        if remote_latency_evidence.get("configured_delay_profiles_ms") != {
+                "readiness": {"minimum": 1800, "maximum": 1800},
+                "sustained": {"minimum": 1800, "maximum": 3000}}:
+            remote_latency_failures.append("remote_latency_delay_profiles_not_proven")
+        trace_reset = remote_latency_evidence.get("synthetic_ack_trace_reset") or {}
+        if trace_reset.get("verified") is not True:
+            remote_latency_failures.append("remote_latency_sustained_stage_trace_reset_not_proven")
         if remote_latency_evidence.get("machine_count") != 3:
             remote_latency_failures.append("remote_latency_machine_count_not_three")
         if remote_latency_evidence.get("poll_interval_seconds") != 2:
@@ -4664,6 +4695,8 @@ def test_phase252_disposable_postgres_mqtt_acceptance(real_api_postgres, monkeyp
             "status": clean.get("status"), "passed": clean.get("passed"),
             "remote_latency_passed": not remote_latency_failures,
             "evidence_failed_conditions": remote_latency_failures,
+            "configured_delay_profiles_ms": remote_latency_evidence.get("configured_delay_profiles_ms"),
+            "synthetic_ack_trace_reset": trace_reset,
             "active_latency_window_seconds": remote_latency_evidence.get("active_latency_window_seconds"),
             "healthy_workload_window_seconds": remote_latency_evidence.get("healthy_workload_window_seconds"),
             "initial_readiness": remote_readiness,

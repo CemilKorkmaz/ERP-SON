@@ -184,8 +184,17 @@ def test_focused_workflow_keeps_cloud_mqtt_opt_in_and_adds_secret_free_disposabl
         assert step and "if: always()" in step["step"], step_name
     assert "advisory_lock_wait_timing_ms" in workflow
     assert "snapshot_lock_wait_timing_ms" in workflow
+    assert "synthetic_ack_trace_reset" in workflow
+    assert "consumer_stage_id_counts" in workflow
+    assert "::notice title=Phase 2.5.2 multi-machine PostgreSQL::" in (
+        ROOT / "tests/integration/test_gateway_cloud_backlog.py").read_text(encoding="utf-8")
     integration_source = (ROOT / "tests/integration/test_gateway_cloud_backlog.py").read_text(encoding="utf-8")
+    assert 'message_id=str(uuid4())' in integration_source
+    assert "phase_delay_ranges_ms" in integration_source
     assert "PHASE252_INITIAL_DRAIN_DELAY_TEST" in integration_source
+    runner_source = (ROOT / "scripts/phase252_gateway_mqtt_acceptance.py").read_text(encoding="utf-8")
+    assert "/health/mqtt-ingestion/synthetic-ack-trace/reset" in runner_source
+    assert "reset_synthetic_ack_stage_trace" in runner_source
     assert "tests/test_disposable_pg_preflight.py" in workflow
     assert "scripts/cloud_integration_report.py" in workflow
     assert "tests/integration/api_fixture_lifecycle.py" in workflow

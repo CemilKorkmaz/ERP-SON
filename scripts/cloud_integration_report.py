@@ -981,6 +981,8 @@ PHASE252_MQTT_FAILURE_CODES = frozenset({
     "api_runtime_role_session_measurement_unavailable",
     "api_runtime_session_monitor_already_started",
     "api_snapshot_evidence_invalid",
+    "api_synthetic_ack_trace_reset_invalid",
+    "api_synthetic_ack_trace_reset_unavailable",
     "cloud_connection_budget_profile_mismatch",
     "cloud_connection_budget_report_invalid",
     "cloud_connection_budget_report_missing",

@@ -516,6 +516,33 @@ def build_remote_latency_evidence(*, controller: dict[str, Any] | None,
         sidecar = {}
     readiness_sidecar = sidecar.get("readiness") if isinstance(sidecar, dict) else {}
     readiness_sidecar = readiness_sidecar if isinstance(readiness_sidecar, dict) else {}
+    raw_trace_reset = sidecar.get("sustained_stage_trace_reset") if isinstance(sidecar, dict) else None
+    raw_trace_reset = raw_trace_reset if isinstance(raw_trace_reset, dict) else {}
+
+    def bounded_count(value: Any, maximum: int) -> int | None:
+        return value if type(value) is int and 0 <= value <= maximum else None
+
+    trace_reset_message_count = bounded_count(raw_trace_reset.get("cleared_message_count"), 128)
+    trace_reset_event_count = bounded_count(raw_trace_reset.get("cleared_event_count"), 128 * 12)
+    trace_reset_summary = {
+        "attempted": raw_trace_reset.get("attempted") is True,
+        "enabled": raw_trace_reset.get("enabled") is True,
+        "message_limit": raw_trace_reset.get("message_limit")
+            if type(raw_trace_reset.get("message_limit")) is int
+                and raw_trace_reset["message_limit"] == 128 else None,
+        "event_limit_per_message": raw_trace_reset.get("event_limit_per_message")
+            if type(raw_trace_reset.get("event_limit_per_message")) is int
+                and raw_trace_reset["event_limit_per_message"] == 12 else None,
+        "cleared_message_count": trace_reset_message_count,
+        "cleared_event_count": trace_reset_event_count,
+    }
+    trace_reset_summary["verified"] = (
+        trace_reset_summary["attempted"] is True
+        and trace_reset_summary["enabled"] is True
+        and trace_reset_summary["message_limit"] == 128
+        and trace_reset_summary["event_limit_per_message"] == 12
+        and trace_reset_message_count is not None
+        and trace_reset_event_count is not None)
 
     start_ack = controller.get("start_ack")
     stop_ack = controller.get("stop_ack")
@@ -836,6 +863,17 @@ def build_remote_latency_evidence(*, controller: dict[str, Any] | None,
     sustained_db_activity = _database_activity_summary("sustained")
     readiness_delay = _phase_delay_summary("readiness", readiness_attempts)
     sustained_delay = _phase_delay_summary("sustained", sustained_attempts)
+    raw_delay_profiles = controller.get("phase_delay_ranges_ms")
+    safe_delay_profiles = {}
+    for phase in ("readiness", "sustained"):
+        raw_profile = raw_delay_profiles.get(phase) if isinstance(raw_delay_profiles, dict) else None
+        if not isinstance(raw_profile, dict):
+            continue
+        minimum = raw_profile.get("minimum")
+        maximum = raw_profile.get("maximum")
+        if (type(minimum) is int and type(maximum) is int
+                and REMOTE_LATENCY_MIN_MS <= minimum <= maximum <= REMOTE_LATENCY_MAX_MS):
+            safe_delay_profiles[phase] = {"minimum": minimum, "maximum": maximum}
 
     handshakes, handshake_valid, controller_offsets = _handshake_summary(controller)
     db_clock_samples = []
@@ -1054,6 +1092,8 @@ def build_remote_latency_evidence(*, controller: dict[str, Any] | None,
         "postgres_trigger_scope": "disposable_test_schema_only",
         "requested_transaction_delay_range_ms": {"minimum": REMOTE_LATENCY_MIN_MS,
             "maximum": REMOTE_LATENCY_MAX_MS},
+        "configured_delay_profiles_ms": safe_delay_profiles,
+        "synthetic_ack_trace_reset": trace_reset_summary,
         "poll_interval_seconds": poll_interval,
         "machine_count": machine_count,
         "initial_readiness": readiness_public,

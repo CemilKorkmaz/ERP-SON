@@ -408,6 +408,53 @@ def test_synthetic_ack_stage_trace_join_hashes_ids_and_keeps_publish_semantics_b
     assert message_id not in encoded and "MUST_NOT_LEAK" not in encoded
 
 
+def test_api_client_resets_only_a_valid_bounded_synthetic_trace_window():
+    from phase252_gateway_mqtt_acceptance import _ApiClient
+
+    class _Response:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self.payload = payload
+
+        def json(self):
+            return self.payload
+
+    class _HttpClient:
+        def __init__(self, responses):
+            self.responses = list(responses)
+            self.calls = []
+
+        def post(self, url, headers):
+            self.calls.append((url, headers))
+            return self.responses.pop(0)
+
+    api_client = _ApiClient.__new__(_ApiClient)
+    api_client.base_url = "http://127.0.0.1:8100"
+    api_client.headers = {"X-ERPSON-MQTT-Test-Token": "private-test-token"}
+    api_client.client = _HttpClient([
+        _Response(200, {"enabled": True, "message_limit": 128,
+            "event_limit_per_message": 12, "cleared_message_count": 4,
+            "cleared_event_count": 12, "message_id": "MUST_NOT_LEAK"}),
+        _Response(200, {"enabled": True, "message_limit": 128,
+            "event_limit_per_message": 12, "cleared_message_count": 129,
+            "cleared_event_count": 12}),
+        _Response(404, {}),
+    ])
+
+    reset = api_client.reset_synthetic_ack_stage_trace()
+    assert reset == {"attempted": True, "enabled": True, "message_limit": 128,
+        "event_limit_per_message": 12, "cleared_message_count": 4,
+        "cleared_event_count": 12}
+    assert "MUST_NOT_LEAK" not in json.dumps(reset)
+    assert api_client.client.calls[0] == (
+        "http://127.0.0.1:8100/health/mqtt-ingestion/synthetic-ack-trace/reset",
+        {"X-ERPSON-MQTT-Test-Token": "private-test-token"})
+    with pytest.raises(RuntimeError, match="api_synthetic_ack_trace_reset_invalid"):
+        api_client.reset_synthetic_ack_stage_trace()
+    with pytest.raises(RuntimeError, match="api_synthetic_ack_trace_reset_unavailable"):
+        api_client.reset_synthetic_ack_stage_trace()
+
+
 def test_remote_latency_controller_handshake_proves_shared_monotonic_and_wall_clocks(tmp_path):
     import phase252_gateway_mqtt_acceptance as runner
 
@@ -654,7 +701,9 @@ def test_remote_latency_evidence_reports_stage_intervals_and_only_hashed_ids(tmp
                 "waiting_lock_count": 0, "max_transaction_age_seconds": 2.4}
             for phase, stamp in (("readiness", 2_500_000_000), ("sustained", 23_500_000_000))],
         "database_activity_sample_failures": 0,
-        "phase_durations_seconds": {"readiness": 20.5, "sustained": 120.0}}
+        "phase_durations_seconds": {"readiness": 20.5, "sustained": 120.0},
+        "phase_delay_ranges_ms": {"readiness": {"minimum": 1800, "maximum": 1800},
+            "sustained": {"minimum": 1800, "maximum": 3000}}}
     readiness_result = {"readiness_passed": True, "timed_out": False,
         "classification": "bounded_live_progress", "timeout_seconds": 20.0,
         "waited_seconds": 20.0, "sample_count": 2, "source_delta": 15,
@@ -680,6 +729,9 @@ def test_remote_latency_evidence_reports_stage_intervals_and_only_hashed_ids(tmp
         "api_transaction_timing_after": {"persistence_timing": {
             "db_transaction_ms": {"count": 4, "p50": 2400.0, "p95": 3000.0, "max": 3000.0}}},
         "healthy_workload_duration_seconds": 120.0,
+        "sustained_stage_trace_reset": {"attempted": True, "enabled": True,
+            "message_limit": 128, "event_limit_per_message": 12,
+            "cleared_message_count": 40, "cleared_event_count": 120},
         "readiness": {
             "capture_start_monotonic_ns": 1_000_000_000,
             "capture_stop_monotonic_ns": 21_000_000_000,
@@ -717,6 +769,13 @@ def test_remote_latency_evidence_reports_stage_intervals_and_only_hashed_ids(tmp
     assert report["initial_readiness"]["readiness_passed"] is True
     assert report["initial_readiness"]["timeout_seconds"] == 20.0
     assert report["initial_readiness_recovery_capture"]["attempted"] is False
+    assert report["configured_delay_profiles_ms"] == {
+        "readiness": {"minimum": 1800, "maximum": 1800},
+        "sustained": {"minimum": 1800, "maximum": 3000}}
+    assert report["synthetic_ack_trace_reset"] == {
+        "attempted": True, "enabled": True, "message_limit": 128,
+        "event_limit_per_message": 12, "cleared_message_count": 40,
+        "cleared_event_count": 120, "verified": True}
     assert report["poll_interval_seconds"] == 2.0 and report["machine_count"] == 3
     assert report["api_health_sampling"]["sample_count"] == 2
     assert report["api_health_sampling"]["fresh_sample_count"] == 2
@@ -1292,11 +1351,12 @@ def test_forged_ack_probe_returns_safe_publisher_failure_evidence(tmp_path):
     evidence = _wait_for_forged_ack_probe_evidence(tmp_path, fingerprint,
         timeout=0.1, interval=0.01)
 
-    assert evidence == {
+    assert {key: value for key, value in evidence.items() if key != "waited_seconds"} == {
         "status": "failed", "broker_puback_observed": False,
         "failure_reason": "publisher_exception",
-        "publisher_exception_class": "RuntimeError", "waited_seconds": 0.0,
+        "publisher_exception_class": "RuntimeError",
     }
+    assert 0 <= evidence["waited_seconds"] <= 0.1
     assert "private payload" not in json.dumps(evidence)
     assert fingerprint not in json.dumps(evidence)
 
@@ -1387,6 +1447,33 @@ def test_runner_samples_initial_delay_after_readiness_without_weakening_the_fixe
     assert "remote_latency_enabled" not in delay_gate_source
     assert INITIAL_READINESS_TIMEOUT_SECONDS == 20.0
     assert _initial_readiness_bounds()["max_oldest_live_pending_age_seconds"] == 5.0
+
+
+def test_remote_latency_uses_a_readiness_safe_delay_profile_and_resets_sustained_trace():
+    integration_source = (ROOT / "tests/integration/test_gateway_cloud_backlog.py").read_text(encoding="utf-8")
+    integration_tree = ast.parse(integration_source)
+    controller_node = next(node for node in ast.walk(integration_tree)
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_run_phase252_cli_with_latency_controller")
+    controller_body = ast.get_source_segment(integration_source, controller_node)
+    assert controller_body is not None
+    assert "maximum_ms = (minimum_ms if phase == \"readiness\"" in controller_body
+    assert "PHASE252_REMOTE_LATENCY_MAX_MS" in controller_body
+    assert '"phase_delay_ranges_ms": {}' in controller_body
+    assert '"requested_delay_range_ms"' in controller_body
+
+    runner_source = (ROOT / "scripts/phase252_gateway_mqtt_acceptance.py").read_text(encoding="utf-8")
+    runner_node = next(node for node in ast.walk(ast.parse(runner_source))
+        if isinstance(node, ast.FunctionDef) and node.name == "run")
+    run_body = ast.get_source_segment(runner_source, runner_node)
+    assert run_body is not None
+    steady_window = run_body.index('stage = "steady_workload_window"')
+    trace_reset = run_body.index("remote_latency_sustained_trace_reset = api_client.reset_synthetic_ack_stage_trace()",
+        steady_window)
+    sustained_enable = run_body.index('remote_latency_start_boundary = _request_remote_latency_boundary(',
+        steady_window)
+    assert trace_reset < sustained_enable
+    assert '"sustained_stage_trace_reset": remote_latency_sustained_trace_reset' in run_body
 
 
 def test_remote_latency_recovery_wait_requires_a_valid_live_queue_age_or_empty_queue():

@@ -1099,6 +1099,36 @@ class _ApiClient:
             "captured_message_count": safe_count(raw.get("captured_message_count"), 128),
             "records": records}
 
+    def reset_synthetic_ack_stage_trace(self) -> dict[str, Any]:
+        """Start a fresh, authenticated consumer trace window for the sustained latency phase."""
+        try:
+            response = self.client.post(
+                self.base_url + "/health/mqtt-ingestion/synthetic-ack-trace/reset",
+                headers=self.headers)
+        except Exception:
+            raise RuntimeError("api_synthetic_ack_trace_reset_unavailable") from None
+        if response.status_code != 200:
+            raise RuntimeError("api_synthetic_ack_trace_reset_unavailable")
+        try:
+            value = response.json()
+        except Exception:
+            raise RuntimeError("api_synthetic_ack_trace_reset_invalid") from None
+        if not isinstance(value, dict):
+            raise RuntimeError("api_synthetic_ack_trace_reset_invalid")
+        message_limit = value.get("message_limit")
+        event_limit = value.get("event_limit_per_message")
+        message_count = value.get("cleared_message_count")
+        event_count = value.get("cleared_event_count")
+        if (value.get("enabled") is not True
+                or type(message_limit) is not int or message_limit != 128
+                or type(event_limit) is not int or event_limit != 12
+                or type(message_count) is not int or not 0 <= message_count <= message_limit
+                or type(event_count) is not int or not 0 <= event_count <= message_limit * event_limit):
+            raise RuntimeError("api_synthetic_ack_trace_reset_invalid")
+        return {"attempted": True, "enabled": True,
+            "message_limit": message_limit, "event_limit_per_message": event_limit,
+            "cleared_message_count": message_count, "cleared_event_count": event_count}
+
     def wait_ready(self, timeout: float = 45.0,
                    process: subprocess.Popen | None = None) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
@@ -3792,6 +3822,7 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
     remote_latency_readiness_queue_sample_failures = 0
     remote_latency_start_boundary: dict[str, Any] | None = None
     remote_latency_stop_boundary: dict[str, Any] | None = None
+    remote_latency_sustained_trace_reset: dict[str, Any] | None = None
     remote_latency_api_timing_start: dict[str, Any] | None = None
     remote_latency_api_timing_end: dict[str, Any] | None = None
     remote_latency_health_samples: list[dict[str, Any]] = []
@@ -4290,6 +4321,9 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
         if remote_latency_enabled:
             if remote_latency_control_dir is None:
                 raise RuntimeError("mqtt_remote_latency_control_dir_invalid")
+            if api_client is None:
+                raise RuntimeError("api_synthetic_ack_trace_reset_unavailable")
+            remote_latency_sustained_trace_reset = api_client.reset_synthetic_ack_stage_trace()
             remote_latency_api_timing_start = _remote_latency_api_timing_sample(
                 api_client.latest_consumer_diagnostic())
             remote_latency_start_boundary = _request_remote_latency_boundary(
@@ -5040,6 +5074,7 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
                     "healthy_workload_duration_seconds": (
                         round(healthy_finished - healthy_started, 3)
                         if healthy_started > 0 and healthy_finished > 0 else None),
+                    "sustained_stage_trace_reset": remote_latency_sustained_trace_reset,
                     "start_boundary": remote_latency_start_boundary,
                     "stop_boundary": remote_latency_stop_boundary,
                     "queue_sample_failures": remote_latency_queue_sample_failures,

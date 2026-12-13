@@ -139,6 +139,35 @@ def test_consumer_synthetic_ack_stage_trace_is_hash_only_bounded_and_semanticall
     consumer.close()
 
 
+def test_consumer_synthetic_ack_trace_reset_is_bounded_and_starts_a_fresh_window(monkeypatch):
+    from backend.app.main import TelemetryIn
+    monkeypatch.setenv("ERPSON_MQTT_SYNTHETIC_ACK_TRACE_ENABLED", "1")
+    consumer, _client = make_consumer(lambda _payload: True, telemetry_model=TelemetryIn)
+    consumer._synthetic_ack_stage_trace_enabled = True
+    try:
+        send(consumer, make_payload())
+        consumer._queue.join()
+        before = consumer.diagnostic_snapshot()["synthetic_ack_stage_trace"]
+        assert before["captured_message_count"] == 1
+        assert len(before["records"][0]["events"]) == 3
+
+        reset = consumer.reset_synthetic_ack_stage_trace()
+        assert reset == {"enabled": True, "message_limit": 128,
+            "event_limit_per_message": 12, "cleared_message_count": 1,
+            "cleared_event_count": 3}
+        after = consumer.diagnostic_snapshot()["synthetic_ack_stage_trace"]
+        assert after["captured_message_count"] == 0
+        assert after["records"] == []
+
+        send(consumer, make_payload())
+        consumer._queue.join()
+        fresh = consumer.diagnostic_snapshot()["synthetic_ack_stage_trace"]
+        assert fresh["captured_message_count"] == 1
+        assert len(fresh["records"][0]["events"]) == 3
+    finally:
+        consumer.close()
+
+
 def test_consumer_acknowledges_idempotent_duplicate_but_not_failed_database_commit():
     from backend.app.main import TelemetryIn
     consumer, client = make_consumer(lambda _payload: False, telemetry_model=TelemetryIn)

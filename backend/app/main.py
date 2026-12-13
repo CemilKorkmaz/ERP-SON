@@ -963,6 +963,31 @@ def mqtt_ingestion_health(
             "persistence_timing_window_batches": diagnostics["persistence_timing_window_batches"]}
 
 
+@app.post("/health/mqtt-ingestion/synthetic-ack-trace/reset")
+def reset_mqtt_synthetic_ack_stage_trace(
+        x_erpson_mqtt_test_token: str | None = Header(default=None)) -> dict[str, Any]:
+    """Reset only the bounded trace window, behind the ephemeral cloud-test evidence gate."""
+    if APP_ENV != "cloud_test" or not _authorize_mqtt_test_evidence(x_erpson_mqtt_test_token):
+        raise HTTPException(404, "Not found")
+    consumer = mqtt_ingestion_consumer
+    if consumer is None:
+        raise HTTPException(503, "Synthetic trace unavailable")
+    reset = consumer.reset_synthetic_ack_stage_trace()
+    message_limit = reset.get("message_limit") if isinstance(reset, dict) else None
+    event_limit = reset.get("event_limit_per_message") if isinstance(reset, dict) else None
+    message_count = reset.get("cleared_message_count") if isinstance(reset, dict) else None
+    event_count = reset.get("cleared_event_count") if isinstance(reset, dict) else None
+    if (not isinstance(reset, dict) or reset.get("enabled") is not True
+            or type(message_limit) is not int or message_limit != 128
+            or type(event_limit) is not int or event_limit != 12
+            or type(message_count) is not int or not 0 <= message_count <= message_limit
+            or type(event_count) is not int or not 0 <= event_count <= message_limit * event_limit):
+        raise HTTPException(503, "Synthetic trace reset unavailable")
+    return {"enabled": True, "message_limit": message_limit,
+        "event_limit_per_message": event_limit,
+        "cleared_message_count": message_count, "cleared_event_count": event_count}
+
+
 class MqttEvidenceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     tenant_id: str = Field(min_length=1, max_length=100)

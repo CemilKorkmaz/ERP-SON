@@ -160,7 +160,8 @@ jobs:
           remote_summary = {key: remote.get(key) for key in (
               "active_latency_window_seconds", "healthy_workload_window_seconds",
               "at_least_120_seconds_active", "remote_latency_passed", "initial_readiness",
-              "initial_readiness_recovery_capture", "database_delay",
+              "initial_readiness_recovery_capture", "configured_delay_profiles_ms",
+              "synthetic_ack_trace_reset", "database_delay",
               "api_transaction_timing_after", "api_health_sampling", "queue_during_latency_window",
               "clock_comparability", "final_queue",
               "final_queue_zero", "acceptance_outcome", "evidence_failed_conditions")}
@@ -193,6 +194,8 @@ jobs:
           remote_notice = {
               "evidence_failed_conditions": remote.get("evidence_failed_conditions"),
               "remote_latency_passed": remote.get("remote_latency_passed"),
+              "configured_delay_profiles_ms": remote.get("configured_delay_profiles_ms"),
+              "synthetic_ack_trace_reset": remote.get("synthetic_ack_trace_reset"),
               "active_latency_window_seconds": remote.get("active_latency_window_seconds"),
               "healthy_workload_window_seconds": remote.get("healthy_workload_window_seconds"),
               "at_least_120_seconds_active": remote.get("at_least_120_seconds_active"),
@@ -210,7 +213,8 @@ jobs:
                   "available", "selected_source_ids", "source_ids_truncated",
                   "truncated_event_message_count", "all_three_machines_observed",
                   "all_three_machines_completed", "all_three_machines_ordered",
-                  "all_three_machines_fully_correlated", "fully_correlated_ordered_stage_count")),
+                  "all_three_machines_fully_correlated", "fully_correlated_ordered_stage_count",
+                  "consumer_stage_id_counts")),
               "initial_readiness_recovery_capture": select_fields(remote_recovery, (
                   "attempted", "wait_succeeded", "wait_seconds", "capture_seconds",
                   "capture_passed", "capture_timed_out", "capture_classification",
@@ -238,7 +242,7 @@ jobs:
                   "all_three_machines_observed", "all_three_machines_completed",
                   "all_three_machines_ordered", "all_three_machines_fully_correlated",
                   "fully_correlated_ordered_stage_count", "complete_required_stage_count",
-                  "ordered_required_stage_count")),
+                  "ordered_required_stage_count", "consumer_stage_id_counts")),
               "cross_process_clock_comparable": remote_clock.get("cross_process_clock_comparable"),
               "final_queue_zero": remote.get("final_queue_zero"),
               "acceptance_outcome": select_fields(remote.get("acceptance_outcome"), ("status", "passed")),
