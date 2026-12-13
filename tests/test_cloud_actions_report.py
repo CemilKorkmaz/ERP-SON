@@ -397,7 +397,11 @@ def test_phase252_mqtt_cloud_report_sanitizes_runtime_pool_evidence_and_raw_ids(
                     "seconds_since_last_batch_started": .1,
                     "seconds_since_last_batch_completed": .2,
                     "persistence_timing": {"db_transaction_ms": {"count": 7,
-                        "total": 14, "p50": 2, "p95": 3, "max": 4}},
+                        "total": 14, "p50": 2, "p95": 3, "max": 4},
+                        "advisory_lock_wait_ms": {"count": 7, "total": 7,
+                            "p50": 0.5, "p95": 1.0, "max": 1.0},
+                        "snapshot_lock_wait_ms": {"count": 7, "total": 2.1,
+                            "p50": 0.2, "p95": 0.4, "max": 0.4}},
                     "persistence_timing_window_batches": 7,
                     "password": "REPORT_SECRET"},
                 "source_rate_per_second": 1, "application_ack_rate_per_second": 0}],
@@ -520,6 +524,10 @@ def test_phase252_mqtt_cloud_report_sanitizes_runtime_pool_evidence_and_raw_ids(
     assert drain["samples"][0]["consumer"]["metrics"]["persist_batch_count"] == 7
     assert drain["samples"][0]["consumer"]["persistence_timing"][
         "db_transaction_ms"]["p95"] == 3
+    assert drain["samples"][0]["consumer"]["persistence_timing"][
+        "advisory_lock_wait_ms"]["p95"] == 1
+    assert drain["samples"][0]["consumer"]["persistence_timing"][
+        "snapshot_lock_wait_ms"]["max"] == 0.4
     assert drain["samples"][0]["sampled_unix_seconds"] == 1760000000.5
     assert drain["queue_at_timeout"]["oldest_pending_age_seconds"] is None
     assert drain["classification"]["observed_classifications"] == [

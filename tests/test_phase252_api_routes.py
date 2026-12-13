@@ -35,13 +35,18 @@ def _evidence_payload(message_ids: list[str], **overrides) -> dict:
 
 def test_mqtt_health_route_is_cloud_test_only_and_reports_bounded_consumer(monkeypatch):
     client = TestClient(main.app)
+    reset_path = "/health/mqtt-ingestion/synthetic-ack-trace/reset"
     assert client.get("/health/mqtt-ingestion").status_code == 404
+    assert client.post(reset_path).status_code == 404
 
     token = "phase252-health-route-token-that-is-long-enough"
     monkeypatch.setenv("ERPSON_MQTT_TEST_EVIDENCE_TOKEN", token)
     monkeypatch.setattr(main, "APP_ENV", "cloud_test")
     assert client.get("/health/mqtt-ingestion").status_code == 404
     assert client.get("/health/mqtt-ingestion",
+        headers={"X-ERPSON-MQTT-Test-Token": "wrong-token"}).status_code == 404
+    assert client.post(reset_path).status_code == 404
+    assert client.post(reset_path,
         headers={"X-ERPSON-MQTT-Test-Token": "wrong-token"}).status_code == 404
     monkeypatch.setattr(main, "_current_runtime_role_session_count", lambda connection=None: 2)
     work_queue = queue.Queue()
@@ -74,6 +79,9 @@ def test_mqtt_health_route_is_cloud_test_only_and_reports_bounded_consumer(monke
                 "total": None, "p50": None, "p95": None, "max": None}},
             "persistence_timing_window_batches": 0,
         },
+        reset_synthetic_ack_stage_trace=lambda: {"enabled": True,
+            "message_limit": 128, "event_limit_per_message": 12,
+            "cleared_message_count": 1, "cleared_event_count": 3},
     )
     consumer.connected.set()
     monkeypatch.setattr(main, "mqtt_ingestion_consumer", consumer)
@@ -102,6 +110,18 @@ def test_mqtt_health_route_is_cloud_test_only_and_reports_bounded_consumer(monke
     assert evidence["worker_activity"]["active_workers"] == 0
     assert evidence["persistence_timing"]["batch_wall_ms"]["p50"] is None
     assert evidence["persistence_timing_window_batches"] == 0
+
+    reset_response = client.post(reset_path,
+        headers={"X-ERPSON-MQTT-Test-Token": token})
+    assert reset_response.status_code == 200
+    assert reset_response.json() == {"enabled": True, "message_limit": 128,
+        "event_limit_per_message": 12, "cleared_message_count": 1,
+        "cleared_event_count": 3}
+    consumer.reset_synthetic_ack_stage_trace = lambda: {"enabled": False,
+        "message_limit": 128, "event_limit_per_message": 12,
+        "cleared_message_count": 0, "cleared_event_count": 0}
+    assert client.post(reset_path,
+        headers={"X-ERPSON-MQTT-Test-Token": token}).status_code == 503
 
 
 def test_mqtt_evidence_route_gates_access_and_returns_scoped_hash_only_evidence(monkeypatch):

@@ -133,6 +133,13 @@ def test_focused_workflow_keeps_cloud_mqtt_opt_in_and_adds_secret_free_disposabl
     assert "tests/test_mqtt_worker.py" in workflow
     assert "PHASE252_INITIAL_DRAIN_DELAY_TEST: '1'" in workflow
     assert "ERPSON_PHASE252_SUSTAINED_DELAY_TEST: '1'" in workflow
+    assert "ERPSON_PHASE252_REMOTE_TXN_LATENCY_TEST: '1'" in workflow
+    assert "phase252-remote-transaction-latency.json" in workflow
+    assert "remote_latency_workload_did_not_produce_evidence" in workflow
+    assert "Remote transaction latency evidence missing" in workflow
+    assert '"initial_readiness_recovery_capture"' in workflow
+    assert "exit 1" in workflow
+    assert '"remote_latency_passed"' in workflow
     assert "test_phase252_sustained_mqtt_persistence_delay_exposes_backlog_and_preserves_commit_ack_order" in workflow
     delay_step = re.search(
         r"(?ms)^      - name: Verify sustained MQTT persistence delay over TLS and disposable PostgreSQL\n(?P<step>.*?)(?=^      - name:|\Z)",
@@ -144,6 +151,8 @@ def test_focused_workflow_keeps_cloud_mqtt_opt_in_and_adds_secret_free_disposabl
     assert 'emit_notice("Phase 2.5.2 sanitized outcome"' in workflow
     assert 'emit_notice("Phase 2.5.2 sanitized delivery metrics"' in workflow
     assert 'emit_notice("Phase 2.5.2 sanitized persistence delay"' in workflow
+    assert 'emit_notice("Phase 2.5.2 sanitized remote transaction latency"' in workflow
+    assert '"api_health_sampling"' in workflow
     assert '"forged_ack_probe": report.get("forged_ack_probe_diagnostic")' in workflow
     assert '"precommit_probe": report.get("precommit_probe_diagnostic")' in workflow
     assert "source_ack_measurements" in workflow
@@ -166,8 +175,26 @@ def test_focused_workflow_keeps_cloud_mqtt_opt_in_and_adds_secret_free_disposabl
     assert "ERPSON_CLOUD_RUNTIME_DATABASE_URL" not in workflow
     assert "ERPSON_CLOUD_CLEANUP_DATABASE_URL" not in workflow
     assert "tests/test_phase252_api_routes.py" in workflow
+    for step_name in (
+            "Verify same-machine persistence overlaps the disposable insert delay safely",
+            "Verify concurrent multi-machine batches preserve ordered PostgreSQL snapshots",
+            "Run the protected MQTT CLI contract with real Gateway, OPC UA, TLS MQTT, SQLite, FastAPI, and disposable PostgreSQL"):
+        step = re.search(r"(?ms)^      - name: " + re.escape(step_name)
+            + r"\n(?P<step>.*?)(?=^      - name:|\Z)", workflow)
+        assert step and "if: always()" in step["step"], step_name
+    assert "advisory_lock_wait_timing_ms" in workflow
+    assert "snapshot_lock_wait_timing_ms" in workflow
+    assert "synthetic_ack_trace_reset" in workflow
+    assert "consumer_stage_id_counts" in workflow
+    assert "::notice title=Phase 2.5.2 multi-machine PostgreSQL::" in (
+        ROOT / "tests/integration/test_gateway_cloud_backlog.py").read_text(encoding="utf-8")
     integration_source = (ROOT / "tests/integration/test_gateway_cloud_backlog.py").read_text(encoding="utf-8")
+    assert 'message_id=str(uuid4())' in integration_source
+    assert "phase_delay_ranges_ms" in integration_source
     assert "PHASE252_INITIAL_DRAIN_DELAY_TEST" in integration_source
+    runner_source = (ROOT / "scripts/phase252_gateway_mqtt_acceptance.py").read_text(encoding="utf-8")
+    assert "/health/mqtt-ingestion/synthetic-ack-trace/reset" in runner_source
+    assert "reset_synthetic_ack_stage_trace" in runner_source
     assert "tests/test_disposable_pg_preflight.py" in workflow
     assert "scripts/cloud_integration_report.py" in workflow
     assert "tests/integration/api_fixture_lifecycle.py" in workflow

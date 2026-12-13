@@ -981,6 +981,8 @@ PHASE252_MQTT_FAILURE_CODES = frozenset({
     "api_runtime_role_session_measurement_unavailable",
     "api_runtime_session_monitor_already_started",
     "api_snapshot_evidence_invalid",
+    "api_synthetic_ack_trace_reset_invalid",
+    "api_synthetic_ack_trace_reset_unavailable",
     "cloud_connection_budget_profile_mismatch",
     "cloud_connection_budget_report_invalid",
     "cloud_connection_budget_report_missing",
@@ -1057,6 +1059,16 @@ PHASE252_MQTT_FAILURE_CODES = frozenset({
     "mqtt_runner_port_invalid",
     "mqtt_runner_requires_runner_local_broker",
     "mqtt_runner_tls_ca_missing_or_outside_runner_temp",
+    "mqtt_remote_latency_boundary_ack_invalid",
+    "mqtt_remote_latency_boundary_action_invalid",
+    "mqtt_remote_latency_boundary_reused",
+    "mqtt_remote_latency_boundary_timeout",
+    "mqtt_remote_latency_clock_comparability_failed",
+    "mqtt_remote_latency_control_dir_invalid",
+    "mqtt_remote_latency_control_files_preexist",
+    "mqtt_remote_latency_database_clock_sample_invalid",
+    "mqtt_remote_latency_profile_invalid",
+    "mqtt_remote_latency_requires_disposable_postgres",
     "mqtt_same_sqlite_restart_evidence_mismatch",
     "mqtt_source_manifest_empty",
     "mqtt_valid_ack_database_commit_order_unverified",
@@ -1263,7 +1275,8 @@ def _sanitize_mqtt_consumer_diagnostic(value):
     timing_result = {}
     if isinstance(timing, dict):
         for metric_name in ("batch_wall_ms", "db_transaction_ms", "transaction_execution_ms",
-                            "commit_ms", "pool_acquisition_ms"):
+                            "commit_ms", "pool_acquisition_ms", "advisory_lock_wait_ms",
+                            "snapshot_lock_wait_ms"):
             item = timing.get(metric_name) if isinstance(timing.get(metric_name), dict) else {}
             timing_result[metric_name] = {"count": _mqtt_nonnegative_int(item.get("count")),
                 **{key: _mqtt_nonnegative_number(item.get(key)) for key in ("total", "p50", "p95", "max")}}
@@ -1705,6 +1718,35 @@ def _sanitize_mqtt_initial_delivery_readiness(value):
 
 
 
+def _sanitize_mqtt_remote_latency_readiness_recovery(value):
+    """Count-only summary of the bounded no-latency readiness recovery capture."""
+    if not isinstance(value, dict):
+        return None
+    result = value.get("result") if isinstance(value.get("result"), dict) else {}
+    classification = result.get("classification")
+    allowed_classes = {
+        "bounded_live_progress", "diagnostics_unavailable_or_stale", "sender_stalled",
+        "application_ack_stalled", "live_backlog_out_of_bounds",
+        "queue_has_failed_or_deferred_records", "insufficient_evidence",
+    }
+    return {
+        "attempted": value.get("attempted") if isinstance(value.get("attempted"), bool) else None,
+        "wait_succeeded": value.get("wait_succeeded")
+            if isinstance(value.get("wait_succeeded"), bool) else None,
+        "wait_seconds": _mqtt_nonnegative_number(value.get("wait_seconds")),
+        "capture_passed": result.get("readiness_passed")
+            if isinstance(result.get("readiness_passed"), bool) else None,
+        "capture_timed_out": result.get("timed_out")
+            if isinstance(result.get("timed_out"), bool) else None,
+        "capture_classification": classification if classification in allowed_classes
+            else "insufficient_evidence" if result else None,
+        "capture_waited_seconds": _mqtt_nonnegative_number(result.get("waited_seconds")),
+        "capture_sample_count": _mqtt_nonnegative_int(result.get("sample_count")),
+        "capture_peak_oldest_live_pending_age_seconds": _mqtt_nonnegative_number(
+            result.get("peak_oldest_live_pending_age_seconds")),
+    }
+
+
 def _sanitize_mqtt_phase_cohort_reconciliation(value):
     """Allowlist count-only cohort evidence; never export message IDs."""
     phases = ("historical_backlog", "mqtt_comparison", "broker_recovery", "http_comparison")
@@ -1915,6 +1957,8 @@ def sanitize_gateway_mqtt(raw, requested=False):
         raw.get("initial_queue_drain_evidence"))
     clean["initial_delivery_readiness"] = _sanitize_mqtt_initial_delivery_readiness(
         raw.get("initial_delivery_readiness"))
+    clean["remote_latency_readiness_recovery"] = _sanitize_mqtt_remote_latency_readiness_recovery(
+        raw.get("remote_latency_readiness_recovery"))
     clean["phase_cohort_reconciliation"] = _sanitize_mqtt_phase_cohort_reconciliation(
         raw.get("phase_cohort_reconciliation"))
     clean["failure_time_queue_measurements"] = _sanitize_mqtt_queue_diagnostic(

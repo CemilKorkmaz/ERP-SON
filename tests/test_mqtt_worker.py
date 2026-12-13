@@ -54,6 +54,26 @@ def send(consumer, body, *, topic=None, qos=1, retain=False):
     return envelope
 
 
+def test_consumer_persistence_timing_reports_transaction_lock_waits():
+    from backend.app.main import TelemetryIn
+
+    consumer, _client = make_consumer(lambda _payload: True,
+        telemetry_model=TelemetryIn, worker_count=1)
+    try:
+        consumer._record_persistence_timing({
+            "transaction_started": True, "commit_observed": True,
+            "db_transaction_ms": 2400.0, "transaction_execution_ms": 2398.0,
+            "commit_ms": 1.0, "pool_acquisition_ms": 0.5,
+            "advisory_lock_wait_ms": 120.0, "snapshot_lock_wait_ms": 8.0,
+        }, 2401.0, 3, True)
+        timing = consumer.diagnostic_snapshot()["persistence_timing"]
+        assert timing["advisory_lock_wait_ms"] == {
+            "count": 1, "total": 120.0, "p50": 120.0, "p95": 120.0, "max": 120.0}
+        assert timing["snapshot_lock_wait_ms"]["max"] == 8.0
+    finally:
+        consumer.close()
+
+
 def test_consumer_subscribes_only_to_explicitly_allowlisted_gateway_topics():
     from backend.app.main import TelemetryIn
     consumer, client = make_consumer(lambda _payload: True, telemetry_model=TelemetryIn)
@@ -117,6 +137,35 @@ def test_consumer_synthetic_ack_stage_trace_is_hash_only_bounded_and_semanticall
     consumer._queue.join()
     assert consumer.diagnostic_snapshot()["synthetic_ack_stage_trace"]["captured_message_count"] == 1
     consumer.close()
+
+
+def test_consumer_synthetic_ack_trace_reset_is_bounded_and_starts_a_fresh_window(monkeypatch):
+    from backend.app.main import TelemetryIn
+    monkeypatch.setenv("ERPSON_MQTT_SYNTHETIC_ACK_TRACE_ENABLED", "1")
+    consumer, _client = make_consumer(lambda _payload: True, telemetry_model=TelemetryIn)
+    consumer._synthetic_ack_stage_trace_enabled = True
+    try:
+        send(consumer, make_payload())
+        consumer._queue.join()
+        before = consumer.diagnostic_snapshot()["synthetic_ack_stage_trace"]
+        assert before["captured_message_count"] == 1
+        assert len(before["records"][0]["events"]) == 3
+
+        reset = consumer.reset_synthetic_ack_stage_trace()
+        assert reset == {"enabled": True, "message_limit": 128,
+            "event_limit_per_message": 12, "cleared_message_count": 1,
+            "cleared_event_count": 3}
+        after = consumer.diagnostic_snapshot()["synthetic_ack_stage_trace"]
+        assert after["captured_message_count"] == 0
+        assert after["records"] == []
+
+        send(consumer, make_payload())
+        consumer._queue.join()
+        fresh = consumer.diagnostic_snapshot()["synthetic_ack_stage_trace"]
+        assert fresh["captured_message_count"] == 1
+        assert len(fresh["records"][0]["events"]) == 3
+    finally:
+        consumer.close()
 
 
 def test_consumer_acknowledges_idempotent_duplicate_but_not_failed_database_commit():

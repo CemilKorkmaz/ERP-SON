@@ -21,6 +21,7 @@ on:
       - 'scripts/mqtt_acceptance.py'
       - 'scripts/prepare_cloud_ci_env.py'
       - 'tests/integration/test_gateway_cloud_backlog.py'
+      - 'tests/integration/phase252_remote_latency_evidence.py'
       - 'tests/integration/api_fixture_lifecycle.py'
       - 'tests/integration/mqtt_security_helpers.py'
       - 'tests/test_mqtt_acceptance.py'
@@ -102,7 +103,24 @@ jobs:
           tests/test_phase252_runner_contract.py
           tests/test_phase252_workflow_contract.py
           tests/test_cloud_ci_setup.py
+      - name: Verify same-machine persistence overlaps the disposable insert delay safely
+        if: always()
+        env:
+          ERPSON_PHASE252_REMOTE_TXN_LATENCY_TEST: '1'
+        run: >-
+          pytest -q -s --tb=short
+          tests/integration/test_gateway_cloud_backlog.py::test_phase252_same_machine_trigger_transactions_overlap_before_snapshot_lock
+      - name: Verify concurrent multi-machine batches preserve ordered PostgreSQL snapshots
+        if: always()
+        env:
+          ERPSON_PHASE252_REMOTE_TXN_LATENCY_TEST: '1'
+        run: >-
+          pytest -q -s --tb=short
+          tests/integration/test_gateway_cloud_backlog.py::test_phase252_concurrent_multimachine_batches_keep_ordered_snapshots
       - name: Run the protected MQTT CLI contract with real Gateway, OPC UA, TLS MQTT, SQLite, FastAPI, and disposable PostgreSQL
+        if: always()
+        env:
+          ERPSON_PHASE252_REMOTE_TXN_LATENCY_TEST: '1'
         shell: bash
         run: |
           set -euo pipefail
@@ -122,15 +140,113 @@ jobs:
         shell: bash
         run: |
           python - "$RUNNER_TEMP/phase252-gateway-mqtt/phase252-mqtt-postgres-report.json" \
-            "$RUNNER_TEMP/phase252-sustained-delay.json" "$GITHUB_STEP_SUMMARY" <<'PY'
+            "$RUNNER_TEMP/phase252-sustained-delay.json" \
+            "$RUNNER_TEMP/phase252-gateway-mqtt/phase252-remote-transaction-latency.json" \
+            "$GITHUB_STEP_SUMMARY" <<'PY'
           import json, sys
           from pathlib import Path
-          report_path, delay_path, summary_path = map(Path, sys.argv[1:])
+          report_path, delay_path, remote_path, summary_path = map(Path, sys.argv[1:])
           report = json.loads(report_path.read_text()) if report_path.is_file() else {}
           readiness = report.get("initial_delivery_readiness")
           readiness = readiness if isinstance(readiness, dict) else {}
           queue = report.get("queue_after_graceful_shutdown")
           delay = json.loads(delay_path.read_text()) if delay_path.is_file() else {}
+          remote = json.loads(remote_path.read_text()) if remote_path.is_file() else {}
+          remote_stages = remote.get("per_id_gateway_stage_trace")
+          remote_stages = remote_stages if isinstance(remote_stages, dict) else {}
+          remote_queue = remote.get("queue_during_latency_window")
+          remote_queue = remote_queue if isinstance(remote_queue, dict) else {}
+          remote_queue = {key: value for key, value in remote_queue.items() if key != "measurements"}
+          remote_summary = {key: remote.get(key) for key in (
+              "active_latency_window_seconds", "healthy_workload_window_seconds",
+              "at_least_120_seconds_active", "remote_latency_passed", "initial_readiness",
+              "initial_readiness_recovery_capture", "configured_delay_profiles_ms",
+              "synthetic_ack_trace_reset", "database_delay",
+              "api_transaction_timing_after", "api_health_sampling", "queue_during_latency_window",
+              "clock_comparability", "final_queue",
+              "final_queue_zero", "acceptance_outcome", "evidence_failed_conditions")}
+          remote_summary["queue_during_latency_window"] = remote_queue
+          remote_summary["per_id_gateway_stage_trace"] = {
+              key: value for key, value in remote_stages.items() if key != "records"}
+          def select_fields(value, keys):
+              value = value if isinstance(value, dict) else {}
+              return {key: value.get(key) for key in keys}
+          def compact_delay(value):
+              value = value if isinstance(value, dict) else {}
+              return {
+                  "trigger_invocation_count": value.get("trigger_invocation_count"),
+                  "committed_delayed_transaction_count": value.get("committed_delayed_transaction_count"),
+                  "requested_values_within_1800_3000_ms": value.get("requested_values_within_1800_3000_ms"),
+                  "requested_ms": select_fields(value.get("requested_ms"), ("count", "min", "max")),
+                  "observed_sleep_ms": select_fields(value.get("observed_sleep_ms"), ("count", "min", "max")),
+              }
+          remote_readiness = remote.get("initial_readiness")
+          remote_readiness = remote_readiness if isinstance(remote_readiness, dict) else {}
+          remote_recovery = remote.get("initial_readiness_recovery_capture")
+          remote_recovery = remote_recovery if isinstance(remote_recovery, dict) else {}
+          remote_readiness_stages = remote.get("per_id_readiness_stage_trace")
+          remote_api_timing = remote.get("api_transaction_timing_after")
+          remote_api_timing = remote_api_timing if isinstance(remote_api_timing, dict) else {}
+          remote_persistence_timing = remote_api_timing.get("persistence_timing")
+          remote_persistence_timing = remote_persistence_timing if isinstance(remote_persistence_timing, dict) else {}
+          remote_clock = remote.get("clock_comparability")
+          remote_clock = remote_clock if isinstance(remote_clock, dict) else {}
+          remote_notice = {
+              "evidence_failed_conditions": remote.get("evidence_failed_conditions"),
+              "remote_latency_passed": remote.get("remote_latency_passed"),
+              "configured_delay_profiles_ms": remote.get("configured_delay_profiles_ms"),
+              "synthetic_ack_trace_reset": remote.get("synthetic_ack_trace_reset"),
+              "active_latency_window_seconds": remote.get("active_latency_window_seconds"),
+              "healthy_workload_window_seconds": remote.get("healthy_workload_window_seconds"),
+              "at_least_120_seconds_active": remote.get("at_least_120_seconds_active"),
+              "production_gateway_and_api": remote.get("production_gateway_and_api"),
+              "machine_count": remote.get("machine_count"),
+              "poll_interval_seconds": remote.get("poll_interval_seconds"),
+              "readiness_gate_passed_under_latency": remote.get("readiness_gate_passed_under_latency"),
+              "initial_readiness": select_fields(remote_readiness, (
+                  "readiness_passed", "timed_out", "classification", "timeout_seconds",
+                  "waited_seconds", "sample_count", "source_delta", "application_ack_delta",
+                  "peak_pending", "peak_oldest_live_pending_age_seconds",
+                  "max_oldest_live_pending_age_seconds", "reason_codes")),
+              "initial_readiness_database_delay": compact_delay(remote_readiness.get("database_delay")),
+              "initial_readiness_stage_trace": select_fields(remote_readiness_stages, (
+                  "available", "selected_source_ids", "source_ids_truncated",
+                  "truncated_event_message_count", "all_three_machines_observed",
+                  "all_three_machines_completed", "all_three_machines_ordered",
+                  "all_three_machines_fully_correlated", "fully_correlated_ordered_stage_count",
+                  "consumer_stage_id_counts")),
+              "initial_readiness_recovery_capture": select_fields(remote_recovery, (
+                  "attempted", "wait_succeeded", "wait_seconds", "capture_seconds",
+                  "capture_passed", "capture_timed_out", "capture_classification",
+                  "capture_waited_seconds", "capture_sample_count",
+                  "capture_peak_oldest_live_pending_age_seconds")),
+              "database_delay": compact_delay(remote.get("database_delay")),
+              "api_health_sampling": select_fields(remote.get("api_health_sampling"), (
+                  "sample_count", "available_sample_count", "fresh_sample_count",
+                  "api_process_alive_sample_count", "gateway_process_alive_sample_count",
+                  "transaction_timing_sample_count", "coverage_seconds")),
+              "db_transaction_timing_ms": select_fields(remote_persistence_timing.get("db_transaction_ms"), (
+                  "count", "max", "p50", "p95")),
+              "advisory_lock_wait_timing_ms": select_fields(remote_persistence_timing.get("advisory_lock_wait_ms"), (
+                  "count", "max", "p50", "p95")),
+              "snapshot_lock_wait_timing_ms": select_fields(remote_persistence_timing.get("snapshot_lock_wait_ms"), (
+                  "count", "max", "p50", "p95")),
+              "queue_during_latency_window": select_fields(remote_queue, (
+                  "sample_count", "sample_failures", "coverage_seconds", "source_delta",
+                  "application_ack_delta", "source_throughput_per_second",
+                  "application_ack_throughput_per_second")),
+              "per_id_gateway_stage_trace": select_fields(remote_stages, (
+                  "available", "selected_source_ids", "source_ids_truncated",
+                  "truncated_event_message_count", "source_manifest_read_succeeded",
+                  "source_manifest_id_match_count", "source_manifest_missing_id_count",
+                  "all_three_machines_observed", "all_three_machines_completed",
+                  "all_three_machines_ordered", "all_three_machines_fully_correlated",
+                  "fully_correlated_ordered_stage_count", "complete_required_stage_count",
+                  "ordered_required_stage_count", "consumer_stage_id_counts")),
+              "cross_process_clock_comparable": remote_clock.get("cross_process_clock_comparable"),
+              "final_queue_zero": remote.get("final_queue_zero"),
+              "acceptance_outcome": select_fields(remote.get("acceptance_outcome"), ("status", "passed")),
+          }
           safe = {
               "tested_commit": report.get("tested_commit"),
               "status": report.get("status"),
@@ -153,6 +269,7 @@ jobs:
               "final_queue_after_graceful_shutdown": queue,
               "phase_cohort_reconciliation": report.get("phase_cohort_reconciliation"),
               "sustained_delay": delay,
+              "remote_transaction_latency": remote_summary,
           }
           text = "# Phase 2.5.2 sanitized CI evidence\n\n```json\n" + \
               json.dumps(safe, sort_keys=True, separators=(",", ":")) + "\n```\n"
@@ -204,6 +321,7 @@ jobs:
               "initial_drain_delay_probe": readiness.get("delay_probe"),
               "sustained_delay_test": delay,
           })
+          emit_notice("Phase 2.5.2 sanitized remote transaction latency", remote_notice)
           PY
       - name: Ensure a bounded sanitized Phase 2.5.2 report exists
         if: always()
@@ -245,6 +363,29 @@ jobs:
           path.with_suffix('.md').chmod(0o600)
           PY
           fi
+          remote="$RUNNER_TEMP/phase252-gateway-mqtt/phase252-remote-transaction-latency.json"
+          if [[ ! -f "$remote" ]]; then
+            mkdir -p "$(dirname "$remote")"
+            chmod 700 "$(dirname "$remote")"
+            python - "$remote" <<'PY'
+          import json, sys
+          from pathlib import Path
+          path = Path(sys.argv[1])
+          evidence = {
+              "schema_version": 1,
+              "profile": "disposable_postgresql_remote_transaction_latency",
+              "enabled": False,
+              "remote_latency_passed": False,
+              "postgres_trigger_scope": "disposable_test_schema_only",
+              "acceptance_outcome": {"status": "blocked", "passed": False},
+              "evidence_failed_conditions": ["remote_latency_workload_did_not_produce_evidence"],
+          }
+          path.write_text(json.dumps(evidence, indent=2, sort_keys=True) + chr(10), encoding="utf-8")
+          path.chmod(0o600)
+          PY
+            echo "::error title=Remote transaction latency evidence missing::The protected runner produced no latency report."
+            exit 1
+          fi
       - name: Upload sanitized Phase 2.5.2 disposable PostgreSQL diagnostics
         if: always()
         uses: actions/upload-artifact@v7
@@ -253,6 +394,7 @@ jobs:
           path: |
             ${{ runner.temp }}/phase252-gateway-mqtt/phase252-mqtt-postgres-report.json
             ${{ runner.temp }}/phase252-gateway-mqtt/phase252-mqtt-postgres-report.md
+            ${{ runner.temp }}/phase252-gateway-mqtt/phase252-remote-transaction-latency.json
             ${{ runner.temp }}/phase252-sustained-delay.json
             ${{ runner.temp }}/phase252-disposable-database-diagnostics.jsonl
           if-no-files-found: warn
