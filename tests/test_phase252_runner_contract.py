@@ -295,6 +295,81 @@ def test_phase_cohort_reconciliation_cannot_pass_after_its_deadline(tmp_path, mo
     assert result["deadline_seconds"] == 1.0
 
 
+def test_phase_cohort_queries_acknowledged_ids_incrementally_without_weakening_reconciliation(
+        tmp_path, monkeypatch):
+    import phase252_gateway_mqtt_acceptance as runner
+
+    message_ids = {
+        "00000000-0000-4000-8000-000000000261",
+        "00000000-0000-4000-8000-000000000262",
+        "00000000-0000-4000-8000-000000000263",
+    }
+    ordered_ids = sorted(message_ids)
+    acked_at_snapshot = [set(), set(ordered_ids[:2]), set(ordered_ids)]
+    snapshots = []
+    base_ns = time.monotonic_ns() - 1_000_000_000
+    base_epoch = time.time() - 1.0
+    for acknowledged in acked_at_snapshot:
+        event_rows = []
+        for ordinal, message_id in enumerate(sorted(acknowledged)):
+            event_ns = base_ns + ordinal * 1_000_000
+            epoch = base_epoch + ordinal * 0.001
+            event_rows.extend([
+                ("mqtt_application_ack_received", message_id, epoch, event_ns, None, None),
+                ("sqlite_ack_commit_complete", message_id, epoch + 0.001,
+                    event_ns + 1_000_000, None, None),
+            ])
+        snapshots.append({
+            "available": True,
+            "generated_ids": set(message_ids), "source_read_ids": set(),
+            "attempted_ids": set(message_ids), "application_ack_ids": set(acknowledged),
+            "acknowledged_ids": set(acknowledged),
+            "outbound_ids": set(message_ids) - set(acknowledged), "error_ids": set(),
+            "event_rows": event_rows, "queue": {"pending": len(message_ids - acknowledged)},
+        })
+    snapshot_iter = iter(snapshots)
+    monkeypatch.setattr(runner, "sqlite_mqtt_snapshot", lambda _path: next(snapshot_iter))
+
+    class _ApiClient:
+        evidence_batch_size = 250
+
+        def __init__(self):
+            self.queried = []
+
+        def query_evidence(self, ids, **kwargs):
+            self.queried.append(set(ids))
+            assert kwargs["evidence_batch_size"] == 2
+            assert kwargs["timing_origin_monotonic_ns"] > 0
+            allowed_ack_ids = set().union(*acked_at_snapshot[:len(self.queried) + 1])
+            assert set(ids) <= allowed_ack_ids
+            return {
+                "records": {runner._sha256(message_id): {
+                    "telemetry_rows": 1, "receipt_rows": 1} for message_id in ids},
+                "evidence_query_timing": {
+                    "batch_size": kwargs["evidence_batch_size"],
+                    "request_count": 1, "request_total_ms": 1.0,
+                    "database_query_ms": {"telemetry": 0.4, "receipts": 0.5, "total": 0.9},
+                    "requests": [],
+                },
+            }
+
+    api = _ApiClient()
+    result = _wait_id_cohort_reconciled(tmp_path / "unused-progressive.sqlite3", api,
+        message_ids, timeout=1.0, require_source_read=False, poll_interval=0.001,
+        evidence_batch_size=2)
+
+    assert result["passed"] is True
+    assert api.queried == [set(ordered_ids[:2]), {ordered_ids[2]}]
+    assert result["gateway_application_ack_count"] == len(message_ids)
+    assert result["gateway_acknowledged_count"] == len(message_ids)
+    assert result["persisted_telemetry_count"] == result["receipt_count"] == len(message_ids)
+    assert result["timing"]["durable_ack_commit_event_count"] == len(message_ids)
+    assert result["timing"]["all_durable_ack_commit_events_observed_offset_ms"] is not None
+    assert result["timing"]["evidence_queries"]["attempt_count"] == 2
+    assert result["timing"]["evidence_queries"]["request_count"] == 2
+    assert result["timing"]["evidence_queries"]["batch_size"] == 2
+
+
 def test_phase_cohort_deadline_includes_evidence_and_reports_ack_boundaries(tmp_path, monkeypatch):
     import phase252_gateway_mqtt_acceptance as runner
 
@@ -316,8 +391,9 @@ def test_phase_cohort_deadline_includes_evidence_and_reports_ack_boundaries(tmp_
     })
 
     class _SlowEvidenceClient:
-        def query_evidence(self, ids, *, timing_origin_monotonic_ns):
+        def query_evidence(self, ids, *, timing_origin_monotonic_ns, evidence_batch_size):
             assert ids == {message_id}
+            assert evidence_batch_size == 250
             request_started_ns = time.monotonic_ns()
             request_started_utc = datetime.now(timezone.utc).isoformat()
             time.sleep(0.03)
@@ -526,7 +602,7 @@ def test_api_client_evidence_batching_preserves_full_cohort_and_request_timings(
     client.base_url = "http://testserver"
     client.headers = {"X-ERPSON-MQTT-Test-Token": "test-token-not-a-secret"}
     client.process_id = 987
-    client.evidence_batch_size = batch_size
+    client.evidence_batch_size = 250
     client._session_lock = threading.Lock()
     client._peak_runtime_role_sessions = 0
     client._runtime_session_sample_count = 0
@@ -534,7 +610,8 @@ def test_api_client_evidence_batching_preserves_full_cohort_and_request_timings(
     client.client = _HttpClient()
 
     origin_ns = time.monotonic_ns()
-    evidence = client.query_evidence(cohort, timing_origin_monotonic_ns=origin_ns)
+    evidence = client.query_evidence(cohort, timing_origin_monotonic_ns=origin_ns,
+        evidence_batch_size=batch_size)
     timing = evidence["evidence_query_timing"]
 
     assert timing["batch_size"] == batch_size

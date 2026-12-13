@@ -1166,9 +1166,13 @@ class _ApiClient:
     def query_evidence(self, message_ids: set[str], *, since_utc: str | None = None,
                        include_snapshots: bool = False,
                        include_recent_identity_rows: bool = False,
-                       timing_origin_monotonic_ns: int | None = None) -> dict[str, Any]:
+                       timing_origin_monotonic_ns: int | None = None,
+                       evidence_batch_size: int | None = None) -> dict[str, Any]:
         if not message_ids:
             raise RuntimeError("api_evidence_requires_message_ids")
+        batch_size = self.evidence_batch_size if evidence_batch_size is None else evidence_batch_size
+        if type(batch_size) is not int or not 1 <= batch_size <= EVIDENCE_MAX_BATCH_SIZE:
+            raise ValueError("api_evidence_batch_size_outside_fixed_bound")
         ids = sorted(message_ids)
         records: dict[str, dict[str, int]] = {}
         snapshots: dict[str, dict[str, Any]] = {}
@@ -1177,7 +1181,6 @@ class _ApiClient:
         request_timings: list[dict[str, Any]] = []
         database_query_totals = {"telemetry": 0.0, "receipts": 0.0, "total": 0.0}
         peak = 0
-        batch_size = self.evidence_batch_size
         for start in range(0, len(ids), batch_size):
             chunk = ids[start:start + batch_size]
             last = start + batch_size >= len(ids)
@@ -2695,19 +2698,26 @@ def _capture_initial_delivery_readiness(sqlite_path: Path, *, timeout: float,
 
 def _wait_id_cohort_reconciled(sqlite_path: Path, api_client: _ApiClient,
         message_ids: set[str], *, timeout: float, require_source_read: bool,
-        poll_interval: float = 5.0, transport: str = "mqtt") -> dict[str, Any]:
-    """Reconcile one closed phase cohort while unrelated live source generation continues.
+        poll_interval: float = 5.0, transport: str = "mqtt",
+        evidence_batch_size: int | None = None) -> dict[str, Any]:
+    """Reconcile a closed cohort, querying acknowledged IDs as bounded batches accumulate.
 
     A point-in-time global zero queue is not a completion watermark while OPC UA polling
     remains active: it can become zero between polls and says nothing about which cohort
-    reached the database. This gate retains its caller's deadline and requires each target
-    ID to be generated, attempted, application-ACKed, durably acknowledged, persisted once,
-    receipted once, and absent from both outbox and error queue. SQLite delivery time and
-    API/database verification time are measured separately, but both remain inside the same
-    end-to-end deadline. Unrelated live work is reported, never accepted as cohort proof.
+    reached the database. Each API query is gated by application-ACK evidence; the final gate
+    still independently requires every ID to be generated, attempted, application-ACKed,
+    durably acknowledged, present once in each database table, and absent from outbox/errors.
+    Querying completed IDs during the drain overlaps verification with delivery, but both
+    stages remain inside the same hard end-to-end deadline. Unrelated live work is reported,
+    never accepted as cohort proof.
     """
     if not message_ids:
         raise RuntimeError("mqtt_phase_reconciliation_cohort_empty")
+    if evidence_batch_size is None:
+        evidence_batch_size = getattr(api_client, "evidence_batch_size", EVIDENCE_BATCH_SIZE)
+    if (type(evidence_batch_size) is not int
+            or not 1 <= evidence_batch_size <= EVIDENCE_MAX_BATCH_SIZE):
+        raise ValueError("api_evidence_batch_size_outside_fixed_bound")
     started = time.monotonic()
     started_ns = time.monotonic_ns()
     started_utc = datetime.now(timezone.utc)
@@ -2724,7 +2734,9 @@ def _wait_id_cohort_reconciled(sqlite_path: Path, api_client: _ApiClient,
     durable_commit_event_signatures: set[tuple[str, int]] = set()
     durable_commit_event_count = 0
     evidence_attempt_count = 0
-    evidence_batch_size: int | None = None
+    evidence_batch_size_used: int | None = None
+    telemetry_row_counts: dict[str, int] = {}
+    receipt_row_counts: dict[str, int] = {}
     evidence_request_count = 0
     evidence_request_total_ms = 0.0
     evidence_database_query_totals = {"telemetry": 0.0, "receipts": 0.0, "total": 0.0}
@@ -2771,20 +2783,30 @@ def _wait_id_cohort_reconciled(sqlite_path: Path, api_client: _ApiClient,
         acknowledged_ids = snapshot.get("acknowledged_ids") if isinstance(snapshot.get("acknowledged_ids"), set) else set()
         outbound_ids = snapshot.get("outbound_ids") if isinstance(snapshot.get("outbound_ids"), set) else set()
         error_ids = snapshot.get("error_ids") if isinstance(snapshot.get("error_ids"), set) else set()
-        api_query_performed = cohort <= app_ack_ids
-        telemetry_ids: set[str] = set()
-        receipt_ids: set[str] = set()
-        duplicate_telemetry = duplicate_receipts = 0
-        if api_query_performed:
-            api_evidence = api_client.query_evidence(cohort,
-                timing_origin_monotonic_ns=started_ns)
+        queryable_ack_ids = cohort & app_ack_ids
+        query_candidates = {
+            message_id for message_id in queryable_ack_ids
+            if (message_id not in telemetry_row_counts or message_id not in receipt_row_counts
+                or telemetry_row_counts[message_id] == 0 or receipt_row_counts[message_id] == 0)
+        }
+        query_evidence_now = (bool(query_candidates)
+            and (len(query_candidates) >= evidence_batch_size or cohort <= app_ack_ids))
+        if query_evidence_now:
+            api_evidence = api_client.query_evidence(query_candidates,
+                timing_origin_monotonic_ns=started_ns,
+                evidence_batch_size=evidence_batch_size)
+            evidence_attempt_count += 1
+            for message_id in query_candidates:
+                row = _api_evidence_record(api_evidence, message_id)
+                telemetry_row_counts[message_id] = row["telemetry_rows"]
+                receipt_row_counts[message_id] = row["receipt_rows"]
             query_timing = api_evidence.get("evidence_query_timing")
             if isinstance(query_timing, dict):
-                evidence_attempt_count += 1
                 raw_batch_size = query_timing.get("batch_size")
                 if type(raw_batch_size) is int and 1 <= raw_batch_size <= EVIDENCE_MAX_BATCH_SIZE:
-                    evidence_batch_size = raw_batch_size
+                    evidence_batch_size_used = raw_batch_size
                 raw_request_count = query_timing.get("request_count")
+                request_count_before = evidence_request_count
                 if type(raw_request_count) is int and raw_request_count >= 0:
                     evidence_request_count += raw_request_count
                 raw_request_total = query_timing.get("request_total_ms")
@@ -2801,14 +2823,15 @@ def _wait_id_cohort_reconciled(sqlite_path: Path, api_client: _ApiClient,
                             evidence_database_query_totals[key] += float(candidate)
                 raw_requests = query_timing.get("requests")
                 if isinstance(raw_requests, list):
-                    for request in raw_requests:
+                    for request_offset, request in enumerate(raw_requests):
                         if len(evidence_request_rows) >= 256:
                             evidence_request_rows_truncated = True
                             break
                         if isinstance(request, dict):
                             evidence_request_rows.append({
-                                "attempt_index": evidence_attempt_count,
                                 **request,
+                                "attempt_index": evidence_attempt_count,
+                                "request_index": request_count_before + request_offset + 1,
                             })
                     if type(raw_request_count) is int and raw_request_count > len(raw_requests):
                         evidence_request_rows_truncated = True
@@ -2816,8 +2839,18 @@ def _wait_id_cohort_reconciled(sqlite_path: Path, api_client: _ApiClient,
                     evidence_request_rows_truncated = True
                 if query_timing.get("request_rows_truncated") is True:
                     evidence_request_rows_truncated = True
-            telemetry_ids, receipt_ids, duplicate_telemetry, duplicate_receipts = (
-                _api_records_to_sets(cohort, api_evidence))
+        telemetry_ids = {
+            message_id for message_id, row_count in telemetry_row_counts.items()
+            if row_count > 0
+        }
+        receipt_ids = {
+            message_id for message_id, row_count in receipt_row_counts.items()
+            if row_count > 0
+        }
+        duplicate_telemetry = sum(max(0, row_count - 1)
+            for row_count in telemetry_row_counts.values())
+        duplicate_receipts = sum(max(0, row_count - 1)
+            for row_count in receipt_row_counts.values())
         queue = snapshot.get("queue") if isinstance(snapshot.get("queue"), dict) else {}
         queue_pending = queue.get("pending")
         result = {
@@ -2851,7 +2884,7 @@ def _wait_id_cohort_reconciled(sqlite_path: Path, api_client: _ApiClient,
         finished_utc = datetime.now(timezone.utc)
         elapsed_seconds = round(max(0.0, observed_at - started), 3)
         evidence_summary = {
-            "batch_size": evidence_batch_size,
+            "batch_size": evidence_batch_size_used,
             "attempt_count": evidence_attempt_count,
             "request_count": evidence_request_count,
             "request_rows_truncated": evidence_request_rows_truncated,
@@ -4628,7 +4661,7 @@ def run(args, *, report: dict[str, Any] | None = None) -> dict[str, Any]:
         history_reconciliation = _wait_id_cohort_reconciled(
             mqtt_sqlite, api_client, history_ids,
             timeout=HISTORICAL_BACKLOG_DRAIN_TIMEOUT_SECONDS,
-            require_source_read=False)
+            require_source_read=False, evidence_batch_size=EVIDENCE_MAX_BATCH_SIZE)
         report["phase_cohort_reconciliation"]["historical_backlog"] = history_reconciliation
         history_timing = history_reconciliation.get("timing")
         history_timing = history_timing if isinstance(history_timing, dict) else {}
