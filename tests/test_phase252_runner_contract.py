@@ -342,6 +342,10 @@ def test_initial_delivery_readiness_capture_accepts_bounded_nonempty_queue(tmp_p
                 "worker_activity": {"active_workers": 0, "batches_started": source,
                     "batches_completed": source}}
 
+        def synthetic_ack_stage_trace(self):
+            return {"available": True, "enabled": True, "message_limit": 128,
+                "event_limit_per_message": 12, "captured_message_count": 0, "records": []}
+
     class _RunningGatewayProcess:
         def poll(self):
             return None
@@ -364,6 +368,40 @@ def test_initial_delivery_readiness_capture_accepts_bounded_nonempty_queue(tmp_p
     assert len(evidence["samples"]) >= 4
     assert "message_id" not in json.dumps(evidence)
 
+
+def test_synthetic_ack_stage_trace_join_hashes_ids_and_keeps_publish_semantics_bounded(
+        tmp_path, monkeypatch):
+    import phase252_gateway_mqtt_acceptance as runner
+
+    message_id = "11111111-1111-4111-8111-111111111111"
+    fingerprint = hashlib.sha256(message_id.encode("utf-8")).hexdigest()
+    monkeypatch.setattr(runner, "sqlite_mqtt_synthetic_stage_trace",
+        lambda _path, max_messages: {"available": True, "message_limit": max_messages,
+            "captured_message_count": 1, "records": [{"message_id": message_id,
+                "events": [{"event": "mqtt_application_ack_received", "monotonic_ns": 10,
+                    "recorded_at_unix_seconds": 1_800_000_000, "duration_ms": 2.0,
+                    "context": {"ack_validation_ok": True, "ack_correlation_ok": True,
+                        "signature": "MUST_NOT_LEAK"}}]}]})
+
+    class _ConsumerTrace:
+        def synthetic_ack_stage_trace(self):
+            return {"available": True, "enabled": True, "message_limit": 128,
+                "records": [{"message_id_sha256": fingerprint, "message_id": message_id,
+                    "events": [{"event": "consumer_ack_publish_returned", "monotonic_ns": 9,
+                        "sampled_unix_seconds": 1_800_000_000, "duration_ms": 0.5,
+                        "paho_return_code": 0, "signed_payload": "MUST_NOT_LEAK"}]}]}
+
+    trace = runner._collect_synthetic_ack_stage_trace(tmp_path / "trace.sqlite3", _ConsumerTrace())
+    assert trace["available"] is True and trace["enabled"] is True
+    assert trace["gateway_trace_message_count"] == 1
+    assert trace["consumer_trace_message_count"] == 1
+    assert trace["matched_consumer_gateway_message_count"] == 1
+    assert trace["records"][0]["message_id_sha256"] == fingerprint
+    assert trace["records"][0]["gateway_events"][0]["context"] == {
+        "ack_validation_ok": True, "ack_correlation_ok": True}
+    assert trace["records"][0]["consumer_events"][0]["paho_return_code"] == 0
+    encoded = json.dumps(trace)
+    assert message_id not in encoded and "MUST_NOT_LEAK" not in encoded
 
 
 def _map_original_trace_samples(trace):
@@ -1313,6 +1351,8 @@ def test_runner_aggregates_only_bounded_allowlisted_database_failure_evidence(tm
 
 
 def test_runner_extracts_safe_paho_and_sender_health_summaries(tmp_path):
+    from phase252_gateway_mqtt_acceptance import _safe_transport_snapshot
+
     log = tmp_path / "gateway.log"
     log.write_text(
         'gateway_mqtt_failure {"exception_class":"MqttPublishFailure",'
@@ -1321,7 +1361,10 @@ def test_runner_extracts_safe_paho_and_sender_health_summaries(tmp_path):
         'gateway_mqtt_failure {"exception_class":"MqttPublishFailure",'
         '"paho_return_code":5,"paho_return_symbol":"DO_NOT_REPORT",'
         '"recoverable":true}\n'
-        'gateway_metrics {"mqtt_delivery":{"network_loop_alive":true},'
+        'gateway_metrics {"mqtt_delivery":{"network_loop_alive":true,'
+        '"ack_subscription_ready":false,"ack_subscription_request_rc":-4,'
+        '"ack_subscription_reason_codes":[131,"PRIVATE"],'
+        '"application_ack_callback_valid":7},'
         '"mqtt_scheduler":{"send_calls":8,"acknowledged_messages":4,'
         '"sender_lifecycle":{"healthy":true,"successful_send_calls":2,'
         '"last_exception_class":"MqttPublishFailure"},'
@@ -1329,6 +1372,7 @@ def test_runner_extracts_safe_paho_and_sender_health_summaries(tmp_path):
         encoding="utf-8")
     paho = _gateway_paho_failure_summary(log)
     health = _gateway_sender_health_summary(log)
+    sender_progress = _gateway_sender_progress_snapshot(log)
     assert paho["failure_event_count"] == 2
     assert paho["paho_return_codes"] == [
         {"code": 4, "symbol": "CONN_REFUSED", "count": 1},
@@ -1340,7 +1384,18 @@ def test_runner_extracts_safe_paho_and_sender_health_summaries(tmp_path):
     assert health["successful_send_calls"] == 2
     assert health["network_loop_alive"] is True
     assert health["sender_task_alive"] is True
-    assert "DO_NOT_REPORT" not in json.dumps({"paho": paho, "health": health})
+    assert sender_progress["mqtt_transport_metrics"]["application_ack_callback_valid"] == 7
+    assert sender_progress["mqtt_transport_metrics"]["ack_subscription_request_rc"] == -4
+    assert sender_progress["mqtt_transport_metrics"]["ack_subscription_reason_codes"] == [131]
+    assert sender_progress["mqtt_transport_metrics"]["ack_subscription_ready"] is False
+    shutdown_metrics = _safe_transport_snapshot({"ack_subscription_request_rc": -4,
+        "ack_subscription_reason_codes": [131, "PRIVATE"], "ack_subscription_ready": False,
+        "application_ack_callback_valid": 7})
+    assert shutdown_metrics["ack_subscription_request_rc"] == -4
+    assert shutdown_metrics["ack_subscription_reason_codes"] == [131]
+    assert shutdown_metrics["application_ack_callback_valid"] == 7
+    assert "DO_NOT_REPORT" not in json.dumps({"paho": paho, "health": health,
+        "sender_progress": sender_progress, "shutdown": shutdown_metrics})
 
 
 def test_api_startup_log_summary_exports_only_safe_failure_classes(tmp_path):
@@ -1463,6 +1518,7 @@ def test_actual_phase252_gateway_config_and_source_keep_database_access_local(tm
         }, gateway_token="not-used-for-mqtt")
     config = json.loads(config_path.read_text(encoding="utf-8"))
     assert config["transport"] == "mqtt"
+    assert config["synthetic_mqtt_stage_diagnostics"] is True
     assert config["database"] == {"enabled": False}
     assert len(config["machines"]) == 3
     assert {item["machine_id"] for item in config["machines"]} == set(MACHINES)

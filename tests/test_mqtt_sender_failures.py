@@ -16,10 +16,10 @@ IDENTITY = ("tenant-a", "factory-a", "gateway-a")
 SECRET = "unit-test-ack-secret-at-least-32-characters"
 
 
-def _payload(message_id=None):
+def _payload(message_id=None, *, source="opcua"):
     return {"message_id": message_id or str(uuid4()), "tenant_id": IDENTITY[0],
         "factory_id": IDENTITY[1], "gateway_id": IDENTITY[2], "machine_id": "machine-a",
-        "timestamp": "2026-12-05T00:00:00+00:00", "source": "opcua", "quality": "GOOD",
+        "timestamp": "2026-12-05T00:00:00+00:00", "source": source, "quality": "GOOD",
         "values": {"temperature_actual": 700.0}}
 
 
@@ -132,7 +132,11 @@ def make_delivery(store=None, client=None, *, max_inflight=3, app_ack_timeout=0.
     delivery._connected = threading.Event()
     delivery._connected.set()
     delivery.metrics = {"published": 0, "broker_puback": 0, "application_ack": 0,
-        "application_ack_duplicate": 0, "application_ack_timeout": 0, "publish_error": 0,
+        "application_ack_duplicate": 0, "application_ack_timeout": 0,
+        "application_ack_callback_received": 0, "application_ack_callback_valid": 0,
+        "application_ack_callback_unmatched": 0, "application_ack_callback_batch_mismatch": 0,
+        "application_ack_callback_invalid": 0, "application_ack_callback_late": 0,
+        "application_ack_callback_duplicate": 0, "publish_error": 0,
         "inflight_max_observed": 0, "send_calls": 0, "busy_skips": 0,
         "disconnected_skips": 0, "empty_claims": 0, "claimed_batches": 0,
         "claimed_messages": 0, "transport_latency_ms": [], "application_ack_latency_ms": []}
@@ -182,6 +186,155 @@ def test_committed_partial_ack_count_survives_later_bookkeeping_error():
     assert unresolved in store.rows and unresolved not in store.leases
     assert delivery._active == {}
     assert not delivery._send_lock.locked()
+
+
+def test_valid_signed_acks_commit_before_missing_batch_ack_times_out(tmp_path):
+    """A missing peer ACK must not delay durable deletion of independently valid IDs."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = StoreAndForward(str(tmp_path / "batch-ack-barrier.sqlite3"), audit_enabled=True,
+        synthetic_stage_diagnostics=True)
+    message_ids = [store.enqueue(_payload(source="simulation")) for _ in range(3)]
+    delivery = make_delivery(store, max_inflight=3, app_ack_timeout=0.8)
+    acknowledged_ids = set(message_ids[:2])
+    first_valid_ack_at = []
+    first_valid_ack = threading.Event()
+    durable_ack_at = []
+    durable_ack_committed = threading.Event()
+    original_on_message = delivery._on_message
+    original_acknowledged_batch = store.acknowledged_batch
+
+    def observe_ack_callback(client, userdata, message):
+        original_on_message(client, userdata, message)
+        try:
+            message_id = json.loads(message.payload).get("message_id")
+        except (TypeError, ValueError):
+            return
+        with delivery._condition:
+            active = delivery._active.get(message_id)
+            valid = bool(active and active.get("ack"))
+        if valid:
+            if not first_valid_ack_at:
+                first_valid_ack_at.append(time.monotonic())
+            if acknowledged_ids.issubset({
+                    key for key, state in delivery._active.items() if state.get("ack")}):
+                first_valid_ack.set()
+
+    def observe_durable_ack(acknowledgements, worker_id):
+        deleted = original_acknowledged_batch(acknowledgements, worker_id)
+        durable_ack_at.append(time.monotonic())
+        durable_ack_committed.set()
+        return deleted
+
+    delivery._on_message = observe_ack_callback
+    store.acknowledged_batch = observe_durable_ack
+
+    class OneMissingAckPublisher:
+        def __init__(self):
+            self.attempted_ids = []
+
+        def publish(self, _topic, raw, qos=1, retain=False):
+            envelope = json.loads(raw)
+            message_id = envelope["message_id"]
+            self.attempted_ids.append(message_id)
+            if message_id in acknowledged_ids:
+                ack = make_application_ack(secret=SECRET, identity=IDENTITY,
+                    message_id=message_id, batch_id=envelope["batch_id"], duplicate=False)
+                message = SimpleNamespace(topic=topic_for(*IDENTITY, "ingestion-ack"),
+                    payload=json.dumps(ack).encode(), qos=1, retain=False)
+                delivery._on_message(None, None, message)
+            return PublishInfo()
+
+    publisher = OneMissingAckPublisher()
+    delivery.client = publisher
+    started = time.monotonic()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            result = executor.submit(delivery.send_lane_once, worker_id="batch-ack-owner")
+            assert first_valid_ack.wait(timeout=1)
+            assert durable_ack_committed.wait(timeout=0.35)
+            # Two valid signed ACKs are durable while the sender is still waiting for the
+            # third message's bounded application-ACK timeout.
+            assert store.count() == 1
+            assert result.done() is False
+            assert durable_ack_at[0] - first_valid_ack_at[0] < 0.35
+            assert result.result(timeout=2) == 2
+        assert set(publisher.attempted_ids) == set(message_ids)
+        assert store.count() == 1
+        assert len(durable_ack_at) == 1
+        remaining = store.db.execute(
+            "SELECT message_id,attempts,last_error,lease_owner,retry_after FROM outbound").fetchone()
+        assert remaining[0] == next(message_id for message_id in message_ids
+            if message_id not in acknowledged_ids)
+        assert remaining[1] == 1 and remaining[2] == "application_ack_timeout"
+        assert remaining[3] is None and remaining[4] > time.time()
+        assert store._synthetic_stage_trace_ids == set(message_ids)
+        for acknowledged_id in acknowledged_ids:
+            stage_events = [row[0] for row in store.db.execute(
+                "SELECT event FROM gateway_audit WHERE message_id=? ORDER BY event_id",
+                (acknowledged_id,)).fetchall()]
+            assert {"mqtt_ack_slot_registered", "mqtt_publish_called", "mqtt_publish_returned",
+                "mqtt_application_ack_wait_started", "mqtt_application_ack_received",
+                "sqlite_ack_commit_started", "sqlite_ack_commit_complete"} <= set(stage_events)
+        missing_events = [row[0] for row in store.db.execute(
+            "SELECT event FROM gateway_audit WHERE message_id=? ORDER BY event_id",
+            (remaining[0],)).fetchall()]
+        assert {"mqtt_application_ack_timeout", "retry"} <= set(missing_events)
+        audit_context = " ".join(row[0] or "" for row in store.db.execute(
+            "SELECT context_json FROM gateway_audit WHERE message_id IN (?, ?, ?)", message_ids).fetchall())
+        assert SECRET not in audit_context and "signature" not in audit_context
+
+        # A timeout preserves the stable ID and lease/backoff rules; a later correctly
+        # signed duplicate delivery is still the only action that removes the row.
+        with store.lock:
+            store.db.execute("UPDATE outbound SET retry_after=0 WHERE message_id=?", (remaining[0],))
+            store.db.commit()
+        retry_publisher = ScriptedPublisher(delivery, acknowledge=True)
+        delivery.client = retry_publisher
+        assert delivery.send_lane_once(worker_id="batch-ack-retry") == 1
+        assert retry_publisher.attempted_ids == [remaining[0]]
+        assert store.count() == 0
+        from gateway_mqtt_harness import sqlite_mqtt_synthetic_stage_trace
+        stage_trace = sqlite_mqtt_synthetic_stage_trace(
+            tmp_path / "batch-ack-barrier.sqlite3", max_messages=999)
+        assert stage_trace["available"] is True
+        assert stage_trace["message_limit"] == 128
+        assert stage_trace["captured_message_count"] == 3
+        stage_by_id = {item["message_id"]: {event["event"] for event in item["events"]}
+            for item in stage_trace["records"]}
+        assert stage_by_id[remaining[0]] >= {"mqtt_application_ack_timeout", "retry",
+            "mqtt_application_ack_received", "sqlite_ack_commit_complete"}
+        assert delivery.metrics["application_ack_timeout"] == 1
+        assert delivery._active == {}
+        assert not delivery._send_lock.locked()
+        assert time.monotonic() - started < 2
+    finally:
+        store.close()
+
+
+def test_synthetic_stage_trace_excludes_non_simulation_batch_peers(tmp_path):
+    store = StoreAndForward(str(tmp_path / "mixed-synthetic-trace.sqlite3"), audit_enabled=True,
+        synthetic_stage_diagnostics=True)
+    selected_id = store.enqueue(_payload(source="simulation"))
+    nonselected_id = store.enqueue(_payload(source="opcua"))
+    delivery = make_delivery(store, max_inflight=2)
+    delivery.client = ScriptedPublisher(delivery, acknowledge=True)
+    try:
+        assert delivery.send_lane_once(worker_id="mixed-source-owner") == 2
+        assert store._synthetic_stage_trace_ids == {selected_id}
+        nonselected_events = {row[0] for row in store.db.execute(
+            "SELECT event FROM gateway_audit WHERE message_id=?", (nonselected_id,)).fetchall()}
+        assert {"mqtt_publish_started", "mqtt_application_ack_received"} <= nonselected_events
+        assert "mqtt_ack_slot_registered" not in nonselected_events
+        from gateway_mqtt_harness import sqlite_mqtt_synthetic_stage_trace
+        trace = sqlite_mqtt_synthetic_stage_trace(
+            tmp_path / "mixed-synthetic-trace.sqlite3", max_messages=999)
+        assert trace["captured_message_count"] == 1
+        assert [item["message_id"] for item in trace["records"]] == [selected_id]
+        encoded_trace = json.dumps(trace)
+        assert nonselected_id not in encoded_trace
+    finally:
+        store.close()
 
 
 def test_partial_batch_publish_failure_retries_stable_ids_without_fabricating_acks():

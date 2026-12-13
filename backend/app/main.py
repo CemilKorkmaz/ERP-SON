@@ -933,11 +933,14 @@ def mqtt_ingestion_health(
         "peak_overflow": pool["peak_overflow"],
         "current_runtime_role_sessions": _current_runtime_role_session_count()}
     if consumer is None:
-        return {**pool_evidence, "enabled": False, "connected": False, "queue_size": 0,
+        return {**pool_evidence, "sampled_unix_seconds": time.time(),
+                "enabled": False, "connected": False, "queue_size": 0,
                 "unfinished_tasks": 0, "worker_count": 0, "workers_alive": 0,
                 "network_loop_alive": False, "shared_api_mqtt_engine": False, "metrics": {},
                 "worker_activity": None, "persistence_timing": None,
-                "persistence_timing_window_batches": None}
+                "persistence_timing_window_batches": None,
+                "synthetic_ack_stage_trace": {"enabled": False, "message_limit": 128,
+                    "event_limit_per_message": 12, "captured_message_count": 0, "records": []}}
     diagnostics = consumer.diagnostic_snapshot()
     shared_engine = (SessionLocal.kw.get("bind") is engine
         and consumer.persist_batch is persist_batch_sync)
@@ -948,6 +951,8 @@ def mqtt_ingestion_health(
             "workers_alive": sum(worker.is_alive() for worker in consumer._workers),
             "network_loop_alive": bool(consumer.network.thread and consumer.network.thread.is_alive()),
             "shared_api_mqtt_engine": shared_engine,
+            "sampled_unix_seconds": diagnostics["sampled_unix_seconds"],
+            "synthetic_ack_stage_trace": diagnostics["synthetic_ack_stage_trace"],
             "connect_reason_code": consumer._connect_reason_code,
             "subscribe_reason_codes": list(consumer._subscribe_reason_codes),
             "metrics": diagnostics["metrics"],

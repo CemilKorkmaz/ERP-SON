@@ -670,7 +670,10 @@ def test_phase252_initial_delivery_readiness_is_allowlisted_and_keeps_freshness_
                     "network_loop_alive": True, "transport_ready": True,
                     "sender_task_alive": True,
                     "mqtt_transport_metrics": {"published": 6, "broker_puback": 6,
-                        "application_ack": 3, "password": "DROP_ME"}},
+                        "application_ack": 3, "application_ack_callback_valid": 3,
+                        "ack_subscription_request_rc": -4,
+                        "ack_subscription_reason_codes": [131, "DROP_ME"],
+                        "password": "DROP_ME"}},
                 "consumer": {"sample_age_seconds": 0.1, "enabled": True,
                     "connected": True, "network_loop_alive": True,
                     "worker_count": 2, "workers_alive": 2,
@@ -679,6 +682,25 @@ def test_phase252_initial_delivery_readiness_is_allowlisted_and_keeps_freshness_
                     "worker_activity": {"active_workers": 1,
                         "batches_started": 6, "batches_completed": 5,
                         "private": "DROP_ME"}, "access_token": "DROP_ME"}}],
+            "synthetic_ack_stage_trace": {"available": True, "enabled": True,
+                "capture_source": "Gateway SQLite audit plus protected API-process MQTT ingestion health",
+                "consumer_publish_semantics": "Paho publish() return code only; not broker PUBACK or Gateway validation",
+                "captured_unix_seconds": 1_800_000_002, "message_limit_per_source": 128,
+                "record_limit": 256, "gateway_trace_message_count": 1,
+                "consumer_trace_message_count": 1, "matched_consumer_gateway_message_count": 1,
+                "records": [{"message_id_sha256": "a" * 64, "message_id": "PRIVATE_ID",
+                    "gateway_events": [{"event": "mqtt_application_ack_received",
+                        "monotonic_ns": 1000000000, "recorded_at_unix_seconds": 1800000000,
+                        "duration_ms": 4.2, "context": {"ack_validation_ok": True,
+                            "ack_correlation_ok": True, "signature": "DROP_ME"}},
+                        {"event": "sqlite_ack_commit_complete", "monotonic_ns": 1000002000,
+                            "recorded_at_unix_seconds": 1800000000.002, "duration_ms": 0.2,
+                            "context": {"sqlite_ack_transaction_ms": 0.2,
+                                "application_ack_commit_delay_ms": 1.4}}],
+                    "consumer_events": [{"event": "consumer_ack_publish_returned",
+                        "monotonic_ns": 999999000, "sampled_unix_seconds": 1800000000,
+                        "duration_ms": 0.4, "paho_return_code": 0,
+                        "signed_payload": "DROP_ME"}]}]},
             "private": "DROP_ME",
         },
     }, requested=True)
@@ -687,6 +709,16 @@ def test_phase252_initial_delivery_readiness_is_allowlisted_and_keeps_freshness_
     assert readiness["progress_windows"][0]["consumer_ack_published_delta"] == 5
     assert readiness["samples"][0]["sender"]["sample_age_seconds"] == 0.1
     assert readiness["samples"][0]["queue"]["oldest_live_pending_age_seconds"] == 1
+    sender_metrics = readiness["samples"][0]["sender"]["mqtt_transport_metrics"]
+    assert sender_metrics["application_ack_callback_valid"] == 3
+    assert sender_metrics["ack_subscription_request_rc"] == -4
+    assert sender_metrics["ack_subscription_reason_codes"] == [131]
+    trace = readiness["synthetic_ack_stage_trace"]
+    assert trace["matched_consumer_gateway_message_count"] == 1
+    assert trace["records"][0]["message_id_sha256"] == "a" * 64
+    assert trace["records"][0]["gateway_events"][0]["context"] == {
+        "ack_validation_ok": True, "ack_correlation_ok": True}
+    assert trace["records"][0]["consumer_events"][0]["paho_return_code"] == 0
     encoded = json.dumps(readiness)
     assert "DROP_ME" not in encoded
     assert "PRIVATE_ID" not in encoded

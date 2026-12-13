@@ -1,11 +1,14 @@
 """Bounded MQTT ingestion consumer. Calls the canonical DB ingestion service before ACKing."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import queue
+import re
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -14,6 +17,8 @@ from mqtt_protocol import (make_application_ack, parse_topic, topic_for,
 from mqtt_runtime import ReconnectingMqttLoop, configure_client
 
 MAX_TELEMETRY_BYTES = 128 * 1024
+SYNTHETIC_ACK_STAGE_TRACE_LIMIT = 128
+SYNTHETIC_ACK_STAGE_EVENTS_PER_ID = 12
 
 
 @dataclass(frozen=True)
@@ -87,6 +92,11 @@ class MqttIngestionConsumer:
                         "persist_batch_count": 0, "persist_message_count": 0,
                         "persist_failure_count": 0}
         self._metrics_lock = threading.Lock()
+        self._synthetic_ack_stage_trace_enabled = (
+            app_env == "cloud_test" and
+            os.getenv("ERPSON_MQTT_SYNTHETIC_ACK_TRACE_ENABLED", "0") == "1")
+        self._synthetic_ack_stage_trace: dict[str, list[dict[str, Any]]] = {}
+        self._synthetic_ack_stage_trace_order: list[str] = []
         self._workers = [threading.Thread(target=self._consume,
             name=f"mqtt-ingestion-db-worker-{index + 1}", daemon=True)
             for index in range(worker_count)]
@@ -107,6 +117,68 @@ class MqttIngestionConsumer:
     def _increment_metric(self, name: str, amount: int = 1) -> None:
         with self._metrics_lock:
             self.metrics[name] += amount
+
+    def _record_synthetic_ack_stage(self, item: _WorkItem, event: str, *,
+                                    monotonic_ns: int | None = None,
+                                    sampled_unix_seconds: float | None = None,
+                                    duration_ms: float | None = None,
+                                    paho_return_code: int | None = None,
+                                    exception: BaseException | None = None) -> None:
+        allowed_events = {"consumer_database_commit_returned", "consumer_duplicate_confirmed",
+            "consumer_ack_publish_called", "consumer_ack_publish_returned",
+            "consumer_ack_publish_exception"}
+        payload = item.payload
+        payload_source = (payload.get("source") if isinstance(payload, dict)
+            else getattr(payload, "source", None))
+        payload_message_id = (payload.get("message_id") if isinstance(payload, dict)
+            else getattr(payload, "message_id", None))
+        if (not isinstance(payload_message_id, str) and payload_message_id is not None):
+            payload_message_id = str(payload_message_id)
+        if (not self._synthetic_ack_stage_trace_enabled or event not in allowed_events
+                or payload_source != "simulation" or payload_message_id != item.message_id):
+            return
+        try:
+            if str(uuid.UUID(item.message_id)) != item.message_id:
+                return
+        except (ValueError, TypeError, AttributeError):
+            return
+        fingerprint = hashlib.sha256(item.message_id.encode("utf-8")).hexdigest()
+        event_record: dict[str, Any] = {
+            "event": event,
+            "monotonic_ns": monotonic_ns if type(monotonic_ns) is int and monotonic_ns >= 0 else time.monotonic_ns(),
+            "sampled_unix_seconds": (sampled_unix_seconds if isinstance(sampled_unix_seconds, (int, float))
+                and not isinstance(sampled_unix_seconds, bool) and sampled_unix_seconds >= 0 else time.time()),
+        }
+        if isinstance(duration_ms, (int, float)) and not isinstance(duration_ms, bool) \
+                and 0 <= duration_ms < 3_600_000:
+            event_record["duration_ms"] = round(float(duration_ms), 3)
+        if type(paho_return_code) is int and -255 <= paho_return_code <= 255:
+            event_record["paho_return_code"] = paho_return_code
+        if exception is not None:
+            name = type(exception).__name__
+            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", name):
+                event_record["exception_class"] = name
+        with self._metrics_lock:
+            events = self._synthetic_ack_stage_trace.get(fingerprint)
+            if events is None:
+                if len(self._synthetic_ack_stage_trace) >= SYNTHETIC_ACK_STAGE_TRACE_LIMIT:
+                    return
+                events = []
+                self._synthetic_ack_stage_trace[fingerprint] = events
+                self._synthetic_ack_stage_trace_order.append(fingerprint)
+            if len(events) < SYNTHETIC_ACK_STAGE_EVENTS_PER_ID:
+                events.append(event_record)
+
+    def _synthetic_ack_stage_trace_snapshot(self) -> dict[str, Any]:
+        with self._metrics_lock:
+            records = [{"message_id_sha256": fingerprint,
+                "events": [dict(event) for event in self._synthetic_ack_stage_trace[fingerprint]]}
+                for fingerprint in self._synthetic_ack_stage_trace_order
+                if fingerprint in self._synthetic_ack_stage_trace]
+        return {"enabled": self._synthetic_ack_stage_trace_enabled,
+            "message_limit": SYNTHETIC_ACK_STAGE_TRACE_LIMIT,
+            "event_limit_per_message": SYNTHETIC_ACK_STAGE_EVENTS_PER_ID,
+            "captured_message_count": len(records), "records": records}
 
     def _worker_batch_started(self) -> None:
         now = time.monotonic()
@@ -169,6 +241,7 @@ class MqttIngestionConsumer:
     def diagnostic_snapshot(self) -> dict[str, Any]:
         """Return bounded worker/depth/transaction evidence for the protected cloud-test route."""
         now = time.monotonic()
+        sampled_unix_seconds = time.time()
         with self._metrics_lock:
             activity = dict(self._worker_activity)
             metrics = {key: value for key, value in self.metrics.items()
@@ -190,8 +263,10 @@ class MqttIngestionConsumer:
                     "commit_ms", "pool_acquisition_ms"):
             timing[key] = self._timing_summary([float(row[key]) for row in rows
                 if isinstance(row.get(key), (int, float)) and not isinstance(row.get(key), bool)])
-        return {"metrics": metrics, "worker_activity": worker_activity,
-            "persistence_timing": timing, "persistence_timing_window_batches": len(rows)}
+        return {"sampled_unix_seconds": sampled_unix_seconds,
+            "metrics": metrics, "worker_activity": worker_activity,
+            "persistence_timing": timing, "persistence_timing_window_batches": len(rows),
+            "synthetic_ack_stage_trace": self._synthetic_ack_stage_trace_snapshot()}
 
     @staticmethod
     def _identity_key(identity: tuple[str, str, str]) -> str:
@@ -328,8 +403,15 @@ class MqttIngestionConsumer:
                         self._increment_metric("rejected")
                         continue
                     duplicate = bool(outcome.get("duplicate"))
+                    ack_publish_started_ns = None
                     try:
                         # persist_batch returns only after its shared transaction commits.
+                        if not duplicate:
+                            self._record_synthetic_ack_stage(item, "consumer_database_commit_returned",
+                                monotonic_ns=time.monotonic_ns(), sampled_unix_seconds=time.time())
+                        else:
+                            self._record_synthetic_ack_stage(item, "consumer_duplicate_confirmed",
+                                monotonic_ns=time.monotonic_ns(), sampled_unix_seconds=time.time())
                         if self.on_committed and not duplicate:
                             self.on_committed(item.payload, True)
                         if self.before_ack_publish:
@@ -338,15 +420,36 @@ class MqttIngestionConsumer:
                         ack = make_application_ack(secret=self.ack_secrets[key], identity=item.identity,
                             message_id=item.message_id, batch_id=item.batch_id, duplicate=duplicate)
                         topic = topic_for(*item.identity, "ingestion-ack")
-                        info = self.client.publish(topic, json.dumps(ack, separators=(",", ":"), allow_nan=False),
-                                                   qos=1, retain=False)
+                        serialized_ack = json.dumps(ack, separators=(",", ":"), allow_nan=False)
+                        ack_publish_started_ns = time.monotonic_ns()
+                        ack_publish_started_epoch = time.time()
+                        self._record_synthetic_ack_stage(item, "consumer_ack_publish_called",
+                            monotonic_ns=ack_publish_started_ns,
+                            sampled_unix_seconds=ack_publish_started_epoch)
+                        info = self.client.publish(topic, serialized_ack, qos=1, retain=False)
+                        ack_publish_returned_ns = time.monotonic_ns()
+                        ack_publish_returned_epoch = time.time()
+                        return_code = (int(info.rc)
+                            if isinstance(info.rc, int) and not isinstance(info.rc, bool) else None)
+                        self._record_synthetic_ack_stage(item, "consumer_ack_publish_returned",
+                            monotonic_ns=ack_publish_returned_ns,
+                            sampled_unix_seconds=ack_publish_returned_epoch,
+                            duration_ms=(ack_publish_returned_ns - ack_publish_started_ns) / 1_000_000,
+                            paho_return_code=return_code)
                         if info.rc == 0:
                             self._increment_metric("ack_published")
                         else:
                             self._increment_metric("ack_publish_error")
                         self._increment_metric("accepted")
                         if duplicate: self._increment_metric("duplicates")
-                    except Exception:
+                    except Exception as publish_exc:
+                        if ack_publish_started_ns is not None:
+                            exception_monotonic_ns = time.monotonic_ns()
+                            self._record_synthetic_ack_stage(item, "consumer_ack_publish_exception",
+                                monotonic_ns=exception_monotonic_ns,
+                                sampled_unix_seconds=time.time(),
+                                duration_ms=(exception_monotonic_ns - ack_publish_started_ns) / 1_000_000,
+                                exception=publish_exc)
                         # Do not log payloads, message IDs, topics, secrets, SQL, or exception text.
                         self._increment_metric("rejected")
             finally:

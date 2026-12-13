@@ -1172,12 +1172,23 @@ def _sanitize_mqtt_transport_diagnostic(value):
     if not isinstance(value, dict):
         return None
     counters = ("published", "broker_puback", "application_ack", "application_ack_duplicate",
-        "application_ack_timeout", "publish_error", "inflight_max_observed", "send_calls",
-        "busy_skips", "disconnected_skips", "empty_claims", "claimed_batches",
-        "claimed_messages", "active_messages", "max_inflight_configured")
+        "application_ack_timeout", "application_ack_callback_received",
+        "application_ack_callback_valid", "application_ack_callback_unmatched",
+        "application_ack_callback_batch_mismatch", "application_ack_callback_invalid",
+        "application_ack_callback_late", "application_ack_callback_duplicate", "publish_error",
+        "inflight_max_observed", "send_calls", "busy_skips", "disconnected_skips",
+        "empty_claims", "claimed_batches", "claimed_messages", "active_messages",
+        "max_inflight_configured", "ack_subscription_error")
     result = {key: _mqtt_nonnegative_int(value.get(key)) for key in counters}
+    subscribe_rc = value.get("ack_subscription_request_rc")
+    result["ack_subscription_request_rc"] = (subscribe_rc
+        if type(subscribe_rc) is int and -255 <= subscribe_rc <= 255 else None)
     result.update({key: value.get(key) if isinstance(value.get(key), bool) else None
-        for key in ("transport_ready", "network_loop_alive", "send_lock_busy")})
+        for key in ("transport_ready", "network_loop_alive", "send_lock_busy",
+                    "ack_subscription_ready")})
+    reason_codes = value.get("ack_subscription_reason_codes")
+    result["ack_subscription_reason_codes"] = ([code for code in reason_codes[:8]
+        if type(code) is int and 0 <= code <= 255] if isinstance(reason_codes, list) else [])
     for key in ("transport_latency_ms", "application_ack_latency_ms"):
         summary = value.get(key) if isinstance(value.get(key), dict) else {}
         result[key] = {"count": _mqtt_nonnegative_int(summary.get("count")),
@@ -1256,7 +1267,8 @@ def _sanitize_mqtt_consumer_diagnostic(value):
             item = timing.get(metric_name) if isinstance(timing.get(metric_name), dict) else {}
             timing_result[metric_name] = {"count": _mqtt_nonnegative_int(item.get("count")),
                 **{key: _mqtt_nonnegative_number(item.get(key)) for key in ("total", "p50", "p95", "max")}}
-    return {"sample_age_seconds": _mqtt_nonnegative_number(value.get("sample_age_seconds")),
+    return {"sampled_unix_seconds": _mqtt_nonnegative_number(value.get("sampled_unix_seconds")),
+        "sample_age_seconds": _mqtt_nonnegative_number(value.get("sample_age_seconds")),
         "sample_count": _mqtt_nonnegative_int(value.get("sample_count")),
         "enabled": value.get("enabled") if isinstance(value.get("enabled"), bool) else None,
         "connected": value.get("connected") if isinstance(value.get("connected"), bool) else None,
@@ -1429,6 +1441,105 @@ def _sanitize_mqtt_drain_evidence(value):
 
 
 
+def _sanitize_mqtt_ack_stage_trace(value):
+    """Strictly sanitize hashed synthetic-message evidence across the real MQTT ACK path."""
+    if not isinstance(value, dict):
+        return None
+    gateway_events_allowed = {
+        "mqtt_ack_slot_registered", "mqtt_publish_started", "mqtt_publish_called",
+        "mqtt_publish_returned", "mqtt_publish_exception", "mqtt_broker_puback",
+        "mqtt_application_ack_wait_started", "mqtt_application_ack_received",
+        "mqtt_application_ack_timeout", "mqtt_database_commit_confirmed",
+        "sqlite_ack_commit_started", "sqlite_ack_commit_complete", "valid_ack_received",
+        "acknowledged", "duplicate_ack", "retry",
+    }
+    consumer_events_allowed = {
+        "consumer_database_commit_returned", "consumer_duplicate_confirmed",
+        "consumer_ack_publish_called", "consumer_ack_publish_returned",
+        "consumer_ack_publish_exception",
+    }
+    context_keys = {
+        "paho_publish_return_code", "paho_publish_duration_ms",
+        "application_ack_validation_ms", "application_ack_condition_notify_ms",
+        "application_ack_commit_delay_ms", "sqlite_ack_transaction_ms", "sqlite_lock_wait_ms",
+        "application_ack_wait_ms", "retry_attempt_count", "retry_delay_ms", "lease_released",
+        "ack_validation_ok", "ack_correlation_ok", "publish_exception_class",
+    }
+    def safe_context(value):
+        if not isinstance(value, dict):
+            return {}
+        result = {}
+        for key, item in value.items():
+            if key not in context_keys:
+                continue
+            if key in {"ack_validation_ok", "ack_correlation_ok", "lease_released"}:
+                if isinstance(item, bool):
+                    result[key] = item
+            elif key == "publish_exception_class":
+                if isinstance(item, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", item):
+                    result[key] = item
+            elif key == "paho_publish_return_code":
+                if type(item) is int and -255 <= item <= 255:
+                    result[key] = item
+            elif key == "retry_attempt_count":
+                result[key] = _mqtt_nonnegative_int(item)
+            else:
+                result[key] = _mqtt_nonnegative_number(item)
+        return {key: item for key, item in result.items() if item is not None}
+
+    records = []
+    raw_records = value.get("records")
+    for item in raw_records[:256] if isinstance(raw_records, list) else []:
+        if not isinstance(item, dict):
+            continue
+        fingerprint = item.get("message_id_sha256")
+        if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+            continue
+        record = {"message_id_sha256": fingerprint, "gateway_events": [], "consumer_events": []}
+        for side, allowlist, max_events, time_key in (
+                ("gateway_events", gateway_events_allowed, 32, "recorded_at_unix_seconds"),
+                ("consumer_events", consumer_events_allowed, 12, "sampled_unix_seconds")):
+            raw_events = item.get(side)
+            for event in raw_events[:max_events] if isinstance(raw_events, list) else []:
+                if not isinstance(event, dict) or event.get("event") not in allowlist:
+                    continue
+                monotonic_ns = event.get("monotonic_ns")
+                safe = {"event": event["event"],
+                    "monotonic_ns": (monotonic_ns if type(monotonic_ns) is int
+                        and 0 <= monotonic_ns <= 9_223_372_036_854_775_807 else None),
+                    time_key: _mqtt_nonnegative_number(event.get(time_key))}
+                duration = _mqtt_nonnegative_number(event.get("duration_ms"))
+                if duration is not None and duration < 3_600_000:
+                    safe["duration_ms"] = duration
+                context = safe_context(event.get("context"))
+                if context and side == "gateway_events":
+                    safe["context"] = context
+                return_code = event.get("paho_return_code")
+                if side == "consumer_events" and type(return_code) is int and -255 <= return_code <= 255:
+                    safe["paho_return_code"] = return_code
+                exception_class = event.get("exception_class")
+                if side == "consumer_events" and isinstance(exception_class, str) \
+                        and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", exception_class):
+                    safe["exception_class"] = exception_class
+                record[side].append(safe)
+        records.append(record)
+    return {
+        "available": value.get("available") if isinstance(value.get("available"), bool) else None,
+        "enabled": value.get("enabled") if isinstance(value.get("enabled"), bool) else None,
+        "capture_source": "Gateway SQLite audit plus protected API-process MQTT ingestion health",
+        "consumer_publish_semantics": "Paho publish() return code only; not broker PUBACK or Gateway validation",
+        "captured_unix_seconds": _mqtt_nonnegative_number(value.get("captured_unix_seconds")),
+        "message_limit_per_source": min(128,
+            _mqtt_nonnegative_int(value.get("message_limit_per_source"), 128) or 0),
+        "record_limit": min(256, _mqtt_nonnegative_int(value.get("record_limit"), 256) or 0),
+        "gateway_trace_message_count": _mqtt_nonnegative_int(value.get("gateway_trace_message_count"), 128),
+        "consumer_trace_message_count": _mqtt_nonnegative_int(value.get("consumer_trace_message_count"), 128),
+        "matched_consumer_gateway_message_count": _mqtt_nonnegative_int(
+            value.get("matched_consumer_gateway_message_count"), 256),
+        "records": records,
+    }
+
+
 def _sanitize_mqtt_initial_delivery_readiness(value):
     """Strict allowlist for the non-empty, bounded initial-live-delivery gate."""
     if not isinstance(value, dict):
@@ -1579,6 +1690,8 @@ def _sanitize_mqtt_initial_delivery_readiness(value):
             value.get("failure_time_sender_progress")),
         "failure_time_consumer_state": _sanitize_mqtt_consumer_diagnostic(
             value.get("failure_time_consumer_state")),
+        "synthetic_ack_stage_trace": _sanitize_mqtt_ack_stage_trace(
+            value.get("synthetic_ack_stage_trace")),
         "failure_time_paho_summary": _sanitize_mqtt_paho_summary(
             value.get("failure_time_paho_summary")),
         "paho_failure_summary": _sanitize_mqtt_paho_summary(value.get("paho_failure_summary")),
@@ -2642,6 +2755,13 @@ def main():
         readiness_sender_metrics = readiness_sender.get("mqtt_transport_metrics") or {}
         readiness_consumers = [item.get("consumer") for item in readiness_samples
             if isinstance(item, dict) and isinstance(item.get("consumer"), dict)]
+        readiness_last_sample = readiness_samples[-1] if readiness_samples else {}
+        readiness_last_consumer = (readiness_last_sample.get("consumer")
+            if isinstance(readiness_last_sample.get("consumer"), dict) else {})
+        readiness_last_consumer_metrics = readiness_last_consumer.get("metrics") or {}
+        readiness_last_queue = (readiness_last_sample.get("queue")
+            if isinstance(readiness_last_sample.get("queue"), dict) else {})
+        ack_stage_trace = readiness.get("synthetic_ack_stage_trace") or {}
         active_worker_peak = max((item.get("metrics", {}).get("worker_active")
             for item in readiness_consumers if isinstance(item.get("metrics"), dict)
             and type(item["metrics"].get("worker_active")) is int), default=None)
@@ -2675,6 +2795,9 @@ def main():
             f"- Source / application-ACK rates per second: {readiness.get('source_rate_per_second')} / {readiness.get('application_ack_rate_per_second')}; derived pending bound / observed peak / oldest-age guard / peak age: {readiness.get('max_live_pending_bound')} / {readiness_peak_pending} / {readiness_bounds.get('max_oldest_live_pending_age_seconds')} / {readiness_oldest_age_peak} s",
             f"- Sender observations / Gateway-process-alive samples / process-verified healthy sender samples: {readiness.get('sender_observation_count')} / {readiness.get('gateway_process_alive_sample_count')} / {readiness.get('sender_healthy_sample_count')}",
             f"- Fresh sender healthy / network loop / task / published / broker PUBACK: {readiness_sender.get('healthy')} / {readiness_sender.get('network_loop_alive')} / {readiness_sender.get('sender_task_alive')} / {readiness_sender_metrics.get('published')} / {readiness_sender_metrics.get('broker_puback')}",
+            f"- Last readiness ACK counters (observation Unix seconds: SQLite / Gateway sender / API consumer): durable SQLite application ACKs {readiness_last_queue.get('live_application_ack_count')} @ {readiness_last_sample.get('queue_sampled_unix_seconds')} / verified Gateway ACK callbacks {readiness_sender_metrics.get('application_ack_callback_valid')} @ {readiness_sender.get('sampled_unix_seconds')} / consumer ack_published {readiness_last_consumer_metrics.get('ack_published')} @ {readiness_last_consumer.get('sampled_unix_seconds')}",
+            f"- Consumer ack_published is Paho publish() rc=0 only (not broker PUBACK or Gateway validation); Gateway callback-valid counts signed/correlated ACKs, while SQLite counts durable ACK decisions.",
+            f"- Synthetic per-message ACK trace (captured Unix seconds / Gateway records / consumer records / matched / per-source cap): {ack_stage_trace.get('captured_unix_seconds')} / {ack_stage_trace.get('gateway_trace_message_count')} / {ack_stage_trace.get('consumer_trace_message_count')} / {ack_stage_trace.get('matched_consumer_gateway_message_count')} / {ack_stage_trace.get('message_limit_per_source')}; IDs are SHA-256 only.",
             f"- Consumer peak active workers / maximum observed DB transaction duration: {active_worker_peak} / {database_transaction_max} ms",
             f"- Controlled persistence-delay probe enabled / passed / applied vs requested events / single-delay max / total / samples / active-worker samples: {delay_probe.get('enabled')} / {delay_probe.get('passed')} / {delay_probe.get('applied_count')} / {delay_probe.get('requested_delay_count')} / {delay_probe.get('observed_delay_ms')} ms / {delay_probe.get('total_observed_delay_ms')} ms / {delay_probe.get('sample_count_during_delay')} / {delay_probe.get('active_worker_sample_count')}",
             f"- Delay-window peak queue / oldest age / source rate / application-ACK rate: {delay_probe.get('queue_peak_pending_during_delay')} / {delay_probe.get('oldest_pending_age_peak_seconds_during_delay')} s / {delay_probe.get('source_generation_rate_per_second')} / {delay_probe.get('application_ack_rate_per_second')} per second",

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import threading
 import time
@@ -26,18 +27,19 @@ class FakeMqttClient:
         return FakeInfo()
 
 
-def make_payload(message_id=None, identity=IDENTITY):
+def make_payload(message_id=None, identity=IDENTITY, *, source="simulation"):
     return {"schema_version": 1, "message_id": message_id or str(uuid4()),
         "tenant_id": identity[0], "factory_id": identity[1], "gateway_id": identity[2],
         "machine_id": "furnace-melt-01", "timestamp": datetime.now(timezone.utc).isoformat(),
-        "source": "simulation", "quality": "GOOD", "values": {"temperature_actual": 700.0}}
+        "source": source, "quality": "GOOD", "values": {"temperature_actual": 700.0}}
 
 
 def make_consumer(persist, **kwargs):
     allowed = {"/".join(IDENTITY): "gw-demo"}
     consumer = MqttIngestionConsumer(persist=persist, telemetry_model=kwargs.pop("telemetry_model"),
         allowed_gateways=allowed, ack_secrets={"/".join(IDENTITY): ACK_SECRET}, host="localhost", port=18883,
-        username="consumer", password="consumer-test-password", tls_ca_file=None, app_env="test", **kwargs)
+        username="consumer", password="consumer-test-password", tls_ca_file=None,
+        app_env=kwargs.pop("app_env", "test"), **kwargs)
     fake = FakeMqttClient()
     consumer.client = fake
     return consumer, fake
@@ -82,6 +84,38 @@ def test_consumer_commits_before_signed_qos1_nonretained_application_ack():
     verified = validate_application_ack(ack, secret=ACK_SECRET, identity=IDENTITY,
         message_id=body["message_id"], batch_id=envelope["batch_id"])
     assert verified["duplicate"] is False
+    consumer.close()
+
+
+def test_consumer_synthetic_ack_stage_trace_is_hash_only_bounded_and_semantically_distinct(monkeypatch):
+    from backend.app.main import TelemetryIn
+    monkeypatch.setenv("ERPSON_MQTT_SYNTHETIC_ACK_TRACE_ENABLED", "1")
+    consumer, client = make_consumer(lambda _payload: True, telemetry_model=TelemetryIn)
+    # Exercise the trace writer directly; production enables this only for cloud_test plus
+    # the explicit runner flag, while unit tests use the in-memory Paho client.
+    assert consumer._synthetic_ack_stage_trace_enabled is False
+    consumer._synthetic_ack_stage_trace_enabled = True
+    body = make_payload()
+    send(consumer, body)
+    consumer._queue.join()
+    trace = consumer.diagnostic_snapshot()["synthetic_ack_stage_trace"]
+    assert trace["enabled"] is True and trace["message_limit"] == 128
+    assert trace["captured_message_count"] == 1
+    record = trace["records"][0]
+    assert record["message_id_sha256"] == hashlib.sha256(
+        body["message_id"].encode()).hexdigest()
+    event_names = [item["event"] for item in record["events"]]
+    assert event_names == ["consumer_database_commit_returned",
+        "consumer_ack_publish_called", "consumer_ack_publish_returned"]
+    returned = record["events"][-1]
+    assert returned["paho_return_code"] == 0
+    assert "broker_puback" not in returned and "gateway_validated" not in returned
+    assert body["message_id"] not in json.dumps(trace)
+    assert ACK_SECRET not in json.dumps(trace) and "signature" not in json.dumps(trace)
+
+    send(consumer, make_payload(source="opcua"))
+    consumer._queue.join()
+    assert consumer.diagnostic_snapshot()["synthetic_ack_stage_trace"]["captured_message_count"] == 1
     consumer.close()
 
 

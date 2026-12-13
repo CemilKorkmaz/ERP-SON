@@ -331,6 +331,69 @@ def sqlite_mqtt_message_evidence(path: Path, message_id: str) -> dict[str, Any]:
                    for event, recorded_at, duration, remote in rows]}
 
 
+def sqlite_mqtt_synthetic_stage_trace(path: Path, *, max_messages: int = 128) -> dict[str, Any]:
+    """Read a fixed-size, synthetic-UUID-only Gateway ACK-stage trace from its local audit DB."""
+    limit = min(128, max(0, int(max_messages)))
+    if not path.is_file():
+        return {"available": False, "message_limit": limit, "records": []}
+    allowed_events = (
+        "mqtt_ack_slot_registered", "mqtt_publish_started", "mqtt_publish_called",
+        "mqtt_publish_returned", "mqtt_publish_exception", "mqtt_broker_puback",
+        "mqtt_application_ack_wait_started", "mqtt_application_ack_received",
+        "mqtt_application_ack_timeout", "mqtt_database_commit_confirmed",
+        "sqlite_ack_commit_started", "sqlite_ack_commit_complete", "valid_ack_received",
+        "acknowledged", "duplicate_ack", "retry",
+    )
+    try:
+        with sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True, timeout=3) as db:
+            selected = [str(row[0]) for row in db.execute("""
+                SELECT message_id FROM gateway_audit
+                WHERE event='mqtt_ack_slot_registered'
+                GROUP BY message_id ORDER BY min(event_id) LIMIT ?
+            """, (limit,)).fetchall()]
+            rows = []
+            for start in range(0, len(selected), 100):
+                chunk = selected[start:start + 100]
+                placeholders = ",".join("?" for _ in chunk)
+                rows.extend(db.execute(f"""
+                    WITH selected_events AS (
+                        SELECT event_id,event,message_id,recorded_at,monotonic_ns,duration_ms,
+                               batch_fingerprint,context_json,
+                               row_number() OVER (PARTITION BY message_id ORDER BY event_id) AS stage_row
+                        FROM gateway_audit
+                        WHERE message_id IN ({placeholders})
+                          AND event IN ({",".join("?" for _ in allowed_events)})
+                    )
+                    SELECT event_id,event,message_id,recorded_at,monotonic_ns,duration_ms,
+                           batch_fingerprint,context_json
+                    FROM selected_events WHERE stage_row<=? ORDER BY event_id
+                """, (*chunk, *allowed_events, 32)).fetchall())
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        return {"available": False, "message_limit": limit, "records": []}
+    grouped: dict[str, list[dict[str, Any]]] = {message_id: [] for message_id in selected}
+    for _event_id, event, message_id, recorded_at, monotonic_ns, duration_ms, batch_fingerprint, context_json in rows:
+        if message_id not in grouped or event not in allowed_events:
+            continue
+        try:
+            context = json.loads(context_json) if isinstance(context_json, str) else {}
+        except (ValueError, TypeError):
+            context = {}
+        if not isinstance(context, dict):
+            context = {}
+        grouped[message_id].append({
+            "event": str(event),
+            "recorded_at_unix_seconds": float(recorded_at) if isinstance(recorded_at, (int, float)) else None,
+            "monotonic_ns": int(monotonic_ns) if type(monotonic_ns) is int else None,
+            "duration_ms": float(duration_ms) if isinstance(duration_ms, (int, float)) else None,
+            "batch_fingerprint": (str(batch_fingerprint) if isinstance(batch_fingerprint, str) else None),
+            "context": context,
+        })
+    return {"available": True, "message_limit": limit,
+        "captured_message_count": sum(bool(events) for events in grouped.values()),
+        "records": [{"message_id": message_id, "events": events[:32]}
+            for message_id, events in grouped.items() if events]}
+
+
 def db_integrity(path: Path) -> str | None:
     if not path.is_file():
         return None

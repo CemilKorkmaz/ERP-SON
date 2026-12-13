@@ -15,6 +15,10 @@ if str(PROJECT_ROOT) not in sys.path:
 from gateway.shutdown_progress import ShutdownProgress
 
 
+SYNTHETIC_MQTT_STAGE_TRACE_LIMIT = 128
+SYNTHETIC_MQTT_STAGE_EVENTS_PER_ID = 32
+
+
 _AUDIT_CONTEXT_KEYS = frozenset({
     "batch_index", "batch_size", "worker_fingerprint", "lease_active_at_claim",
     "lease_configured_ms", "lease_remaining_ms", "lease_active_at_ack",
@@ -28,7 +32,11 @@ _AUDIT_CONTEXT_KEYS = frozenset({
     "pool_wait_observation", "pool_wait_sample_interval_ms", "loop_lag_last_ms",
     "loop_lag_max_ms", "loop_lag_samples", "sqlite_lock_wait_ms",
     "sqlite_transaction_ms", "ordered_ack_wait_ms", "ordered_ack_wait_started_monotonic_ns",
-    "claim_transaction_ms",
+    "claim_transaction_ms", "paho_publish_return_code", "paho_publish_duration_ms",
+    "application_ack_validation_ms", "application_ack_condition_notify_ms",
+    "application_ack_commit_delay_ms", "sqlite_ack_transaction_ms", "sqlite_lock_wait_ms",
+    "application_ack_wait_ms", "retry_attempt_count", "retry_delay_ms", "lease_released",
+    "ack_validation_ok", "ack_correlation_ok", "publish_exception_class",
     "enqueue_transaction_ms", "delay_seconds_requested", "delay_start_monotonic_ns",
     "delay_end_monotonic_ns", "api_receive_monotonic_ns", "api_complete_monotonic_ns",
     "api_response_sent_monotonic_ns", "response_status", "lease_state_at_claim",
@@ -117,10 +125,16 @@ class MqttRecoveryFailure(RuntimeError):
 
 class StoreAndForward:
     """Durable SQLite queue with additive migration, latest-per-machine live lane and leases."""
-    def __init__(self, path: str = "gateway.sqlite3", audit_enabled: bool = False):
+    def __init__(self, path: str = "gateway.sqlite3", audit_enabled: bool = False, *,
+                 synthetic_stage_diagnostics: bool = False):
+        if synthetic_stage_diagnostics and not audit_enabled:
+            raise ValueError("synthetic MQTT stage diagnostics require explicit E2E auditing")
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, check_same_thread=False, timeout=30)
         self.audit_enabled = audit_enabled
+        self.synthetic_stage_diagnostics = synthetic_stage_diagnostics
+        self._synthetic_stage_trace_ids: set[str] = set()
+        self._synthetic_stage_trace_event_count: dict[str, int] = {}
         self.lock = threading.RLock()
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
@@ -185,6 +199,36 @@ class StoreAndForward:
             (event, message_id, time.time() if recorded_at is None else recorded_at,
              monotonic_ns if monotonic_ns is not None else time.monotonic_ns(), duration_ms,
              remote_utc, batch_fingerprint, lane, context_json))
+
+    def track_synthetic_stage_id(self, message_id: str, payload: Any) -> bool:
+        """Bound per-message trace membership to explicit E2E simulation UUIDs only."""
+        if (not self.synthetic_stage_diagnostics or not self.audit_enabled
+                or not isinstance(message_id, str) or not isinstance(payload, dict)
+                or payload.get("message_id") != message_id or payload.get("source") != "simulation"):
+            return False
+        try:
+            if str(uuid.UUID(message_id)) != message_id:
+                return False
+        except (ValueError, TypeError, AttributeError):
+            return False
+        with self.lock:
+            if message_id in self._synthetic_stage_trace_ids:
+                return True
+            if len(self._synthetic_stage_trace_ids) >= SYNTHETIC_MQTT_STAGE_TRACE_LIMIT:
+                return False
+            self._synthetic_stage_trace_ids.add(message_id)
+            return True
+
+    def _audit_synthetic_stage_locked(self, event: str, message_id: str, *args, **kwargs) -> bool:
+        """Write at most 32 additional trace events per explicitly selected synthetic ID."""
+        if (not self.audit_enabled or message_id not in self._synthetic_stage_trace_ids
+                or self._synthetic_stage_trace_event_count.get(message_id, 0)
+                    >= SYNTHETIC_MQTT_STAGE_EVENTS_PER_ID):
+            return False
+        self._audit_locked(event, message_id, *args, **kwargs)
+        self._synthetic_stage_trace_event_count[message_id] = (
+            self._synthetic_stage_trace_event_count.get(message_id, 0) + 1)
+        return True
 
     def source_read(self, payload: dict[str, Any], manifest_path: str | None = None, *,
                     observation_monotonic_ns: int | None = None,
@@ -389,9 +433,12 @@ class StoreAndForward:
 
     def acknowledged_batch(self, acknowledgements: list[tuple[str, dict[str, Any]]],
                            worker_id: str) -> set[str]:
-        """Durably delete individually validated ACKs with two commits per batch, not per ID."""
+        """Durably delete the signed ACKs currently ready, without waiting for batch peers."""
         deleted: set[str] = set()
+        lock_wait_started_ns = time.monotonic_ns()
         with self.lock:
+            transaction_started_ns = time.monotonic_ns()
+            transaction_started_epoch = time.time()
             for message_id, evidence in acknowledgements:
                 cursor = self.db.execute(
                     "DELETE FROM outbound WHERE message_id=? AND lease_owner=?",
@@ -399,29 +446,74 @@ class StoreAndForward:
                 if cursor.rowcount != 1:
                     continue
                 if self.audit_enabled:
+                    traced = message_id in self._synthetic_stage_trace_ids
+                    batch_fingerprint = evidence.get("batch_fingerprint") if traced else None
+                    if not isinstance(batch_fingerprint, str):
+                        batch_fingerprint = None
+                    if traced:
+                        self._audit_synthetic_stage_locked("sqlite_ack_commit_started", message_id,
+                            monotonic_ns=transaction_started_ns, recorded_at=transaction_started_epoch,
+                            batch_fingerprint=batch_fingerprint,
+                            context={"sqlite_lock_wait_ms":
+                                (transaction_started_ns - lock_wait_started_ns) / 1_000_000})
+                    callback_ns = evidence.get("application_ack_callback_started_monotonic_ns")
+                    if type(callback_ns) is not int:
+                        callback_ns = evidence.get("application_ack_received_monotonic_ns")
+                    callback_epoch = evidence.get("application_ack_callback_started_unix_seconds")
+                    if not isinstance(callback_epoch, (int, float)):
+                        callback_epoch = evidence.get("application_ack_received_unix_seconds")
+                    ack_context = ({
+                        "application_ack_validation_ms": evidence.get("application_ack_validation_ms"),
+                        "application_ack_condition_notify_ms": evidence.get("application_ack_condition_notify_ms"),
+                        "application_ack_wait_ms": evidence.get("application_ack_wait_ms"),
+                        "ack_validation_ok": True, "ack_correlation_ok": True,
+                    } if traced else None)
                     self._audit_locked("mqtt_database_commit_confirmed", message_id,
-                        remote_utc=evidence.get("committed_at"))
+                        remote_utc=evidence.get("committed_at"), batch_fingerprint=batch_fingerprint)
                     self._audit_locked("mqtt_application_ack_received", message_id,
-                        monotonic_ns=evidence.get("application_ack_received_monotonic_ns"),
-                        duration_ms=evidence.get("application_ack_latency_ms"))
-                    self._audit_locked("valid_ack_received", message_id)
-                    self._audit_locked("duplicate_ack" if evidence.get("duplicate") else "acknowledged", message_id)
+                        monotonic_ns=callback_ns,
+                        recorded_at=(callback_epoch if traced else None),
+                        duration_ms=evidence.get("application_ack_latency_ms"),
+                        remote_utc=evidence.get("committed_at"),
+                        batch_fingerprint=batch_fingerprint, context=ack_context)
+                    self._audit_locked("valid_ack_received", message_id,
+                        batch_fingerprint=batch_fingerprint)
+                    self._audit_locked("duplicate_ack" if evidence.get("duplicate") else "acknowledged",
+                        message_id, batch_fingerprint=batch_fingerprint)
                 deleted.add(message_id)
             # This commit is the durable application-ACK decision and queue deletion.
             self.db.commit()
             if deleted and self.audit_enabled:
+                commit_complete_ns = time.monotonic_ns()
+                commit_complete_epoch = time.time()
+                transaction_ms = (commit_complete_ns - transaction_started_ns) / 1_000_000
                 try:
-                    for message_id in deleted:
-                        self._audit_locked("sqlite_ack_commit_complete", message_id)
+                    for message_id, evidence in acknowledgements:
+                        if message_id not in deleted:
+                            continue
+                        if message_id not in self._synthetic_stage_trace_ids:
+                            self._audit_locked("sqlite_ack_commit_complete", message_id)
+                            continue
+                        callback_ns = evidence.get("application_ack_callback_started_monotonic_ns")
+                        if type(callback_ns) is not int:
+                            callback_ns = evidence.get("application_ack_received_monotonic_ns")
+                        commit_delay_ms = ((commit_complete_ns - callback_ns) / 1_000_000
+                            if type(callback_ns) is int and commit_complete_ns >= callback_ns else None)
+                        self._audit_locked("sqlite_ack_commit_complete", message_id,
+                            monotonic_ns=commit_complete_ns, recorded_at=commit_complete_epoch,
+                            duration_ms=transaction_ms,
+                            batch_fingerprint=evidence.get("batch_fingerprint"),
+                            context={"sqlite_ack_transaction_ms": transaction_ms,
+                                "application_ack_commit_delay_ms": commit_delay_ms})
                     self.db.commit()
                 except sqlite3.Error as audit_exc:
                     # The ACK/deletion transaction above is already durable. A secondary
                     # diagnostic-audit failure must not turn it into a retry or lose its count.
                     self.db.rollback()
-                    evidence = _mqtt_failure_evidence(audit_exc, component="gateway",
+                    failure = _mqtt_failure_evidence(audit_exc, component="gateway",
                         operation="ack_completion_audit", stage="sqlite_ack_completion_audit",
                         primary=False)
-                    logging.error("gateway_mqtt_failure %s", json.dumps(evidence,
+                    logging.error("gateway_mqtt_failure %s", json.dumps(failure,
                         sort_keys=True, separators=(",", ":")))
         return deleted
 
@@ -492,9 +584,17 @@ class StoreAndForward:
             else:
                 jittered=.5*(2**min(attempts,9))*(.8+(uuid.uuid4().int%4000)/10000)
                 delay=min(300.0,jittered)
+                retry_started_ns=time.monotonic_ns()
+                retry_started_epoch=time.time()
                 self.db.execute("UPDATE outbound SET attempts=?,last_error=?,retry_after=?,last_attempt_at=?,lease_owner=NULL,lease_until=NULL WHERE message_id=?",
-                    (attempts,error[:500],time.time()+delay,time.time(),message_id))
-                self._audit_locked("retry", message_id)
+                    (attempts,error[:500],retry_started_epoch+delay,retry_started_epoch,message_id))
+                if message_id in self._synthetic_stage_trace_ids:
+                    self._audit_locked("retry", message_id, monotonic_ns=retry_started_ns,
+                        recorded_at=retry_started_epoch, duration_ms=delay*1000,
+                        context={"retry_attempt_count":attempts,"retry_delay_ms":delay*1000,
+                                 "lease_released":True})
+                else:
+                    self._audit_locked("retry", message_id)
             self.db.commit()
 
     def requeue_errors(self, limit: int = 100) -> int:
@@ -620,9 +720,18 @@ class MqttDelivery:
         self._send_lock = threading.Lock()
         self._active: dict[str, dict[str, Any]] = {}
         self._connected = threading.Event()
+        self._subscribe_request_rc: int | None = None
+        self._subscribe_reason_codes: list[int] = []
         self.metrics = {"published": 0, "broker_puback": 0, "application_ack": 0,
                         "application_ack_duplicate": 0, "application_ack_timeout": 0,
-                        "publish_error": 0, "inflight_max_observed": 0,
+                        "application_ack_callback_received": 0,
+                        "application_ack_callback_valid": 0,
+                        "application_ack_callback_unmatched": 0,
+                        "application_ack_callback_batch_mismatch": 0,
+                        "application_ack_callback_invalid": 0,
+                        "application_ack_callback_late": 0,
+                        "application_ack_callback_duplicate": 0,
+                        "ack_subscription_error": 0, "publish_error": 0, "inflight_max_observed": 0,
                         "send_calls": 0, "busy_skips": 0, "disconnected_skips": 0,
                         "empty_claims": 0, "claimed_batches": 0, "claimed_messages": 0,
                         "transport_latency_ms": [], "application_ack_latency_ms": []}
@@ -656,6 +765,15 @@ class MqttDelivery:
             "application_ack": self.metrics["application_ack"],
             "application_ack_duplicate": self.metrics["application_ack_duplicate"],
             "application_ack_timeout": self.metrics["application_ack_timeout"],
+            **{key: int(self.metrics.get(key, 0)) for key in (
+                "application_ack_callback_received", "application_ack_callback_valid",
+                "application_ack_callback_unmatched", "application_ack_callback_batch_mismatch",
+                "application_ack_callback_invalid", "application_ack_callback_late",
+                "application_ack_callback_duplicate")},
+            "ack_subscription_request_rc": getattr(self, "_subscribe_request_rc", None),
+            "ack_subscription_reason_codes": list(getattr(self, "_subscribe_reason_codes", [])),
+            "ack_subscription_ready": self._connected.is_set(),
+            "ack_subscription_error": int(self.metrics.get("ack_subscription_error", 0)),
             "publish_error": self.metrics["publish_error"],
             "last_failure": dict(self.metrics.get("last_failure", {})) or None,
             "inflight_max_observed": self.metrics["inflight_max_observed"],
@@ -681,17 +799,34 @@ class MqttDelivery:
                 "p95": self._percentile(self.metrics["application_ack_latency_ms"], .95),
                 "max": max(self.metrics["application_ack_latency_ms"], default=None)}}
 
+    @staticmethod
+    def _mqtt_reason_code_value(reason_code: Any) -> int | None:
+        value = getattr(reason_code, "value", reason_code)
+        return int(value) if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 255 else None
+
     def _on_connect(self, client, _userdata, _flags, reason_code, _properties):
-        if reason_code != 0:
+        if self._mqtt_reason_code_value(reason_code) != 0:
             self._connected.clear()
             return
         self._connected.clear()
         result, mid = client.subscribe(self.ack_topic, qos=1)
-        if result == 0: self._subscribe_mid = mid
+        self._subscribe_request_rc = (int(result)
+            if isinstance(result, int) and not isinstance(result, bool) else None)
+        if result == 0:
+            self._subscribe_mid = mid
+        else:
+            self.metrics["ack_subscription_error"] = self.metrics.get("ack_subscription_error", 0) + 1
 
     def _on_subscribe(self, _client, _userdata, mid, reason_codes, _properties):
-        if mid == getattr(self, "_subscribe_mid", None) and reason_codes and all(code < 0x80 for code in reason_codes):
+        if mid != getattr(self, "_subscribe_mid", None):
+            return
+        values = [self._mqtt_reason_code_value(code) for code in (reason_codes or [])]
+        self._subscribe_reason_codes = [value for value in values if value is not None][:8]
+        if values and all(value is not None and value < 0x80 for value in values):
             self._connected.set()
+        else:
+            self._connected.clear()
+            self.metrics["ack_subscription_error"] = self.metrics.get("ack_subscription_error", 0) + 1
 
     def _on_disconnect(self, _client, _userdata, _disconnect_flags, _reason_code, _properties):
         self._connected.clear()
@@ -700,27 +835,81 @@ class MqttDelivery:
 
     def _on_message(self, _client, _userdata, message):
         from mqtt_protocol import parse_topic, validate_application_ack
+
+        callback_started_ns = time.monotonic_ns()
+        callback_started_monotonic = callback_started_ns / 1_000_000_000
+        callback_started_epoch = time.time()
+        with self._condition:
+            self.metrics["application_ack_callback_received"] = (
+                self.metrics.get("application_ack_callback_received", 0) + 1)
         try:
             if message.retain or message.qos != 1 or message.topic != self.ack_topic:
+                with self._condition:
+                    self.metrics["application_ack_callback_invalid"] = (
+                        self.metrics.get("application_ack_callback_invalid", 0) + 1)
                 return
             if len(message.payload) > 8192:
+                with self._condition:
+                    self.metrics["application_ack_callback_invalid"] = (
+                        self.metrics.get("application_ack_callback_invalid", 0) + 1)
                 return
             ack = json.loads(message.payload)
             identity = parse_topic(message.topic, "ingestion-ack")
             if identity != self.identity or not isinstance(ack, dict):
+                with self._condition:
+                    self.metrics["application_ack_callback_invalid"] = (
+                        self.metrics.get("application_ack_callback_invalid", 0) + 1)
                 return
             message_id, batch_id = ack.get("message_id"), ack.get("batch_id")
             with self._condition:
                 active = self._active.get(message_id)
-                if not active or active["batch_id"] != batch_id:
+                if not active:
+                    self.metrics["application_ack_callback_unmatched"] = (
+                        self.metrics.get("application_ack_callback_unmatched", 0) + 1)
                     return
-                verified = validate_application_ack(ack, secret=self.ack_secret, identity=self.identity,
-                    message_id=message_id, batch_id=batch_id)
+                if active.get("batch_id") != batch_id:
+                    self.metrics["application_ack_callback_batch_mismatch"] = (
+                        self.metrics.get("application_ack_callback_batch_mismatch", 0) + 1)
+                    return
+                validation_started_ns = time.monotonic_ns()
+                try:
+                    verified = validate_application_ack(ack, secret=self.ack_secret,
+                        identity=self.identity, message_id=message_id, batch_id=batch_id)
+                except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+                    self.metrics["application_ack_callback_invalid"] = (
+                        self.metrics.get("application_ack_callback_invalid", 0) + 1)
+                    return
+                validated_ns = time.monotonic_ns()
+                ack_deadline = active.get("application_ack_deadline_monotonic")
+                if (active.get("application_ack_timed_out") is True
+                        or (isinstance(ack_deadline, (int, float))
+                            and callback_started_monotonic > ack_deadline)):
+                    active["application_ack_timed_out"] = True
+                    self.metrics["application_ack_callback_late"] = (
+                        self.metrics.get("application_ack_callback_late", 0) + 1)
+                    return
+                if active.get("ack") is not None:
+                    self.metrics["application_ack_callback_duplicate"] = (
+                        self.metrics.get("application_ack_callback_duplicate", 0) + 1)
+                    return
                 active["ack"] = verified
-                ack_received_at = time.monotonic()
-                active["application_ack_received_monotonic"] = ack_received_at
+                active["application_ack_received_monotonic"] = callback_started_monotonic
+                active["application_ack_received_monotonic_ns"] = callback_started_ns
+                active["application_ack_received_unix_seconds"] = callback_started_epoch
+                active["application_ack_callback_started_monotonic_ns"] = callback_started_ns
+                active["application_ack_callback_started_unix_seconds"] = callback_started_epoch
+                active["application_ack_validation_complete_monotonic_ns"] = validated_ns
+                active["application_ack_validation_ms"] = max(
+                    0.0, (validated_ns - validation_started_ns) / 1_000_000)
+                active["application_ack_condition_notify_ms"] = max(
+                    0.0, (time.monotonic_ns() - validated_ns) / 1_000_000)
+                self.metrics["application_ack_callback_valid"] = (
+                    self.metrics.get("application_ack_callback_valid", 0) + 1)
                 self._condition.notify_all()
         except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+            with self._condition:
+                self.metrics["application_ack_callback_invalid"] = (
+                    self.metrics.get("application_ack_callback_invalid", 0) + 1)
             return
 
     def _claim_fair(self, owner: str):
@@ -766,105 +955,260 @@ class MqttDelivery:
         self.metrics["claimed_batches"] += 1
         self.metrics["claimed_messages"] += len(batch)
         batch_id = str(uuid.uuid4())
+        trace_ids: set[str] = set()
+        track_trace_id = getattr(self.store, "track_synthetic_stage_id", None)
+        if callable(track_trace_id):
+            for message_id, payload in batch:
+                if track_trace_id(message_id, payload):
+                    trace_ids.add(message_id)
+        batch_fingerprint = (_batch_fingerprint([message_id for message_id, _payload in batch])
+            if trace_ids else None)
         now = time.monotonic()
+        registered_ns = time.monotonic_ns()
+        registered_epoch = time.time()
         with self._condition:
             for message_id, _payload in batch:
                 self._active[message_id] = {"batch_id": batch_id, "ack": None, "worker_id": owner,
-                                            "published_at": now, "puback": False}
+                    "published_at": now, "published_monotonic_ns": registered_ns,
+                    "ack_slot_registered_monotonic_ns": registered_ns,
+                    "ack_slot_registered_unix_seconds": registered_epoch, "puback": False,
+                    "ack_commit_started": False, "application_ack_timed_out": False}
             self.metrics["inflight_max_observed"] = max(self.metrics["inflight_max_observed"], len(batch))
         published = []
+        publish_audit_events = []
         stage = "publish_audit"
+        def persist_publish_audit_events() -> None:
+            if not self.store.audit_enabled or not publish_audit_events:
+                return
+            with self.store.lock:
+                for event in publish_audit_events:
+                    self.store._audit_synthetic_stage_locked("mqtt_publish_called", event["message_id"],
+                        monotonic_ns=event["started_ns"], recorded_at=event["started_epoch"],
+                        batch_fingerprint=batch_fingerprint)
+                    duration_ms = max(0.0,
+                        (event["completed_ns"] - event["started_ns"]) / 1_000_000)
+                    if event.get("exception_class"):
+                        self.store._audit_synthetic_stage_locked("mqtt_publish_exception", event["message_id"],
+                            monotonic_ns=event["completed_ns"], recorded_at=event["completed_epoch"],
+                            duration_ms=duration_ms, batch_fingerprint=batch_fingerprint,
+                            context={"publish_exception_class": event["exception_class"],
+                                "paho_publish_duration_ms": duration_ms})
+                    else:
+                        self.store._audit_synthetic_stage_locked("mqtt_publish_returned", event["message_id"],
+                            monotonic_ns=event["completed_ns"], recorded_at=event["completed_epoch"],
+                            duration_ms=duration_ms, batch_fingerprint=batch_fingerprint,
+                            context={"paho_publish_return_code": event["return_code"],
+                                "paho_publish_duration_ms": duration_ms})
+                self.store.db.commit()
+            publish_audit_events.clear()
         try:
             if self.store.audit_enabled:
                 with self.store.lock:
                     for message_id, _payload in batch:
-                        self.store._audit_locked("mqtt_publish_started", message_id)
+                        if message_id in trace_ids:
+                            self.store._audit_synthetic_stage_locked("mqtt_ack_slot_registered", message_id,
+                                monotonic_ns=registered_ns, recorded_at=registered_epoch,
+                                batch_fingerprint=batch_fingerprint)
+                        self.store._audit_locked("mqtt_publish_started", message_id,
+                            monotonic_ns=registered_ns, recorded_at=registered_epoch)
                     self.store.db.commit()
             for message_id, payload in batch:
                 stage = "telemetry_envelope_encode"
                 envelope = telemetry_envelope(payload, batch_id)
                 serialized = json.dumps(envelope, separators=(",", ":"), allow_nan=False)
                 published_at = time.monotonic()
+                publish_started_ns = time.monotonic_ns()
+                publish_started_epoch = time.time()
+                with self._condition:
+                    active = self._active.get(message_id)
+                    if active and active.get("batch_id") == batch_id:
+                        active["published_at"] = published_at
+                        active["published_monotonic_ns"] = publish_started_ns
                 stage = "mqtt_publish"
                 try:
                     info = self.client.publish(self.telemetry_topic, serialized, qos=1, retain=False)
                 except (OSError, TimeoutError, ConnectionError) as publish_exc:
                     # Paho can raise on connection/queue state as well as return a nonzero rc.
                     # Keep only the exception type; never serialize its text.
+                    completed_ns = time.monotonic_ns()
+                    completed_epoch = time.time()
+                    if message_id in trace_ids:
+                        publish_audit_events.append({"message_id": message_id,
+                            "started_ns": publish_started_ns, "started_epoch": publish_started_epoch,
+                            "completed_ns": completed_ns, "completed_epoch": completed_epoch,
+                            "return_code": None, "exception_class": type(publish_exc).__name__})
+                        persist_publish_audit_events()
                     raise MqttPublishFailure(None, None, type(publish_exc).__name__, True) from publish_exc
+                except Exception as publish_exc:
+                    completed_ns = time.monotonic_ns()
+                    completed_epoch = time.time()
+                    if message_id in trace_ids:
+                        publish_audit_events.append({"message_id": message_id,
+                            "started_ns": publish_started_ns, "started_epoch": publish_started_epoch,
+                            "completed_ns": completed_ns, "completed_epoch": completed_epoch,
+                            "return_code": None, "exception_class": type(publish_exc).__name__})
+                        persist_publish_audit_events()
+                    raise
+                publish_returned_ns = time.monotonic_ns()
+                publish_returned_epoch = time.time()
                 return_code = int(info.rc)
+                if message_id in trace_ids:
+                    publish_audit_events.append({"message_id": message_id,
+                        "started_ns": publish_started_ns, "started_epoch": publish_started_epoch,
+                        "completed_ns": publish_returned_ns, "completed_epoch": publish_returned_epoch,
+                        "return_code": return_code})
                 if return_code != 0:
+                    persist_publish_audit_events()
                     symbol, recoverable = _paho_result_details(return_code)
                     raise MqttPublishFailure(return_code, symbol, "PahoReturnCode", recoverable)
-                with self._condition:
-                    if message_id in self._active:
-                        self._active[message_id]["published_at"] = published_at
-                published.append((message_id, info, published_at))
+                published.append((message_id, info, published_at, publish_started_ns))
                 self.metrics["published"] += 1
+            persist_publish_audit_events()
             # PUBACK is tracked as transport evidence only. It never authorizes SQLite deletion.
             stage = "puback_wait"
             puback_deadline = time.monotonic() + self.puback_timeout
             puback_audit_events = []
-            for message_id, info, started in published:
+            for message_id, info, started, started_ns in published:
                 remaining = max(0.0, puback_deadline - time.monotonic())
                 try:
                     info.wait_for_publish(timeout=remaining)
                 except (ValueError, RuntimeError):
                     pass
                 if info.is_published():
+                    observed_ns = time.monotonic_ns()
+                    observed_epoch = time.time()
                     with self._condition:
                         active = self._active.get(message_id)
                         if active and active["batch_id"] == batch_id:
                             active["puback"] = True
-                    latency_ms = max(0.0, (time.monotonic()-started)*1000)
+                            active["telemetry_puback_monotonic_ns"] = observed_ns
+                    latency_ms = max(0.0, (observed_ns - started_ns) / 1_000_000)
                     self.metrics["broker_puback"] += 1
                     self._record_sample("transport_latency_ms", latency_ms)
                     if self.store.audit_enabled:
-                        puback_audit_events.append((message_id, latency_ms))
+                        puback_audit_events.append((message_id, latency_ms, observed_ns, observed_epoch))
             if puback_audit_events:
                 stage = "puback_audit"
                 with self.store.lock:
-                    for message_id, latency_ms in puback_audit_events:
-                        self.store._audit_locked("mqtt_broker_puback", message_id, duration_ms=latency_ms)
+                    for message_id, latency_ms, observed_ns, observed_epoch in puback_audit_events:
+                        self.store._audit_locked("mqtt_broker_puback", message_id,
+                            monotonic_ns=observed_ns, recorded_at=observed_epoch,
+                            duration_ms=latency_ms,
+                            batch_fingerprint=(batch_fingerprint if message_id in trace_ids else None))
                     self.store.db.commit()
             stage = "application_ack_wait"
-            ack_deadline = time.monotonic() + self.app_ack_timeout
+            ack_wait_started_monotonic = time.monotonic()
+            ack_wait_started_ns = time.monotonic_ns()
+            ack_wait_started_epoch = time.time()
+            ack_deadline = ack_wait_started_monotonic + self.app_ack_timeout
             with self._condition:
-                while time.monotonic() < ack_deadline and any(
-                        self._active.get(mid, {}).get("ack") is None for mid, _ in batch):
-                    self._condition.wait(timeout=min(.1, max(0.0, ack_deadline-time.monotonic())))
-            accepted_acks = []
-            timed_out_ids = []
-            for message_id, _payload in batch:
-                with self._condition:
+                for message_id, _payload in batch:
                     active = self._active.get(message_id)
-                    ack = active.get("ack") if active and active["batch_id"] == batch_id else None
-                    ack_received = active.get("application_ack_received_monotonic") if active else None
-                    published_at = active.get("published_at", now) if active else now
-                if ack:
-                    evidence = dict(ack)
-                    if isinstance(ack_received, (int, float)):
-                        evidence["application_ack_received_monotonic_ns"] = int(ack_received * 1_000_000_000)
-                        evidence["application_ack_latency_ms"] = max(0.0, (ack_received-published_at)*1000)
-                    accepted_acks.append((message_id, evidence))
-                else:
-                    timed_out_ids.append(message_id)
-            stage = "sqlite_ack_commit"
-            deleted_ids = self.store.acknowledged_batch(accepted_acks, worker_id=owner)
-            # The Store returns only after the SQLite deletion transaction is committed.
-            # Set this before ancillary metrics/retry bookkeeping so committed ACKs survive errors.
-            acknowledged = len(deleted_ids)
-            for message_id, evidence in accepted_acks:
-                if message_id not in deleted_ids:
-                    self.store.failed(message_id, "application_ack_timeout", worker_id=owner)
-                    self.metrics["application_ack_timeout"] += 1
-                    continue
-                self.metrics["application_ack"] += 1
-                if evidence.get("duplicate"):
-                    self.metrics["application_ack_duplicate"] += 1
-                latency_ms = evidence.get("application_ack_latency_ms")
-                if isinstance(latency_ms, (int, float)):
-                    self._record_sample("application_ack_latency_ms", latency_ms)
+                    if active and active.get("batch_id") == batch_id:
+                        active["application_ack_wait_started_monotonic"] = ack_wait_started_monotonic
+                        active["application_ack_wait_started_monotonic_ns"] = ack_wait_started_ns
+                        active["application_ack_wait_started_unix_seconds"] = ack_wait_started_epoch
+                        active["application_ack_deadline_monotonic"] = ack_deadline
+            if trace_ids and self.store.audit_enabled:
+                with self.store.lock:
+                    for message_id in trace_ids:
+                        self.store._audit_synthetic_stage_locked("mqtt_application_ack_wait_started", message_id,
+                            monotonic_ns=ack_wait_started_ns, recorded_at=ack_wait_started_epoch,
+                            batch_fingerprint=batch_fingerprint)
+                    self.store.db.commit()
+            timed_out_ids = []
+            timeout_observed_ns = None
+            timeout_observed_epoch = None
+            while True:
+                accepted_acks = []
+                unresolved_ids = []
+                with self._condition:
+                    for message_id, _payload in batch:
+                        active = self._active.get(message_id)
+                        if not active or active.get("batch_id") != batch_id:
+                            continue
+                        if active.get("ack") is not None and not active.get("ack_commit_started"):
+                            active["ack_commit_started"] = True
+                            evidence = dict(active["ack"])
+                            callback_ns = active.get("application_ack_callback_started_monotonic_ns")
+                            if type(callback_ns) is not int:
+                                callback_ns = active.get("application_ack_received_monotonic_ns")
+                            callback_epoch = active.get("application_ack_callback_started_unix_seconds")
+                            if not isinstance(callback_epoch, (int, float)):
+                                callback_epoch = active.get("application_ack_received_unix_seconds")
+                            wait_started_ns = active.get("application_ack_wait_started_monotonic_ns")
+                            wait_ms = ((callback_ns - wait_started_ns) / 1_000_000
+                                if type(callback_ns) is int and type(wait_started_ns) is int
+                                and callback_ns >= wait_started_ns else None)
+                            published_at = active.get("published_at", now)
+                            evidence.update({
+                                "application_ack_received_monotonic_ns": callback_ns,
+                                "application_ack_received_unix_seconds": callback_epoch,
+                                "application_ack_callback_started_monotonic_ns": callback_ns,
+                                "application_ack_callback_started_unix_seconds": callback_epoch,
+                                "application_ack_validation_ms": active.get("application_ack_validation_ms"),
+                                "application_ack_condition_notify_ms": active.get("application_ack_condition_notify_ms"),
+                                "application_ack_wait_ms": wait_ms,
+                                "application_ack_latency_ms": max(0.0,
+                                    (active.get("application_ack_received_monotonic", published_at)
+                                     - published_at) * 1000),
+                                "batch_fingerprint": batch_fingerprint if message_id in trace_ids else None,
+                            })
+                            accepted_acks.append((message_id, evidence))
+                        elif active.get("ack") is None:
+                            unresolved_ids.append(message_id)
+                    remaining = ack_deadline - time.monotonic()
+                    if not accepted_acks:
+                        if not unresolved_ids:
+                            break
+                        if remaining <= 0:
+                            for message_id in unresolved_ids:
+                                active = self._active.get(message_id)
+                                if active and active.get("batch_id") == batch_id:
+                                    active["application_ack_timed_out"] = True
+                            timed_out_ids = unresolved_ids
+                            timeout_observed_ns = time.monotonic_ns()
+                            timeout_observed_epoch = time.time()
+                            break
+                        self._condition.wait(timeout=min(.1, max(0.0, remaining)))
+                        continue
+                # Persist every valid ACK currently available, even if another ID in the
+                # same claimed batch has not responded. SQLite remains the commit authority.
+                stage = "sqlite_ack_commit"
+                deleted_ids = self.store.acknowledged_batch(accepted_acks, worker_id=owner)
+                # Keep the durable count current before metrics or retry bookkeeping can fail.
+                acknowledged += len(deleted_ids)
+                for message_id, evidence in accepted_acks:
+                    if message_id not in deleted_ids:
+                        self.store.failed(message_id, "application_ack_timeout", worker_id=owner)
+                        self.metrics["application_ack_timeout"] += 1
+                        continue
+                    self.metrics["application_ack"] += 1
+                    if evidence.get("duplicate"):
+                        self.metrics["application_ack_duplicate"] += 1
+                    latency_ms = evidence.get("application_ack_latency_ms")
+                    if isinstance(latency_ms, (int, float)):
+                        self._record_sample("application_ack_latency_ms", latency_ms)
+                with self._condition:
+                    for message_id, _evidence in accepted_acks:
+                        active = self._active.get(message_id)
+                        if active and active.get("batch_id") == batch_id:
+                            active["ack_commit_complete"] = message_id in deleted_ids
+                    self._condition.notify_all()
+                stage = "application_ack_wait"
+            if timed_out_ids and timeout_observed_ns is not None and trace_ids:
+                elapsed_wait_ms = max(0.0,
+                    (timeout_observed_ns - ack_wait_started_ns) / 1_000_000)
+                with self.store.lock:
+                    for message_id in timed_out_ids:
+                        if message_id in trace_ids:
+                            self.store._audit_synthetic_stage_locked("mqtt_application_ack_timeout", message_id,
+                                monotonic_ns=timeout_observed_ns,
+                                recorded_at=timeout_observed_epoch,
+                                duration_ms=elapsed_wait_ms,
+                                batch_fingerprint=batch_fingerprint,
+                                context={"application_ack_wait_ms": elapsed_wait_ms})
+                    self.store.db.commit()
             for message_id in timed_out_ids:
                 self.store.failed(message_id, "application_ack_timeout", worker_id=owner)
                 self.metrics["application_ack_timeout"] += 1
@@ -1712,8 +2056,16 @@ def run_http_gateway(config_path: str) -> None:
         if os.getenv("APP_ENV","local").lower() not in {"local","demo","test"}:
             raise RuntimeError("GATEWAY_TOKEN is required outside local/demo/test mode")
         token="demo-gateway-token"
+    audit_enabled = bool(config.get("e2e_audit_enabled", False))
+    synthetic_stage_diagnostics = config.get("synthetic_mqtt_stage_diagnostics", False)
+    if type(synthetic_stage_diagnostics) is not bool:
+        raise ValueError("synthetic MQTT stage diagnostic flag must be boolean")
+    if synthetic_stage_diagnostics and (
+            not audit_enabled or transport != "mqtt" or os.getenv("APP_ENV", "local").lower() != "cloud_test"):
+        raise RuntimeError("synthetic MQTT stage diagnostics are restricted to audited cloud tests")
     store=StoreAndForward(config.get("sqlite_path","gateway-data/gateway.sqlite3"),
-        audit_enabled=bool(config.get("e2e_audit_enabled",False)))
+        audit_enabled=audit_enabled,
+        synthetic_stage_diagnostics=synthetic_stage_diagnostics)
     stats=GatewayMetrics()
     delivery=create_delivery(config, store, token)
     logging.info("gateway_start transport=%s tenant=%s factory=%s gateway=%s poll_interval_s=%s batch_size=%s concurrency=%s queue=%s",
