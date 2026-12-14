@@ -1470,23 +1470,51 @@ def create_machine(body: MachineCreate, user: UserContext = Depends(current_user
         return {"id":machine.id,"tenant_id":machine.tenant_id,"factory_id":machine.factory_id,
                 "name":machine.name,"machine_type":machine.machine_type,"is_active":machine.is_active}
 
+def _validate_history_window(start_at: datetime | None, end_at: datetime | None) -> None:
+    if start_at is None and end_at is None:
+        return
+    if (start_at is None or end_at is None or start_at.utcoffset() is None
+            or end_at.utcoffset() is None):
+        raise HTTPException(422, "Both history bounds must include a timezone")
+    if not 0 < (end_at - start_at).total_seconds() <= 86400:
+        raise HTTPException(422, "History range must be positive and at most 24 hours")
+
+
 @app.get("/api/telemetry/history")
 def history(machine_id: str = Query(min_length=1), limit: int = Query(300, ge=1, le=5000),
-           user: UserContext = Depends(current_user)) -> list[dict[str, Any]]:
+           user: UserContext = Depends(current_user),
+           start_at: datetime | None = None, end_at: datetime | None = None) -> list[dict[str, Any]]:
     with SessionLocal() as db:
         machine = db.get(Machine, machine_id)
         if not machine or not user.can_access_factory(machine.tenant_id, machine.factory_id):
             raise HTTPException(404, "Machine not found")
-        rows = db.scalars(select(Telemetry).where(Telemetry.tenant_id == machine.tenant_id,
-                Telemetry.machine_id == machine_id).order_by(Telemetry.timestamp.desc()).limit(limit)).all()
+        _validate_history_window(start_at, end_at)
+        query = select(Telemetry).where(Telemetry.tenant_id == machine.tenant_id,
+                Telemetry.factory_id == machine.factory_id, Telemetry.machine_id == machine_id)
+        if start_at is not None and end_at is not None:
+            query = query.where(Telemetry.timestamp >= start_at.astimezone(timezone.utc),
+                                Telemetry.timestamp <= end_at.astimezone(timezone.utc))
+        rows = db.scalars(query.order_by(Telemetry.timestamp.desc(), Telemetry.message_id.desc()).limit(limit)).all()
         return [_serialize(r) for r in reversed(rows)]
 
 @app.get("/api/alarms")
-def alarms(user: UserContext = Depends(current_user)) -> list[dict[str, Any]]:
-    if not user.tenant_ids and not user.platform_admin: return []
+def alarms(user: UserContext = Depends(current_user), machine_id: str | None = Query(None, min_length=1),
+           start_at: datetime | None = None, end_at: datetime | None = None) -> list[dict[str, Any]]:
+    _validate_history_window(start_at, end_at)
     with SessionLocal() as db:
         query=select(AlarmEvent)
-        if not user.platform_admin: query=query.where(AlarmEvent.tenant_id.in_(user.tenant_ids))
+        if machine_id is not None:
+            machine = db.get(Machine, machine_id)
+            if not machine or not user.can_access_factory(machine.tenant_id, machine.factory_id):
+                raise HTTPException(404, "Machine not found")
+            query=query.where(AlarmEvent.tenant_id == machine.tenant_id,
+                              AlarmEvent.factory_id == machine.factory_id, AlarmEvent.machine_id == machine_id)
+        elif not user.platform_admin:
+            if not user.tenant_ids: return []
+            query=query.where(AlarmEvent.tenant_id.in_(user.tenant_ids))
+        if start_at is not None and end_at is not None:
+            query=query.where(AlarmEvent.started_at <= end_at.astimezone(timezone.utc),
+                (AlarmEvent.ended_at.is_(None) | (AlarmEvent.ended_at >= start_at.astimezone(timezone.utc))))
         rows=db.scalars(query.order_by(AlarmEvent.started_at.desc()).limit(500)).all()
         return [{"id":a.id,"tenant_id":a.tenant_id,"factory_id":a.factory_id,"machine_id":a.machine_id,
             "alarm_code":a.alarm_code,"title":a.title,"source":a.source,"severity":a.severity,

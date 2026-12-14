@@ -91,6 +91,38 @@ try {
   await page.getByLabel('Makine durum filtresi').selectOption('all');
   await page.getByRole('button',{name:'Bekletme Fırını 01 trendini göster'}).click();
   assert.equal(await page.getByLabel('Trend makinesi').inputValue(),hold);
+  // Machine detail performs a separate, bounded historical query.
+  const detailRows=[machine(hold,600,new Date(Date.now()-120000).toISOString()),
+    machine(hold,700,new Date(Date.now()-60000).toISOString()),
+    machine(hold,999,new Date(Date.now()-30000).toISOString(),'BAD')];
+  await page.route('**/api/telemetry/history?*',route=>{
+    const q=new URL(route.request().url()).searchParams;
+    if(q.has('start_at')){
+      assert.ok(q.has('end_at'));assert.equal(q.get('limit'),'5000');
+      return route.fulfill({json:detailRows});
+    }
+    return route.fulfill({json:rows.filter(r=>r.machine_id===q.get('machine_id'))});
+  });
+  await page.route('**/api/alarms?*',route=>{
+    const q=new URL(route.request().url()).searchParams;
+    assert.equal(q.get('machine_id'),hold);
+    return route.fulfill({json:[{id:'detail-alarm',machine_id:hold,tenant_id:'synthetic-tenant',factory_id:'synthetic-factory',title:'Test alarmı',status:'ended',severity:'warning',timestamp:old,ended_at:recent}]});
+  });
+  await page.getByRole('button',{name:'Bekletme Fırını 01 detayını aç'}).click();
+  await page.getByRole('heading',{name:'Bekletme Fırını 01',exact:true}).waitFor();
+  const stats=page.getByTestId('history-statistics');
+  await stats.getByText('650,0 °C',{exact:true}).waitFor();
+  assert.match(await stats.innerText(),/2 \/ 3/);
+  assert.doesNotMatch(await stats.innerText(),/999/);
+  await page.getByText('Test alarmı',{exact:true}).waitFor();
+  const rangeResponse=page.waitForResponse(r=>r.url().includes('/api/telemetry/history?')&&new URL(r.url()).searchParams.has('start_at'));
+  await page.getByLabel('Geçmiş veri aralığı').selectOption('60');
+  const ranged=new URL((await rangeResponse).url()).searchParams;
+  assert.equal(Date.parse(ranged.get('end_at'))-Date.parse(ranged.get('start_at')),3600000);
+  await stats.getByText('650,0 °C',{exact:true}).waitFor();
+  await page.getByRole('button',{name:'Genel bakışa dön'}).click();
+  await holdRow.waitFor();
+  console.log('Machine detail regression passed: scoped history, range, GOOD-only statistics, alarm history and return navigation.');
   await page.setViewportSize({width:390,height:844});
   await page.getByRole('button',{name:'Menüyü aç'}).click();
   await page.getByRole('link',{name:'Fırınlar',exact:true}).click();
