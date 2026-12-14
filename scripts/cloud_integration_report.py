@@ -2439,21 +2439,26 @@ def main():
     recovery_reconciliation = sanitized_gateway_offline_recovery.get("durable_reconciliation") or {}
     gateway_soak_tested = gateway_soak is not None
     gateway_mqtt_tested = gateway_mqtt is not None
+    preflight_passed = bool(args.preflight_passed_file and Path(args.preflight_passed_file).is_file())
     try:
         gateway_mqtt_validator_failures = (evaluate_mqtt_acceptance(gateway_mqtt)
             if gateway_mqtt_tested else [])
     except Exception:
         # The report writer is an independent acceptance boundary; malformed evidence fails closed.
         gateway_mqtt_validator_failures = ["independent_validator_error"]
-    gateway_mqtt_acceptance_passed = (gateway_mqtt_tested and not gateway_mqtt_validator_failures
+    # Technical acceptance is evaluated during the protected run. Human review
+    # occurs afterwards and must not be synthesized by the report generator.
+    gateway_mqtt_acceptance_passed = (gateway_mqtt_tested and preflight_passed
+        and not gateway_mqtt_validator_failures
+        and sanitized_gateway_mqtt.get("profile") == "phase252_gateway_mqtt"
+        and sanitized_gateway_mqtt.get("workload_started") is True
         and sanitized_gateway_mqtt.get("status") == "passed"
         and gateway_mqtt.get("passed") is True and gateway_mqtt.get("cleanup_succeeded") is True
         and gateway_mqtt.get("secret_free") is True and gateway_mqtt.get("sqlite_integrity") == "ok"
         and all(sanitized_gateway_mqtt.get("final_queue_measurements", {}).get(key) == 0
                 for key in PHASE252_MQTT_QUEUE_KEYS)
         and all(sanitized_gateway_mqtt.get("scenario_results", {}).get(key, {}).get("status") == "passed"
-                for key in PHASE252_MQTT_SCENARIOS)
-        and sanitized_gateway_mqtt.get("real_supabase_validation_status") == "owner_run_passed_reviewed")
+                for key in PHASE252_MQTT_SCENARIOS))
     mqtt_duration_object = ({"duration_seconds": sanitized_gateway_mqtt.get("duration_seconds")}
         if gateway_mqtt_tested and sanitized_gateway_mqtt.get("duration_seconds") is not None else None)
     soak_counts = ("source_read_ids_count", "independent_manifest_ids_count", "durably_queued_ids_count",
@@ -2603,7 +2608,6 @@ def main():
                 (int(sanitized_benchmark.get("persisted_telemetry_ids_count") or 0) if diagnostic_tested else
                  (int(opcua_e2e.get("unique_telemetry_ids", 0)) if e2e_tested else
                   (int(sanitized_gateway_soak.get("persisted_telemetry_ids_count", 0)) if args.gateway_soak_requested else None))))
-    preflight_passed = bool(args.preflight_passed_file and Path(args.preflight_passed_file).is_file())
     failed_tests = []
     if args.workflow_status != "success" and not preflight_passed:
         failed_tests.append("workflow_or_preflight")
@@ -2715,6 +2719,10 @@ def main():
         "gateway_mqtt_profile": sanitized_gateway_mqtt.get("profile"),
         "gateway_mqtt_duration_seconds": sanitized_gateway_mqtt.get("duration_seconds"),
         "gateway_mqtt_passed": gateway_mqtt_acceptance_passed,
+        "gateway_mqtt_technical_acceptance_passed": gateway_mqtt_acceptance_passed,
+        "gateway_mqtt_independent_validator_failures": gateway_mqtt_validator_failures,
+        "gateway_mqtt_owner_review_recorded": (gateway_mqtt_acceptance_passed
+            and sanitized_gateway_mqtt.get("real_supabase_validation_status") == "owner_run_passed_reviewed"),
         "gateway_mqtt_scenarios": sanitized_gateway_mqtt.get("scenario_results"),
         "gateway_mqtt_id_set_reconciliation": sanitized_gateway_mqtt.get("id_set_reconciliation"),
         "gateway_mqtt_final_queue": sanitized_gateway_mqtt.get("final_queue_measurements"),
@@ -3006,7 +3014,8 @@ def main():
             f"- Required scenario states: {json.dumps({key: value.get('status') for key, value in scenarios.items()}, sort_keys=True)}",
             f"- Security: tenant isolation {r.get('tenant_isolation_proven')}; unauthorized publish {r.get('unauthorized_publication_rejected')}; forged ACK {r.get('forged_ack_rejected')}; retained {r.get('retained_message_rejected')}; bad credentials {r.get('invalid_credentials_rejected')}; untrusted TLS {r.get('untrusted_tls_rejected')}",
             f"- Connection budget: {json.dumps(r.get('connection_budget'), sort_keys=True)}; runtime ownership: {json.dumps(r.get('runtime_connection_ownership'), sort_keys=True)}",
-            f"- Real Supabase status: {r.get('real_supabase_validation_status')} (external protected dispatch is owner-controlled)",
+            f"- Technical MQTT acceptance: {gateway_mqtt_acceptance_passed}; independent validator failures: {len(gateway_mqtt_validator_failures)}",
+            f"- Real Supabase review status: {r.get('real_supabase_validation_status')} (external protected dispatch is owner-controlled; technical acceptance does not assert human review)",
             f"- Failure category / safe failed conditions: {r.get('failure_category')} / {', '.join(r.get('failed_conditions') or []) or 'none'}"]
     if args.gateway_soak_requested:
         r = sanitized_gateway_soak
