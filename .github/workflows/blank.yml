@@ -12,7 +12,8 @@ on:
         default: false
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    # Pin the runner release: ubuntu-latest moved to 26.04 and its Microsoft APT source returned 403 in run 49283614258.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       ERPSON_PG_TEST_ENABLE: '1'
@@ -45,6 +46,16 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+        working-directory: frontend
+      - name: Install headless Chromium for secret-free browser regression
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+      - name: Verify Playwright import, Chromium, local login fixture, and sanitized reports
+        working-directory: frontend
+        run: node tests/cloud_playwright_regression.mjs
+      - run: npm run build
+        working-directory: frontend
       - run: python -m pip install -r backend/requirements.txt
       - name: Start isolated TLS-authenticated Mosquitto broker for MQTT integration tests
         shell: bash
@@ -191,16 +202,6 @@ jobs:
           path: ${{ runner.temp }}/phase232-slow-success-diagnostics.json
           if-no-files-found: warn
           retention-days: 14
-      - run: npm ci --no-audit --no-fund
-        working-directory: frontend
-      - name: Install headless Chromium for secret-free browser regression
-        working-directory: frontend
-        run: npx playwright install --with-deps chromium
-      - name: Verify Playwright import, Chromium, local login fixture, and sanitized reports
-        working-directory: frontend
-        run: node tests/cloud_playwright_regression.mjs
-      - run: npm run build
-        working-directory: frontend
       - name: Remove disposable MQTT broker
         if: always()
         run: docker rm -f erp-son-mqtt-ci >/dev/null 2>&1 || true
