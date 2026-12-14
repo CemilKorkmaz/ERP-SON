@@ -4,7 +4,7 @@ import json, os, re, sqlite3, sys, time, uuid, threading, statistics, logging, m
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 import httpx
 
 # Direct script execution sets sys.path[0] to ``gateway/`` rather than the repository root.
@@ -2196,7 +2196,7 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
             if metrics: metrics.opcua_connected = False
 
 
-def run_http_gateway(config_path: str) -> None:
+def run_http_gateway(config_path: str, *, stop_requested: Callable[[], bool] | None = None) -> None:
     import asyncio, sys
     logging.basicConfig(level=getattr(logging,str(os.getenv("GATEWAY_LOG_LEVEL","INFO")).upper(),logging.INFO),
         format="%(asctime)s %(levelname)s %(message)s",stream=sys.stdout,force=True)
@@ -2261,6 +2261,16 @@ def run_http_gateway(config_path: str) -> None:
             try:await asyncio.wait_for(stop_event.wait(),timeout=seconds)
             except asyncio.TimeoutError:pass
         loop=asyncio.get_running_loop()
+        async def external_stop_probe():
+            # Optional process-local lifecycle adapter for packaged launchers.
+            # Default CLI/service behavior is unchanged when no callback is supplied.
+            while not stop_event.is_set():
+                if stop_requested is not None and stop_requested():
+                    shutdown_reason["value"]="external_stop"
+                    progress.update(shutdown_reason="external_stop")
+                    request_stop()
+                    return
+                await sleep_or_stop(0.25)
         async def event_loop_schedule_probe():
             interval=0.1
             target=loop.time()+interval
@@ -2379,6 +2389,8 @@ def run_http_gateway(config_path: str) -> None:
         heartbeat_task=asyncio.create_task(heartbeat_loop(),name="gateway-heartbeat")
         report_task=asyncio.create_task(report_loop(),name="gateway-metrics")
         background_tasks.extend((heartbeat_task,report_task))
+        if stop_requested is not None:
+            background_tasks.append(asyncio.create_task(external_stop_probe(), name="external-stop-probe"))
         if transport=="http" and store.audit_enabled and getattr(delivery,"run_id",None):
             background_tasks.append(asyncio.create_task(event_loop_schedule_probe(),
                 name="gateway-event-loop-schedule-probe"))

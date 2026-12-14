@@ -1,0 +1,128 @@
+"""Exercise the packaged Windows Gateway against real local OPC UA and FastAPI/SQLite."""
+from __future__ import annotations
+import argparse
+import json
+import os
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import httpx
+
+ROOT = Path(__file__).resolve().parents[1]
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1",0))
+        return sock.getsockname()[1]
+
+def wait_for(label, fn, seconds=60):
+    deadline=time.monotonic()+seconds
+    while time.monotonic()<deadline:
+        try:
+            value=fn()
+            if value:return value
+        except (OSError,sqlite3.Error,httpx.HTTPError,ValueError):
+            pass
+        time.sleep(.25)
+    raise AssertionError("Timed out: "+label)
+
+def select(db:Path,query:str):
+    with sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=3) as conn:
+        return conn.execute(query).fetchall()
+
+def run(exe:Path, report:Path):
+    evidence={"passed":False,"environment":"windows_packaged_local_simulation","frozen_self_test":False,
+              "offline_ids":0,"offline_ids_persisted":0,"receipt_ids":0,"final_pending":None,
+              "error_queue":None,"sqlite_integrity":None,"graceful_shutdown":False}
+    processes=[]; streams=[]
+    try:
+        with tempfile.TemporaryDirectory(prefix="ForgeOS Windows smoke ") as d:
+            root=Path(d).resolve();config=root/"config.json";queue=root/"gateway.sqlite3";db=root/"backend.sqlite3"
+            env={k:v for k,v in os.environ.items() if not k.upper().startswith(("ERPSON_CLOUD_","SUPABASE_","VITE_SUPABASE_")) and k.upper() not in {"DATABASE_URL","GATEWAY_TOKEN","APP_ENV","HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","NO_PROXY"}}
+            env.update(APP_ENV="local",DATABASE_URL="sqlite:///"+db.as_posix(),GATEWAY_TOKEN="demo-gateway-token",NO_PROXY="127.0.0.1,localhost",PYTHONUNBUFFERED="1",SIM_CONTROL_ENABLED="true")
+            ua_port,api_port,sim_port=free_port(),free_port(),free_port()
+            if len({ua_port,api_port,sim_port})!=3:raise RuntimeError("Port collision")
+            env["OPCUA_ENDPOINT"]=f"opc.tcp://127.0.0.1:{ua_port}/freeopcua/server/"
+            def command(*args, success=True):
+                p=subprocess.run([str(exe),*map(str,args)],cwd=root,env=env,capture_output=True,text=True,timeout=60)
+                if success and p.returncode!=0:raise AssertionError("Packaged command failed: "+str(args[0])+" "+p.stdout[-1000:]+p.stderr[-1000:])
+                if not success:assert p.returncode!=0
+                return p
+            def launch(name,args,cwd):
+                stream=(root/(name+".log")).open("w",encoding="utf-8");streams.append(stream)
+                p=subprocess.Popen(args,cwd=cwd,env=env,stdout=stream,stderr=subprocess.STDOUT)
+                processes.append(p);return p
+            try:
+                check=json.loads(command("self-test").stdout.strip().splitlines()[-1])
+                assert check["status"]=="passed" and check["frozen"] is True
+                evidence["frozen_self_test"]=True
+                command("init-demo","--config",config,"--opcua-port",ua_port,"--api-port",api_port)
+                original=config.read_bytes()
+                command("init-demo","--config",config,success=False);assert config.read_bytes()==original
+                command("check-config","--config",config)
+                invalid=root/"invalid.json";bad=json.loads(original);bad["backend_url"]="http://192.0.2.1:8000"
+                invalid.write_text(json.dumps(bad),encoding="utf-8")
+                command("check-config","--config",invalid,success=False)
+                subprocess.run([sys.executable,"-m","alembic","upgrade","head"],cwd=ROOT,env=env,check=True,timeout=90)
+                simulator=launch("simulator",[sys.executable,"-m","uvicorn","simulator.app:app","--host","127.0.0.1","--port",str(sim_port)],ROOT)
+                wait_for("simulator readiness",lambda:httpx.get(f"http://127.0.0.1:{sim_port}/health",timeout=2).status_code==200)
+                stop=root/"stop.request"
+                gateway=launch("gateway",[str(exe),"run","--config",str(config),"--stop-file",str(stop)],root)
+                def offline():
+                    if gateway.poll() is not None:raise AssertionError("Gateway exited during collection")
+                    ids={r[0] for r in select(queue,"SELECT message_id FROM outbound")}
+                    return ids if len(ids)>=9 else None
+                offline_ids=wait_for("durable offline queue",offline)
+                evidence["offline_ids"]=len(offline_ids)
+                # Queue must survive a refused concurrent launcher.
+                command("run","--config",config,success=False)
+                assert offline_ids<={r[0] for r in select(queue,"SELECT message_id FROM outbound")}
+                api=launch("api",[sys.executable,"-m","uvicorn","backend.app.main:app","--host","127.0.0.1","--port",str(api_port)],ROOT)
+                wait_for("API readiness",lambda:httpx.get(f"http://127.0.0.1:{api_port}/ready",timeout=2).status_code==200)
+                def recovered():
+                    ids={r[0] for r in select(db,"SELECT message_id FROM telemetry")}
+                    receipts={r[0] for r in select(db,"SELECT message_id FROM telemetry_ingestion_receipts")}
+                    return offline_ids<=ids and offline_ids<=receipts
+                wait_for("offline IDs persisted and receipted",recovered,90)
+                evidence.update(offline_ids_persisted=len(offline_ids),receipt_ids=len(offline_ids))
+                stop.touch(exist_ok=False)
+                assert gateway.wait(timeout=90)==0
+                status=json.loads((root/"shutdown.json").read_text(encoding="utf-8"))
+                assert status["shutdown_reason"]=="external_stop"
+                assert status["shutdown_stages"]["sqlite_closed"]["completed"] is True
+                assert status["shutdown_stages"]["default_executor_shutdown"]["completed"] is True
+                assert status["queue_end"]==0 and status["error_queue_end"]==0 and status["blocked_end"]==0
+                evidence.update(graceful_shutdown=True,final_pending=select(queue,"SELECT count(*) FROM outbound")[0][0],
+                                error_queue=select(queue,"SELECT count(*) FROM error_queue")[0][0],
+                                sqlite_integrity=select(queue,"PRAGMA integrity_check")[0][0])
+                assert evidence["final_pending"]==0 and evidence["error_queue"]==0 and evidence["sqlite_integrity"]=="ok"
+                with httpx.Client(base_url=f"http://127.0.0.1:{api_port}",headers={"Authorization":"Bearer demo-viewer-token"}) as client:
+                    response=client.get("/api/machines");response.raise_for_status()
+                    rows=response.json()
+                    assert {r["machine_id"] for r in rows}=={"furnace-melt-01","furnace-hold-01","furnace-homo-01"}
+                    assert all(r["source"]=="simulation" and isinstance(r["values"]["temperature_actual"],(float,int)) for r in rows)
+                evidence["machine_snapshots"]=len(rows)
+                evidence["passed"]=True
+            finally:
+                for p in reversed(processes):
+                    if p.poll() is None:
+                        p.terminate()
+                        try:p.wait(timeout=15)
+                        except subprocess.TimeoutExpired:p.kill();p.wait(timeout=15)
+                for s in streams:s.close()
+                if not evidence["passed"]:
+                    for path in sorted(root.glob("*.log")):
+                        print(path.name, path.read_text(encoding="utf-8",errors="replace")[-3500:])
+    finally:
+        report.parent.mkdir(parents=True,exist_ok=True)
+        report.write_text(json.dumps(evidence,indent=2),encoding="utf-8")
+        print(json.dumps(evidence))
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser();parser.add_argument("--exe",type=Path,required=True);parser.add_argument("--report",type=Path,required=True)
+    args=parser.parse_args();run(args.exe.resolve(),args.report.resolve())

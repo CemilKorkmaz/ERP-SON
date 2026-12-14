@@ -1,0 +1,264 @@
+"""ForgeOS Gateway Windows prototype: explicit local simulation, no production secrets."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.parse import urlsplit
+
+VERSION = "0.1.0-phase4.1.1"
+DEMO = {
+  "tenant_id": "demo-tenant",
+  "factory_id": "demo-factory",
+  "gateway_id": "demo-gateway",
+  "source": "simulation",
+  "transport": "http",
+  "poll_interval_seconds": 2,
+  "timeout_seconds": 5,
+  "http_timeout_seconds": 8,
+  "http_connect_timeout_seconds": 5,
+  "http_read_timeout_seconds": 8,
+  "http_write_timeout_seconds": 8,
+  "http_pool_timeout_seconds": 5,
+  "http_max_connections": 4,
+  "http_max_keepalive_connections": 4,
+  "batch_size": 100,
+  "max_concurrency": 2,
+  "live_flush_interval_seconds": 0.25,
+  "flush_interval_seconds": 1,
+  "heartbeat_interval_seconds": 30,
+  "metrics_interval_seconds": 10,
+  "reconnect_delay_seconds": 1,
+  "reconnect_max_seconds": 60,
+  "machines": [
+    {
+      "machine_id": "furnace-melt-01",
+      "tags": [
+        {
+          "name": "temperature_actual",
+          "node_id": "ns=2;s=furnace-melt-01.temperature_actual"
+        },
+        {
+          "name": "temperature_target",
+          "node_id": "ns=2;s=furnace-melt-01.temperature_target"
+        },
+        {
+          "name": "burner_active",
+          "node_id": "ns=2;s=furnace-melt-01.burner_active"
+        },
+        {
+          "name": "gas_total_nm3",
+          "node_id": "ns=2;s=furnace-melt-01.gas_total_nm3"
+        },
+        {
+          "name": "energy_total_kwh",
+          "node_id": "ns=2;s=furnace-melt-01.energy_total_kwh"
+        },
+        {
+          "name": "machine_state",
+          "node_id": "ns=2;s=furnace-melt-01.machine_state"
+        },
+        {
+          "name": "alarm_active",
+          "node_id": "ns=2;s=furnace-melt-01.alarm_active"
+        },
+        {
+          "name": "sensor_quality",
+          "node_id": "ns=2;s=furnace-melt-01.sensor_quality"
+        }
+      ]
+    },
+    {
+      "machine_id": "furnace-hold-01",
+      "tags": [
+        {
+          "name": "temperature_actual",
+          "node_id": "ns=2;s=furnace-hold-01.temperature_actual"
+        },
+        {
+          "name": "temperature_target",
+          "node_id": "ns=2;s=furnace-hold-01.temperature_target"
+        },
+        {
+          "name": "burner_active",
+          "node_id": "ns=2;s=furnace-hold-01.burner_active"
+        },
+        {
+          "name": "gas_total_nm3",
+          "node_id": "ns=2;s=furnace-hold-01.gas_total_nm3"
+        },
+        {
+          "name": "energy_total_kwh",
+          "node_id": "ns=2;s=furnace-hold-01.energy_total_kwh"
+        },
+        {
+          "name": "machine_state",
+          "node_id": "ns=2;s=furnace-hold-01.machine_state"
+        },
+        {
+          "name": "alarm_active",
+          "node_id": "ns=2;s=furnace-hold-01.alarm_active"
+        },
+        {
+          "name": "sensor_quality",
+          "node_id": "ns=2;s=furnace-hold-01.sensor_quality"
+        }
+      ]
+    },
+    {
+      "machine_id": "furnace-homo-01",
+      "tags": [
+        {
+          "name": "temperature_actual",
+          "node_id": "ns=2;s=furnace-homo-01.temperature_actual"
+        },
+        {
+          "name": "temperature_target",
+          "node_id": "ns=2;s=furnace-homo-01.temperature_target"
+        },
+        {
+          "name": "burner_active",
+          "node_id": "ns=2;s=furnace-homo-01.burner_active"
+        },
+        {
+          "name": "gas_total_nm3",
+          "node_id": "ns=2;s=furnace-homo-01.gas_total_nm3"
+        },
+        {
+          "name": "energy_total_kwh",
+          "node_id": "ns=2;s=furnace-homo-01.energy_total_kwh"
+        },
+        {
+          "name": "machine_state",
+          "node_id": "ns=2;s=furnace-homo-01.machine_state"
+        },
+        {
+          "name": "alarm_active",
+          "node_id": "ns=2;s=furnace-homo-01.alarm_active"
+        },
+        {
+          "name": "sensor_quality",
+          "node_id": "ns=2;s=furnace-homo-01.sensor_quality"
+        }
+      ]
+    }
+  ]
+}
+
+def output(data):
+    print(json.dumps(data, ensure_ascii=True), flush=True)
+
+def init_demo(path: Path, opcua_port: int, api_port: int) -> None:
+    if not all(1 <= p <= 65535 for p in (opcua_port, api_port)):
+        raise ValueError("Invalid port")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    config = {**DEMO, "endpoint": f"opc.tcp://127.0.0.1:{opcua_port}/freeopcua/server/",
+              "backend_url": f"http://127.0.0.1:{api_port}",
+              "sqlite_path": str(path.parent / "gateway.sqlite3"),
+              "shutdown_status_path": str(path.parent / "shutdown.json")}
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(config, stream, indent=2)
+    output({"status":"created","config":str(path)})
+
+def validate(path: Path) -> dict:
+    config = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        raise ValueError("Invalid configuration")
+    allowed = set(DEMO) | {"endpoint","backend_url","sqlite_path","shutdown_status_path"}
+    if set(config) != allowed:
+        raise ValueError("Only generated demo configuration is supported")
+    for key in DEMO:
+        if config[key] != DEMO[key]:
+            raise ValueError("Prototype requires the generated simulation profile")
+    for key,scheme,expected_path in (("endpoint","opc.tcp","/freeopcua/server/"),("backend_url","http","")):
+        address=urlsplit(config[key])
+        if (address.scheme!=scheme or address.hostname!="127.0.0.1" or
+            address.port is None or address.username is not None or address.password is not None or
+            address.path!=expected_path or address.query or address.fragment):
+            raise ValueError("Prototype is loopback-only")
+    for key,filename in (("sqlite_path","gateway.sqlite3"),("shutdown_status_path","shutdown.json")):
+        if Path(config[key]).resolve() != (path.parent/filename).resolve() or (path.parent/filename).is_symlink():
+            raise ValueError("Demo data must stay beside the configuration")
+    return config
+
+@contextmanager
+def queue_lock(folder: Path):
+    # Windows kernel locks release on process exit, including crash.
+    if os.name != "nt":
+        raise RuntimeError("This launcher is Windows-only")
+    import msvcrt
+    with (folder/"gateway.lock").open("a+b") as handle:
+        if handle.seek(0, os.SEEK_END) == 0:
+            handle.write(b"0"); handle.flush()
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+def self_test():
+    from gateway.core import StoreAndForward
+    from asyncua import Client
+    import httpx, certifi, paho.mqtt.client, mqtt_protocol, mqtt_runtime
+    from cryptography.hazmat.primitives import hashes
+    with tempfile.TemporaryDirectory(prefix="forgeos-selftest-") as folder:
+        path=Path(folder)/"selftest.sqlite3"
+        store=StoreAndForward(str(path))
+        try:
+            assert store.metrics()["pending"] == 0
+            with sqlite3.connect(path) as db:
+                assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+        finally:
+            store.close()
+    assert Path(certifi.where()).is_file()
+    assert hashes.SHA256().digest_size == 32
+    assert Client and httpx.Client
+    output({"status":"passed","version":VERSION,"frozen":bool(getattr(sys,"frozen",False)),"sqlite":"ok","imports":"ok"})
+
+def main():
+    parser=argparse.ArgumentParser(description="ForgeOS Gateway — Windows simulation-only prototype")
+    parser.add_argument("--version",action="version",version=VERSION)
+    commands=parser.add_subparsers(dest="command",required=True)
+    commands.add_parser("self-test")
+    init=commands.add_parser("init-demo");init.add_argument("--config",required=True,type=Path)
+    init.add_argument("--opcua-port",type=int,default=4840);init.add_argument("--api-port",type=int,default=8000)
+    check=commands.add_parser("check-config");check.add_argument("--config",required=True,type=Path)
+    run=commands.add_parser("run");run.add_argument("--config",required=True,type=Path)
+    run.add_argument("--stop-file",type=Path,help="Optional new stop request file in the config directory")
+    args=parser.parse_args()
+    try:
+        if args.command=="self-test":
+            self_test();return 0
+        path=args.config.resolve()
+        if args.command=="init-demo":
+            init_demo(path,args.opcua_port,args.api_port);return 0
+        validate(path)
+        if args.command=="check-config":
+            output({"status":"valid","mode":"simulation","transport":"http"});return 0
+        stop=args.stop_file.resolve() if args.stop_file else None
+        if stop and (stop.parent!=path.parent or stop.name!="stop.request" or stop.exists()):
+            raise ValueError("Use a new stop.request file beside config")
+        # This prototype must not inherit production auth or route via a proxy.
+        os.environ["APP_ENV"]="local"
+        os.environ["GATEWAY_TOKEN"]="demo-gateway-token"
+        for key in list(os.environ):
+            if key.lower() in {"http_proxy","https_proxy","all_proxy","no_proxy"}:
+                os.environ.pop(key,None)
+        os.environ["NO_PROXY"]="127.0.0.1,localhost"
+        from gateway.core import run_http_gateway
+        with queue_lock(path.parent):
+            run_http_gateway(str(path),stop_requested=stop.exists if stop else None)
+        return 0
+    except Exception as exc:
+        output({"status":"error","category":type(exc).__name__})
+        return 1
+
+if __name__ == "__main__":
+    sys.exit(main())
