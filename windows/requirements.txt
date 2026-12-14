@@ -1,0 +1,6 @@
+# Gateway-only runtime dependencies; no backend/DB server dependencies in package.
+asyncua==1.1.5
+httpx==0.28.1
+paho-mqtt==2.1.0
+tzdata==2024.2
+pyinstaller==6.11.1
