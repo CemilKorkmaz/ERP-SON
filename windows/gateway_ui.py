@@ -77,6 +77,12 @@ def snapshots(port):
         connection.close()
 
 
+def acknowledged_total(metrics):
+    totals = metrics.get("http_delivery_totals") if metrics else None
+    value = totals.get("ack") if isinstance(totals, dict) else None
+    return value if type(value) is int and value >= 0 else None
+
+
 def parse_metrics(line):
     marker = " gateway_metrics "
     if marker not in line:
@@ -265,7 +271,9 @@ class App:
             lines = tuple(self.lines)
         self.indicators["api"].set("Erişilebilir" if rows is not None else "Erişilemiyor / bekleniyor")
         self.indicators["opc"].set(("Bağlı" if metrics["opcua_connected"] else "Bağlı değil") if metrics else "—")
-        for label, key in [("ack", "total_acknowledged"), ("pending", "pending"),
+        ack = acknowledged_total(metrics)
+        self.indicators["ack"].set(str(ack) if ack is not None else "—")
+        for label, key in [("pending", "pending"),
                            ("errors", "error_queue"), ("read", "last_successful_read_at")]:
             val = metrics.get(key) if metrics else None
             self.indicators[label].set(str(val) if val is not None else "—")
@@ -309,14 +317,26 @@ def smoke(app, report):
             rows = [app.table.item(key, "values") for key in MACHINES]
             if (app.indicators["opc"].get() == "Bağlı"
                     and app.indicators["api"].get() == "Erişilebilir"
-                    and metrics.get("total_acknowledged", 0) > 0
+                    and (acknowledged_total(metrics) or 0) > 0
+                    and app.indicators["ack"].get().isdigit()
+                    and int(app.indicators["ack"].get()) > 0
                     and all(row[0] != "—" for row in rows)
                     and str(app.start_btn["state"]) == "disabled"):
-                evidence.update(acknowledged=metrics["total_acknowledged"], machine_rows=len(rows),
+                evidence.update(acknowledged=int(app.indicators["ack"].get()), machine_rows=len(rows),
                                 opcua_connected=True, api_reachable=True, duplicate_start_disabled=True)
                 app.stop_btn.invoke()
                 phase = "stop"
             elif time.monotonic() > deadline or app.process is None:
+                evidence["timeout_diagnostics"] = {
+                    "opcua_label": app.indicators["opc"].get(),
+                    "api_label": app.indicators["api"].get(),
+                    "ack_label": app.indicators["ack"].get(),
+                    "http_delivery_totals": metrics.get("http_delivery_totals"),
+                    "collector_ack": metrics.get("total_acknowledged"),
+                    "machine_rows_populated": sum(row[0] != "—" for row in rows),
+                    "start_disabled": str(app.start_btn["state"]) == "disabled",
+                    "worker_exit": app.last_exit,
+                }
                 app.stop()
                 phase = "failed"
         if phase in {"stop", "failed"} and app.process is None:
