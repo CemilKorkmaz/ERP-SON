@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from gateway.core import HttpDelivery, StoreAndForward
+from gateway.core import HttpDelivery, StoreAndForward, create_delivery
 from gateway_backlog_harness import timing_aggregates
 
 
@@ -169,7 +169,15 @@ def test_http_pool_sampler_records_a_contended_request_without_payloads(tmp_path
             store.enqueue({"message_id": message_id, "timestamp": datetime.now(timezone.utc).isoformat()})
         with ThreadPoolExecutor(max_workers=2) as executor:
             futures = [executor.submit(delivery.send_lane_once, "live") for _ in range(2)]
-            assert [future.result(timeout=3) for future in futures] == [1, 1]
+            returned_ack_counts = [future.result(timeout=3) for future in futures]
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if store.count() == 0 and delivery.metrics.totals_snapshot().get("ack") == 2:
+                break
+            time.sleep(.01)
+        assert store.count() == 0
+        assert sum(returned_ack_counts) <= 2
+        assert delivery.metrics.totals_snapshot().get("ack") == 2
         rows = store.db.execute("SELECT message_id,context_json FROM gateway_audit "
             "WHERE event='http_request_started'").fetchall()
         observations = {message_id: json.loads(context_json or "{}") for message_id, context_json in rows}
@@ -211,3 +219,92 @@ def test_live_ack_turn_waits_for_older_claim_ticket():
     worker.join(timeout=1)
     assert not worker.is_alive()
     assert delivery._live_ack_tickets == []
+
+
+def test_http_live_sender_reuses_capacity_while_fifo_ack_waits(tmp_path):
+    import httpx
+    from concurrent.futures import ThreadPoolExecutor
+
+    ids = ["private-live-old", "private-live-second", "private-live-third", "private-live-fourth"]
+    store = StoreAndForward(str(tmp_path / "bounded-live-pipeline.sqlite3"), audit_enabled=True)
+    now = datetime.now(timezone.utc).isoformat()
+    for message_id in ids:
+        store.enqueue({"message_id": message_id, "timestamp": now, "source": "opcua"})
+
+    first_request_started = threading.Event()
+    second_request_started = threading.Event()
+    third_request_started = threading.Event()
+    fourth_request_started = threading.Event()
+    release_first_response = threading.Event()
+    request_ids = []
+    request_lock = threading.Lock()
+
+    def handle(request):
+        message_id = json.loads(request.content)["messages"][0]["message_id"]
+        with request_lock:
+            request_ids.append(message_id)
+        if message_id == ids[0]:
+            first_request_started.set()
+            assert release_first_response.wait(30), "oldest HTTP response was not released"
+        elif message_id == ids[1]:
+            second_request_started.set()
+        elif message_id == ids[2]:
+            third_request_started.set()
+        elif message_id == ids[3]:
+            fourth_request_started.set()
+        return httpx.Response(200, json={"results": [{"message_id": message_id,
+            "accepted": True, "duplicate": False, "status": "inserted"}], "performance": {}})
+
+    delivery = create_delivery({"backend_url":"http://gateway.test", "tenant_id":"test-tenant",
+        "factory_id":"test-factory", "gateway_id":"test-gateway", "batch_size":1,
+        "max_concurrency":3, "live_sender_workers":2, "http_max_connections":4,
+        "http_max_keepalive_connections":4}, store, "test-token")
+    assert isinstance(delivery, HttpDelivery) and delivery.live_sender_workers == 2
+    delivery.client.close()
+    delivery.client = httpx.Client(transport=httpx.MockTransport(handle))
+    senders = ThreadPoolExecutor(max_workers=2)
+    try:
+        oldest = senders.submit(delivery.send_lane_once, "live", "live-sender-a")
+        assert first_request_started.wait(5)
+        newer = senders.submit(delivery.send_lane_once, "live", "live-sender-b")
+        assert second_request_started.wait(5)
+        # The newer response cannot durably ACK ahead of the older claim, but its HTTP
+        # sender must return instead of occupying the only worker able to claim more live work.
+        assert newer.result(timeout=2) == 0
+        assert store.contains(ids[0]) and store.contains(ids[1])
+
+        pipelined = senders.submit(delivery.send_lane_once, "live", "live-sender-b")
+        assert third_request_started.wait(5)
+        assert pipelined.result(timeout=2) == 0
+        # One bounded extra claim is allowed; another must remain unleased until FIFO settlement.
+        assert delivery.send_lane_once("live", "live-sender-b") == 0
+        assert not fourth_request_started.is_set()
+        with store.lock:
+            fourth_lease = store.db.execute(
+                "SELECT lease_owner FROM outbound WHERE message_id=?", (ids[3],)).fetchone()
+        assert fourth_lease == (None,)
+        with delivery._live_ack_condition:
+            assert len(delivery._live_ack_tickets) == 3
+
+        release_first_response.set()
+        assert oldest.result(timeout=3) == 1
+        with delivery._live_ack_condition:
+            assert delivery._live_ack_condition.wait_for(
+                lambda: not delivery._live_ack_tickets, timeout=3)
+        assert store.count() == 1 and store.contains(ids[3])
+        assert delivery.send_lane_once("live", "live-sender-b") == 1
+        assert store.count() == 0
+        committed = [row[0] for row in store.db.execute(
+            "SELECT message_id FROM gateway_audit WHERE event='acknowledged' ORDER BY event_id")]
+        assert committed == ids
+        response_contexts = {row[0]: json.loads(row[1] or "{}") for row in store.db.execute(
+            "SELECT message_id,context_json FROM gateway_audit "
+            "WHERE event='http_response_received'")}
+        assert response_contexts[ids[1]]["ack_ticket_position"] == 1
+        assert response_contexts[ids[2]]["ack_ticket_position"] == 2
+        assert request_ids == ids
+    finally:
+        release_first_response.set()
+        senders.shutdown(wait=True)
+        delivery.close()
+        store.close()

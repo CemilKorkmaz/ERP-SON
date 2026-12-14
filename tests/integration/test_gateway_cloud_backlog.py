@@ -868,9 +868,23 @@ def test_full_3500_gateway_backlog_with_live_sampling_and_restricted_postgres_ro
     assert result["sqlite"]["live_source_manifest_count"] == report["live_source_count"]
     assert stage_evidence["manifest_source_witness_mismatch_count"] == 0
     if slow_success_profile:
+        live_stage_summaries = slow_stage_diagnostics.get("live_ack_stage_summaries", {})
+        live_claim_latency = live_stage_summaries.get("durable_enqueue_to_first_claim_ms", {})
+        live_source_observation_to_ack = live_stage_summaries.get("source_observation_to_ack_total_ms", {})
+        live_source_timestamp_to_ack = live_stage_summaries.get("source_timestamp_to_ack_total_ms", {})
+        source_read_count = stage_evidence["source_read_message_count"]
+        assert live_claim_latency.get("count") == source_read_count, \
+            "live enqueue-to-claim summary does not cover every source-witnessed ACK"
+        assert live_source_observation_to_ack.get("count") == source_read_count, \
+            "live monotonic source-to-ACK summary does not cover every source-witnessed ACK"
+        assert live_source_timestamp_to_ack.get("count") == source_read_count, \
+            "live 10-second-gate source-to-ACK summary does not cover every source-witnessed ACK"
         slow_evidence = {"response_delay_seconds_observed": sorted(set(ctx["state"].observed_delays)),
             "demoted_message_count": stage_evidence["demoted_message_count"],
             "live_ack_delay_over_10s_count": stage_evidence["delays"]["over_10s"],
+            "live_enqueue_to_first_claim_ms": live_claim_latency,
+            "live_source_observation_to_ack_ms": live_source_observation_to_ack,
+            "live_source_timestamp_to_ack_ms": live_source_timestamp_to_ack,
             "live_source_to_ack_p95_ms": stage_evidence["stages"]["source_sample_to_ack_ms"]["p95"],
             "live_delivery_claim_count": stage_evidence["delivery_claimed_by_lane"]["live"],
             "retry_count": report["retry_count"], "http_errors": report["http_errors"]}
@@ -879,6 +893,10 @@ def test_full_3500_gateway_backlog_with_live_sampling_and_restricted_postgres_ro
         assert {3.0, 4.0, 6.0} <= set(ctx["state"].observed_delays), slow_evidence
         assert stage_evidence["demoted_message_count"] == 0, slow_evidence
         assert stage_evidence["delays"]["over_10s"] == 0, slow_evidence
+        assert live_claim_latency.get("max_ms") is not None, slow_evidence
+        assert live_source_observation_to_ack.get("max_ms") is not None, slow_evidence
+        assert live_source_timestamp_to_ack.get("max_ms") is not None, slow_evidence
+        assert live_source_timestamp_to_ack["max_ms"] <= 10_000, slow_evidence
         assert stage_evidence["stages"]["source_sample_to_ack_ms"]["p95"] <= 10_000, slow_evidence
         assert stage_evidence["delivery_claimed_by_lane"]["live"] + stage_evidence["delivery_claimed_by_lane"]["history"] > 0, slow_evidence
 
@@ -4375,6 +4393,153 @@ def test_phase252_mqtt_postgres_transport_contract(real_api_postgres, tmp_path):
             or os.getenv("ERPSON_DISPOSABLE_PG_E2E") != "1"):
         pytest.skip("requires the dedicated Phase 2.5.2 disposable PostgreSQL MQTT workflow")
     return test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_path)
+
+
+@pytest.mark.integration
+def test_phase252_evidence_query_cost_is_measured_on_disposable_postgres(real_api_postgres, monkeypatch):
+    """Reproduce scoped evidence-query overhead with a controlled disposable-Postgres delay."""
+    if (os.getenv("ERPSON_PG_TEST_ENABLE") != "1"
+            or os.getenv("ERPSON_CI_ROLE_SETUP_E2E") != "1"
+            or os.getenv("ERPSON_DISPOSABLE_PG_E2E") != "1"):
+        pytest.skip("requires the dedicated disposable PostgreSQL MQTT workflow opt-in")
+    from fastapi.testclient import TestClient
+    from sqlalchemy.engine import make_url
+    from phase252_gateway_mqtt_acceptance import (
+        EVIDENCE_MAX_BATCH_SIZE, _ApiClient, _api_records_to_sets,
+    )
+    from backend.app import main
+
+    ctx = real_api_postgres
+    if ctx["remote_latency_mode"]:
+        pytest.skip("evidence timing reproduction uses its own bounded pg_sleep injection")
+    disposable_url = make_url(os.environ["ERPSON_PG_TEST_URL"])
+    if (not disposable_url.drivername.startswith("postgresql")
+            or disposable_url.host not in {"localhost", "127.0.0.1", "::1"}
+            or disposable_url.port not in {None, 5432}
+            or disposable_url.database not in {"erp_phase231", "erp_phase252_focused"}
+            or disposable_url.username != "postgres"):
+        raise RuntimeError("phase252_evidence_test_database_scope_invalid")
+    with ctx["admin"].connect() as connection:
+        server_version_num = int(connection.exec_driver_sql(
+            "SELECT current_setting('server_version_num')::integer").scalar_one())
+    if server_version_num // 10000 != 17:
+        raise RuntimeError("phase252_evidence_test_postgres_version_invalid")
+    assert (ctx["tenant_id"], ctx["factory_id"], ctx["gateway_id"]) == (
+        "phase22-int-tenant-a", "phase231-ci-factory-a", "phase231-ci-gateway-a")
+
+    token = "phase252-disposable-evidence-test-" + uuid4().hex
+    identity = "phase22-int-tenant-a/phase231-ci-factory-a/phase231-ci-gateway-a"
+    monkeypatch.setenv("ERPSON_MQTT_TEST_EVIDENCE_TOKEN", token)
+    monkeypatch.setattr(main, "APP_ENV", "cloud_test")
+    monkeypatch.setattr(main, "POOL_SIZE", 3)
+    monkeypatch.setattr(main, "MAX_OVERFLOW", 0)
+    monkeypatch.setattr(main, "_mqtt_gateway_config", lambda: ({identity: "test-only"}, {}))
+    evidence_consumer = type("_EvidenceConsumer", (), {})()
+    evidence_consumer.persist_batch = main.persist_batch_sync
+    monkeypatch.setattr(main, "mqtt_ingestion_consumer", evidence_consumer)
+
+    ids = [str(uuid4()) for _ in range(3500)]
+    timestamp = datetime.now(timezone.utc)
+    payload_hash = hashlib.sha256(b"phase252-disposable-evidence-query-test").hexdigest()
+    telemetry_rows = [{
+        "message_id": message_id,
+        "tenant_id": ctx["tenant_id"],
+        "factory_id": ctx["factory_id"],
+        "gateway_id": ctx["gateway_id"],
+        "machine_id": ctx["machine_ids"][index % len(ctx["machine_ids"])],
+        "timestamp": timestamp,
+        "gateway_received_at": timestamp,
+        "received_at": timestamp,
+        "source": "simulation",
+        "quality": "GOOD",
+        "values_json": {"phase252_evidence_timing": True},
+    } for index, message_id in enumerate(ids)]
+    receipt_rows = [{
+        "message_id": message_id,
+        "tenant_id": ctx["tenant_id"],
+        "factory_id": ctx["factory_id"],
+        "gateway_id": ctx["gateway_id"],
+        "payload_hash": payload_hash,
+        "accepted_at": timestamp,
+        "disposition": "inserted",
+    } for message_id in ids]
+    scoped_query_delay_seconds = 0.05
+    delay_samples: list[float] = []
+    engine = ctx["runtime_engine"]
+
+    def inject_postgres_query_delay(_connection, cursor, statement, _parameters,
+                                    _context, _executemany):
+        normalized = statement.casefold()
+        if ("group by" in normalized and "message_id" in normalized
+                and ("from telemetry " in normalized
+                    or "from telemetry_ingestion_receipts " in normalized)):
+            delay_started_ns = time.perf_counter_ns()
+            cursor.execute(f"SELECT pg_sleep({scoped_query_delay_seconds})")
+            delay_samples.append((time.perf_counter_ns() - delay_started_ns) / 1_000_000)
+
+    control = {"cohort_count": len(ids), "controlled_postgres_delay_ms":
+        scoped_query_delay_seconds * 1000, "runs": []}
+    client = TestClient(main.app)
+    try:
+        from sqlalchemy import delete, insert
+        with ctx["AdminSession"].begin() as db:
+            for start in range(0, len(ids), 500):
+                db.execute(insert(main.Telemetry), telemetry_rows[start:start + 500])
+                db.execute(insert(main.TelemetryIngestionReceipt), receipt_rows[start:start + 500])
+
+        event.listen(engine, "before_cursor_execute", inject_postgres_query_delay)
+        for batch_size in (250, EVIDENCE_MAX_BATCH_SIZE):
+            delay_count_before = len(delay_samples)
+            api = _ApiClient("http://testserver", token, evidence_batch_size=batch_size)
+            api.client.close()
+            api.client = client
+            origin_ns = time.monotonic_ns()
+            try:
+                evidence = api.query_evidence(set(ids), timing_origin_monotonic_ns=origin_ns)
+            finally:
+                api.client = None
+            telemetry_ids, receipt_ids, duplicate_telemetry, duplicate_receipts = (
+                _api_records_to_sets(set(ids), evidence))
+            timing = evidence["evidence_query_timing"]
+            expected_requests = (len(ids) + batch_size - 1) // batch_size
+            expected_query_count = expected_requests * 2
+            delay_count = len(delay_samples) - delay_count_before
+            assert len(telemetry_ids) == len(receipt_ids) == len(ids)
+            assert duplicate_telemetry == duplicate_receipts == 0
+            assert timing["request_count"] == expected_requests
+            assert len(timing["requests"]) == expected_requests
+            assert delay_count == expected_query_count
+            assert timing["database_query_ms"]["total"] >= (
+                scoped_query_delay_seconds * 1000 * expected_query_count * 0.9)
+            assert all(row["http_elapsed_ms"] >= row["database_query_ms"]["total"]
+                for row in timing["requests"])
+            control["runs"].append({
+                "batch_size": batch_size,
+                "request_count": timing["request_count"],
+                "database_query_count": delay_count,
+                "request_total_ms": timing["request_total_ms"],
+                "database_query_ms": timing["database_query_ms"],
+                "requests": timing["requests"],
+                "exact_cohort_reconciled": len(telemetry_ids) == len(receipt_ids) == len(ids),
+            })
+        assert control["runs"][0]["request_count"] == 14
+        assert control["runs"][1]["request_count"] == 4
+        assert control["runs"][0]["database_query_count"] == 28
+        assert control["runs"][1]["database_query_count"] == 8
+        assert control["runs"][1]["request_total_ms"] < control["runs"][0]["request_total_ms"]
+        assert control["runs"][1]["database_query_ms"]["total"] < control["runs"][0]["database_query_ms"]["total"]
+    finally:
+        try:
+            event.remove(engine, "before_cursor_execute", inject_postgres_query_delay)
+        except Exception:
+            pass
+        client.close()
+        from sqlalchemy import delete
+        with ctx["AdminSession"].begin() as db:
+            db.execute(delete(main.TelemetryIngestionReceipt).where(
+                main.TelemetryIngestionReceipt.message_id.in_(ids)))
+            db.execute(delete(main.Telemetry).where(main.Telemetry.message_id.in_(ids)))
+    print("PHASE252_EVIDENCE_QUERY_COST " + json.dumps(control, sort_keys=True, separators=(",", ":")))
 
 
 @pytest.mark.integration

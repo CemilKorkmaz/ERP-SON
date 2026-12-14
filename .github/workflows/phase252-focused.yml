@@ -103,6 +103,38 @@ jobs:
           tests/test_phase252_runner_contract.py
           tests/test_phase252_workflow_contract.py
           tests/test_cloud_ci_setup.py
+      - name: Reproduce Phase 2.5.2 evidence-query cost with controlled disposable PostgreSQL delay
+        if: always()
+        env:
+          ERPSON_PHASE252_REMOTE_TXN_LATENCY_TEST: '0'
+        shell: bash
+        run: |
+          set +e
+          log="$RUNNER_TEMP/phase252-evidence-query-cost.log"
+          pytest -q -s --tb=short \
+            tests/integration/test_gateway_cloud_backlog.py::test_phase252_evidence_query_cost_is_measured_on_disposable_postgres \
+            >"$log" 2>&1
+          result=$?
+          cat "$log"
+          if [[ "$result" -ne 0 ]]; then
+            python - "$log" "$GITHUB_STEP_SUMMARY" <<'PY'
+          from pathlib import Path
+          import sys
+          log_path, summary_path = map(Path, sys.argv[1:])
+          lines = log_path.read_text(errors="replace").splitlines()
+          selected = [line for line in lines if any(marker in line for marker in (
+              "FAILED", "ERROR", "AssertionError", "RuntimeError", "E ", "test_phase252_evidence_query_cost"))]
+          excerpt = (selected or lines[-20:])[-20:]
+          with summary_path.open("a", encoding="utf-8") as output:
+              output.write("### Controlled evidence-query reproduction diagnostics\n\n```text\n")
+              output.write("\n".join(excerpt))
+              output.write("\n```\n")
+          for line in excerpt[-12:]:
+              safe = line.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::error title=Evidence-query reproduction::{safe}")
+          PY
+          fi
+          exit "$result"
       - name: Verify same-machine persistence overlaps the disposable insert delay safely
         if: always()
         env:
@@ -267,6 +299,7 @@ jobs:
               "precommit_probe": report.get("precommit_probe_diagnostic"),
               "delay_probe": readiness.get("delay_probe"),
               "final_queue_after_graceful_shutdown": queue,
+              "history_seed_timing": report.get("history_seed_timing"),
               "phase_cohort_reconciliation": report.get("phase_cohort_reconciliation"),
               "sustained_delay": delay,
               "remote_transaction_latency": remote_summary,
