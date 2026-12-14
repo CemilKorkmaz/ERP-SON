@@ -26,6 +26,7 @@ try {
   const page=await browser.newPage();
   page.setDefaultTimeout(15000);
   await page.route('**/api/machines', route=>route.fulfill({json:rows}));
+  await page.route('**/api/factories', route=>route.fulfill({json:[{id:'synthetic-factory',tenant_id:'synthetic-tenant',name:'Tesis A'},{id:'synthetic-factory-b',tenant_id:'synthetic-tenant',name:'Tesis B'}]}));
   await page.route('**/api/gateway/health', route=>route.fulfill({json:[]}));
   await page.route('**/api/alarms', route=>route.fulfill({json:[
     {id:'ended',machine_id:melt,status:'ended',severity:'warning',title:'Eski alarm',timestamp:old,source:'simulation'}
@@ -69,7 +70,33 @@ try {
   assert.ok(sockets.length>socketCount,'WebSocket must reconnect');
   send(machine(hold,510,new Date().toISOString()));
   await holdRow.getByText('510.0',{exact:false}).waitFor();
+  // Add a second authorized factory; filters must affect only the presentation.
+  const secondFactory = {...machine('other-furnace',640,new Date().toISOString()),factory_id:'synthetic-factory-b'};
+  rows = [...rows,secondFactory];
+  await page.getByRole('button',{name:'Verileri yenile'}).click();
+  const otherRow=page.locator('.machine-row').filter({hasText:'other-furnace'});
+  await otherRow.waitFor();
+  await page.getByLabel('Fabrika',{exact:true}).selectOption(JSON.stringify(['synthetic-tenant','synthetic-factory-b']));
+  await otherRow.waitFor();
+  assert.equal(await meltRow.count(),0);
+  await page.getByLabel('Trend makinesi').getByRole('option',{name:'other-furnace'}).waitFor({state:'attached'});
+  await page.getByLabel('Makine ara').fill('nonexistent');
+  await page.getByText('Eşleşen makine bulunamadı.',{exact:false}).waitFor();
+  await page.getByRole('button',{name:'Filtreleri temizle'}).click();
+  await otherRow.waitFor();
+  await page.getByLabel('Fabrika',{exact:true}).selectOption('');
+  await meltRow.waitFor();
+  await page.getByLabel('Makine durum filtresi').selectOption('fresh');
+  await otherRow.waitFor();
+  await page.getByLabel('Makine durum filtresi').selectOption('all');
+  await page.getByRole('button',{name:'Bekletme Fırını 01 trendini göster'}).click();
+  assert.equal(await page.getByLabel('Trend makinesi').inputValue(),hold);
   await page.setViewportSize({width:390,height:844});
+  await page.getByRole('button',{name:'Menüyü aç'}).click();
+  await page.getByRole('link',{name:'Fırınlar',exact:true}).click();
+  assert.equal(await page.getByRole('button',{name:'Menüyü aç'}).getAttribute('aria-expanded'),'false');
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1),'Mobile must not scroll horizontally');
+  console.log('Operations panel regression passed: factory scope, search, status filter, trend selection and mobile navigation.');
   await page.getByRole('heading',{name:'Üretim durumu'}).waitFor();
   console.log('Dashboard live regression passed: actual React, stale snapshot, invalid quality, alarm status, selection and WebSocket reconnect.');
 }finally{
