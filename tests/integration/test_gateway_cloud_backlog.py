@@ -868,9 +868,23 @@ def test_full_3500_gateway_backlog_with_live_sampling_and_restricted_postgres_ro
     assert result["sqlite"]["live_source_manifest_count"] == report["live_source_count"]
     assert stage_evidence["manifest_source_witness_mismatch_count"] == 0
     if slow_success_profile:
+        live_stage_summaries = slow_stage_diagnostics.get("live_ack_stage_summaries", {})
+        live_claim_latency = live_stage_summaries.get("durable_enqueue_to_first_claim_ms", {})
+        live_source_observation_to_ack = live_stage_summaries.get("source_observation_to_ack_total_ms", {})
+        live_source_timestamp_to_ack = live_stage_summaries.get("source_timestamp_to_ack_total_ms", {})
+        source_read_count = stage_evidence["source_read_message_count"]
+        assert live_claim_latency.get("count") == source_read_count, \
+            "live enqueue-to-claim summary does not cover every source-witnessed ACK"
+        assert live_source_observation_to_ack.get("count") == source_read_count, \
+            "live monotonic source-to-ACK summary does not cover every source-witnessed ACK"
+        assert live_source_timestamp_to_ack.get("count") == source_read_count, \
+            "live 10-second-gate source-to-ACK summary does not cover every source-witnessed ACK"
         slow_evidence = {"response_delay_seconds_observed": sorted(set(ctx["state"].observed_delays)),
             "demoted_message_count": stage_evidence["demoted_message_count"],
             "live_ack_delay_over_10s_count": stage_evidence["delays"]["over_10s"],
+            "live_enqueue_to_first_claim_ms": live_claim_latency,
+            "live_source_observation_to_ack_ms": live_source_observation_to_ack,
+            "live_source_timestamp_to_ack_ms": live_source_timestamp_to_ack,
             "live_source_to_ack_p95_ms": stage_evidence["stages"]["source_sample_to_ack_ms"]["p95"],
             "live_delivery_claim_count": stage_evidence["delivery_claimed_by_lane"]["live"],
             "retry_count": report["retry_count"], "http_errors": report["http_errors"]}
@@ -879,6 +893,10 @@ def test_full_3500_gateway_backlog_with_live_sampling_and_restricted_postgres_ro
         assert {3.0, 4.0, 6.0} <= set(ctx["state"].observed_delays), slow_evidence
         assert stage_evidence["demoted_message_count"] == 0, slow_evidence
         assert stage_evidence["delays"]["over_10s"] == 0, slow_evidence
+        assert live_claim_latency.get("max_ms") is not None, slow_evidence
+        assert live_source_observation_to_ack.get("max_ms") is not None, slow_evidence
+        assert live_source_timestamp_to_ack.get("max_ms") is not None, slow_evidence
+        assert live_source_timestamp_to_ack["max_ms"] <= 10_000, slow_evidence
         assert stage_evidence["stages"]["source_sample_to_ack_ms"]["p95"] <= 10_000, slow_evidence
         assert stage_evidence["delivery_claimed_by_lane"]["live"] + stage_evidence["delivery_claimed_by_lane"]["history"] > 0, slow_evidence
 
