@@ -115,3 +115,5 @@ try {
   await new Promise(resolve => server.close(resolve));
   await rm(tempDir, { recursive: true, force: true });
 }
+
+await import('./dashboard_live_regression.mjs');
