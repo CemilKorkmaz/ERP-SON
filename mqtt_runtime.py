@@ -61,9 +61,21 @@ class ReconnectingMqttLoop:
         self.session_expiry_seconds = session_expiry_seconds
         self.reconnect_min_seconds, self.reconnect_max_seconds = reconnect_min_seconds, reconnect_max_seconds
         self.stop_event = threading.Event()
+        self.close_requested = threading.Event()
         self.thread: threading.Thread | None = None
         self.ever_connected = False
         self.last_error_category: str | None = None
+        # This class drives Client.loop() itself from mqtt-network-loop. Paho leaves
+        # Client._thread unset for that arrangement, so publish() otherwise calls
+        # loop_write() synchronously on whichever sender thread published the packet.
+        # Paho queues the packet and wakes loop() via its socket pair before invoking
+        # this callback; the loop thread polls want_write() and remains the only socket
+        # writer. Registering the callback disables that unsafe synchronous shortcut.
+        self.client.on_socket_register_write = self._defer_socket_write_to_owner
+
+    @staticmethod
+    def _defer_socket_write_to_owner(_client: Any, _userdata: Any, _sock: Any) -> None:
+        """Let the sole loop() owner drain Paho's queued packet and socket-pair wakeup."""
 
     def start(self) -> None:
         if self.thread and self.thread.is_alive():
@@ -71,12 +83,28 @@ class ReconnectingMqttLoop:
         self.thread = threading.Thread(target=self._run, name="mqtt-network-loop", daemon=True)
         self.thread.start()
 
+    def _disconnect_on_network_thread(self) -> None:
+        """Disconnect and flush from the same thread that owns Paho's socket loop."""
+        try:
+            rc = self.client.disconnect()
+            if rc == 0:
+                # disconnect() queues a packet. The socket-pair wakes this thread's
+                # loop, which sends it and runs on_disconnect before the socket closes.
+                self.client.loop(timeout=0.1)
+        except Exception as exc:
+            self.last_error_category = f"{type(exc).__name__}@disconnect"[:96]
+        finally:
+            self.stop_event.set()
+
     def _run(self) -> None:
         import paho.mqtt.client as mqtt
         import paho.mqtt.packettypes as packettypes
         delay = self.reconnect_min_seconds
         first = True
         while not self.stop_event.is_set():
+            if self.close_requested.is_set():
+                self._disconnect_on_network_thread()
+                break
             try:
                 if first:
                     props = mqtt.Properties(packettypes.PacketTypes.CONNECT)
@@ -88,11 +116,18 @@ class ReconnectingMqttLoop:
                     self.client.reconnect()
                 connect_deadline = time.monotonic() + 8.0
                 while not self.stop_event.is_set():
+                    if self.close_requested.is_set():
+                        self._disconnect_on_network_thread()
+                        return
                     rc = self.client.loop(timeout=1.0)
+                    if self.close_requested.is_set():
+                        self._disconnect_on_network_thread()
+                        return
                     if rc != mqtt.MQTT_ERR_SUCCESS:
                         self.last_error_category = "network_loop_error"
                         break
                     if self.client.is_connected():
+                        self.ever_connected = True
                         delay = self.reconnect_min_seconds
                         continue
                     if time.monotonic() >= connect_deadline:
@@ -103,6 +138,9 @@ class ReconnectingMqttLoop:
                 frame = traceback.extract_tb(exc.__traceback__)[-1] if exc.__traceback__ else None
                 location = f"@{frame.name}:{frame.lineno}" if frame else ""
                 self.last_error_category = f"{type(exc).__name__}{location}"[:96]
+            if self.close_requested.is_set():
+                self._disconnect_on_network_thread()
+                break
             if self.stop_event.is_set():
                 break
             try:
@@ -111,14 +149,22 @@ class ReconnectingMqttLoop:
                 pass
             wait = min(self.reconnect_max_seconds,
                        random.uniform(delay * 0.75, min(self.reconnect_max_seconds, delay * 1.25)))
-            self.stop_event.wait(wait)
+            if self.close_requested.wait(wait):
+                self._disconnect_on_network_thread()
+                break
             delay = min(self.reconnect_max_seconds, delay * 2)
 
     def close(self, timeout: float = 3.0) -> None:
-        self.stop_event.set()
-        try:
-            self.client.disconnect()
-        except Exception:
-            pass
-        if self.thread:
-            self.thread.join(timeout=max(0.1, min(timeout, 10.0)))
+        self.close_requested.set()
+        thread = self.thread
+        if thread is None:
+            self.stop_event.set()
+            return
+        if thread is threading.current_thread():
+            return
+        thread.join(timeout=max(0.1, min(timeout, 10.0)))
+        if thread.is_alive():
+            # Do not call Paho from this caller thread while loop() may still own the
+            # TLS socket. The close request is checked after every bounded loop call.
+            self.stop_event.set()
+            thread.join(timeout=0.1)
