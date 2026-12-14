@@ -7,7 +7,7 @@ import os
 import sqlite3
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -213,7 +213,7 @@ def self_test():
         store=StoreAndForward(str(path))
         try:
             assert store.metrics()["pending"] == 0
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db:
                 assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
         finally:
             store.close()

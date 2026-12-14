@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from contextlib import closing
 
 import httpx
 
@@ -32,7 +33,7 @@ def wait_for(label, fn, seconds=60):
     raise AssertionError("Timed out: "+label)
 
 def select(db:Path,query:str):
-    with sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=3) as conn:
+    with closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=3)) as conn:
         return conn.execute(query).fetchall()
 
 def run(exe:Path, report:Path):
@@ -44,7 +45,7 @@ def run(exe:Path, report:Path):
         with tempfile.TemporaryDirectory(prefix="ForgeOS Windows smoke ") as d:
             root=Path(d).resolve();config=root/"config.json";queue=root/"gateway.sqlite3";db=root/"backend.sqlite3"
             env={k:v for k,v in os.environ.items() if not k.upper().startswith(("ERPSON_CLOUD_","SUPABASE_","VITE_SUPABASE_")) and k.upper() not in {"DATABASE_URL","GATEWAY_TOKEN","APP_ENV","HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","NO_PROXY"}}
-            env.update(APP_ENV="local",DATABASE_URL="sqlite:///"+db.as_posix(),GATEWAY_TOKEN="demo-gateway-token",NO_PROXY="127.0.0.1,localhost",PYTHONUNBUFFERED="1",SIM_CONTROL_ENABLED="true")
+            env.update(APP_ENV="local",DATABASE_URL="sqlite:///"+db.as_posix(),GATEWAY_TOKEN="demo-gateway-token",NO_PROXY="127.0.0.1,localhost",PYTHONUNBUFFERED="1",SIM_CONTROL_ENABLED="true",MQTT_INGESTION_ENABLED="false")
             ua_port,api_port,sim_port=free_port(),free_port(),free_port()
             if len({ua_port,api_port,sim_port})!=3:raise RuntimeError("Port collision")
             env["OPCUA_ENDPOINT"]=f"opc.tcp://127.0.0.1:{ua_port}/freeopcua/server/"
