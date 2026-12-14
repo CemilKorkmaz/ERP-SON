@@ -36,7 +36,7 @@ def select(db:Path,query:str):
     with closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=3)) as conn:
         return conn.execute(query).fetchall()
 
-def run(exe:Path, report:Path):
+def run(exe:Path, report:Path, gui:Path|None=None):
     evidence={"passed":False,"environment":"windows_packaged_local_simulation","frozen_self_test":False,
               "offline_ids":0,"offline_ids_persisted":0,"receipt_ids":0,"final_pending":None,
               "error_queue":None,"sqlite_integrity":None,"graceful_shutdown":False}
@@ -108,6 +108,17 @@ def run(exe:Path, report:Path):
                     assert {r["machine_id"] for r in rows}=={"furnace-melt-01","furnace-hold-01","furnace-homo-01"}
                     assert all(r["source"]=="simulation" and isinstance(r["values"]["temperature_actual"],(float,int)) for r in rows)
                 evidence["machine_snapshots"]=len(rows)
+                if gui is not None:
+                    gui_report=root/"gui-report.json"
+                    result=subprocess.run([str(gui),"--profile",str(root/"gui-profile"),
+                        "--opcua-port",str(ua_port),"--api-port",str(api_port),
+                        "--smoke-report",str(gui_report)],cwd=root,env=env,timeout=210)
+                    gui_evidence=json.loads(gui_report.read_text(encoding="utf-8"))
+                    evidence["gui"]=gui_evidence
+                    assert result.returncode==0 and gui_evidence["passed"] is True
+                    assert gui_evidence["acknowledged"]>0 and gui_evidence["machine_rows"]==3
+                    assert gui_evidence["graceful_stop"] is True
+                    assert select(root/"gui-profile"/"gateway.sqlite3","PRAGMA integrity_check")==[("ok",)]
                 evidence["passed"]=True
             finally:
                 for p in reversed(processes):
@@ -126,4 +137,5 @@ def run(exe:Path, report:Path):
 
 if __name__=="__main__":
     parser=argparse.ArgumentParser();parser.add_argument("--exe",type=Path,required=True);parser.add_argument("--report",type=Path,required=True)
-    args=parser.parse_args();run(args.exe.resolve(),args.report.resolve())
+    parser.add_argument("--gui",type=Path)
+    args=parser.parse_args();run(args.exe.resolve(),args.report.resolve(),args.gui.resolve() if args.gui else None)
