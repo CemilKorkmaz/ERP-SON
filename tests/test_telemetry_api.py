@@ -52,3 +52,28 @@ def test_tenant_scoped_read_and_authentication():
     result=client.get('/api/telemetry/history',params={'machine_id':'furnace-melt-01'},headers={'Authorization':'Bearer demo-viewer-token'})
     assert result.status_code==200
     assert all(x['tenant_id']=='demo-tenant' for x in result.json())
+
+def test_machine_history_time_range_preserves_scope_and_limit():
+    from datetime import datetime, timezone, timedelta
+    now = datetime(2026, 2, 3, 4, 5, tzinfo=timezone.utc)
+    stamps = [now - timedelta(minutes=1), now, now + timedelta(minutes=1), now + timedelta(minutes=2)]
+    items = [payload(timestamp=stamp.isoformat()) for stamp in stamps]
+    for item in items:
+        assert client.post('/api/telemetry/ingest', json=item,
+            headers={'X-Gateway-Token':'demo-gateway-token'}).status_code == 200
+    headers={'Authorization':'Bearer demo-viewer-token'}
+    params={'machine_id':'furnace-melt-01','start_at':now.isoformat(),'end_at':stamps[2].isoformat()}
+    response=client.get('/api/telemetry/history',params=params,headers=headers)
+    assert response.status_code==200
+    found={row['message_id'] for row in response.json()}
+    assert {items[1]['message_id'],items[2]['message_id']} <= found
+    assert not {items[0]['message_id'],items[3]['message_id']} & found
+    assert len(client.get('/api/telemetry/history',params={**params,'limit':1},headers=headers).json())==1
+    for bad in ({'start_at':'2026-02-03T04:05:00'}, {'end_at':now.isoformat()},
+                {'end_at':(now+timedelta(days=2)).isoformat()}):
+        assert client.get('/api/telemetry/history',params={**params,**bad},headers=headers).status_code==422
+    for path in ('/api/telemetry/history','/api/alarms'):
+        assert client.get(path,params={**params,'machine_id':'other-furnace-01'},headers=headers).status_code==404
+        assert client.get(path,params=params).status_code==401
+    assert client.get('/api/alarms',params=params,headers=headers).status_code==200
+    assert all(a['machine_id']=='furnace-melt-01' for a in client.get('/api/alarms',params=params,headers=headers).json())
