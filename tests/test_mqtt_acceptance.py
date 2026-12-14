@@ -537,3 +537,56 @@ def test_initial_readiness_rejects_sparse_samples_inconsistent_flow_and_queue_ov
     queue = overage["initial_delivery_readiness"]["samples"][7]["queue"]
     queue["pending"] = queue["live_pending"] = 13
     assert "initial_delivery_pending_bound_exceeded" in evaluate_mqtt_acceptance(overage)
+
+@pytest.mark.parametrize("case, expected_technical, expected_review, expected_exit", [
+    ("pending_review", True, False, 0),
+    ("review_recorded", True, True, 0),
+    ("invalid_evidence_review_claim", False, False, 1),
+    ("missing_preflight", False, False, 1),
+    ("missing_workload", False, False, 1),
+    ("failed_cleanup", False, False, 1),
+    ("failed_workflow", True, False, 1),
+])
+def test_phase252_cloud_report_separates_technical_acceptance_from_review(
+        tmp_path, case, expected_technical, expected_review, expected_exit):
+    import json
+    import subprocess
+
+    report = valid_report()
+    review_status = ("owner_run_passed_reviewed" if case in (
+        "review_recorded", "invalid_evidence_review_claim") else "unverified_pending_owner_run")
+    report.update(status="passed", passed=True, workload_started=True,
+                  cleanup_attempted=True, cleanup_succeeded=True, secret_free=True,
+                  real_supabase_validation_status=review_status)
+    assert evaluate_mqtt_acceptance(report) == []
+    if case == "invalid_evidence_review_claim":
+        report["final_queue_measurements"]["pending"] = 1
+    elif case == "missing_workload":
+        report.pop("workload_started")
+    elif case == "failed_cleanup":
+        report["cleanup_succeeded"] = False
+
+    evidence = tmp_path / "mqtt.json"
+    evidence.write_text(json.dumps(report), encoding="utf-8")
+    preflight = tmp_path / "preflight-passed"
+    if case != "missing_preflight":
+        preflight.touch()
+    out = tmp_path / "report"
+    result = subprocess.run([
+        sys.executable, str(ROOT / "scripts/cloud_integration_report.py"),
+        "--gateway-mqtt", str(evidence), "--gateway-mqtt-requested",
+        "--workflow-status", "failure" if case == "failed_workflow" else "success",
+        "--preflight-passed-file", str(preflight), "--output-dir", str(out),
+    ], capture_output=True, text=True, check=False)
+    assert result.returncode == expected_exit, result.stdout + result.stderr
+    rendered = json.loads((out / "cloud-integration-report.json").read_text())
+    assert rendered["selected_checks_passed"] is (expected_exit == 0)
+    metrics = rendered["metrics"]
+    assert metrics["gateway_mqtt_technical_acceptance_passed"] is expected_technical
+    assert metrics["gateway_mqtt_passed"] is expected_technical
+    assert metrics["gateway_mqtt_owner_review_recorded"] is expected_review
+    # The report writer must never manufacture a human-review status.
+    assert rendered["gateway_mqtt_phase252"]["real_supabase_validation_status"] == review_status
+    if case == "invalid_evidence_review_claim":
+        assert metrics["gateway_mqtt_independent_validator_failures"]
+    assert "Technical MQTT acceptance:" in (out / "cloud-integration-report.md").read_text()
