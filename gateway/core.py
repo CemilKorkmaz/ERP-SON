@@ -1,6 +1,7 @@
 """OPC UA polling plus durable SQLite store-and-forward delivery."""
 from __future__ import annotations
 import json, os, re, sqlite3, sys, time, uuid, threading, statistics, logging, math, hashlib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
@@ -1433,9 +1434,18 @@ class HttpDelivery:
     def __init__(self,store:StoreAndForward,api_url:str,token:str,timeout:float=8,batch_size:int=100,
                  max_concurrency:int=2,identity:dict[str,str]|None=None,connect_timeout:float=5,
                  read_timeout:float|None=None,write_timeout:float|None=None,pool_timeout:float=5,
-                 max_connections:int|None=None,keepalive_connections:int|None=None,run_id:str|None=None):
+                 max_connections:int|None=None,keepalive_connections:int|None=None,run_id:str|None=None,
+                 live_sender_workers:int=1):
         self.store,self.api_url,self.token=store,api_url.rstrip("/"),token
         self.batch_size=max(1,min(500,batch_size)); self.max_concurrency=max(2,min(8,max_concurrency))
+        # Keep one live-batch slot beyond the actual live sender count. This lets a sender
+        # whose HTTP response is waiting behind an older FIFO ACK return to claim the next
+        # batch, while the bounded ticket window prevents claimed live leases from piling up.
+        self.live_sender_workers=max(1,min(self.max_concurrency-1,int(live_sender_workers)))
+        self._live_ack_window=self.live_sender_workers+1
+        self._live_ack_slots=threading.BoundedSemaphore(self._live_ack_window)
+        self._live_settlement_executor=ThreadPoolExecutor(max_workers=self._live_ack_window,
+            thread_name_prefix="gateway-http-live-ack")
         self.identity=identity or {}; self.worker_id=f"{os.getpid()}-{uuid.uuid4().hex[:12]}"
         self.run_id=run_id
         if self.run_id is not None and not re.fullmatch(r"[0-9a-f]{12}",self.run_id):
@@ -1447,8 +1457,8 @@ class HttpDelivery:
             write=write_timeout or timeout,pool=pool_timeout),limits=limits)
         self.lease_seconds=max(45.0,connect_timeout+(read_timeout or timeout)+(write_timeout or timeout)+pool_timeout+10)
         self.metrics=GatewayMetrics()
-        # Live batches may be sent concurrently, but response completion/ACK must remain in
-        # the same FIFO order as their claims so a fast newer response cannot overtake old work.
+        # Live HTTP requests may finish out of order; the bounded settlement window keeps
+        # their durable response effects in the same FIFO order as the claims.
         self._live_claim_lock=threading.Lock()
         self._live_ack_condition=threading.Condition()
         self._live_ack_tickets=[]
@@ -1636,22 +1646,42 @@ class HttpDelivery:
     def _claim_lane_batch(self,lane:str,limit:int,owner:str):
         if lane!="live":
             return self.store.claim(lane,limit,owner,self.lease_seconds),None
-        with self._live_claim_lock:
-            batch=self.store.claim(lane,limit,owner,self.lease_seconds)
-            if not batch:return batch,None
-            with self.store.lock:
-                row=self.store.db.execute("SELECT created_at FROM outbound WHERE message_id=?",(batch[0][0],)).fetchone()
-            ticket=(row[0] if row else "",batch[0][0])
-            with self._live_ack_condition:
-                self._live_claim_sequence+=1
-                self._live_ticket_sequences[ticket]=self._live_claim_sequence
-                self._live_ack_tickets.append(ticket)
-                self._live_ack_tickets.sort()
-            return batch,ticket
+        if not self._live_ack_slots.acquire(blocking=False):
+            self.metrics.increment("live_ack_window_full")
+            return [],None
+        batch=[]
+        ticket_registered=False
+        try:
+            with self._live_claim_lock:
+                batch=self.store.claim(lane,limit,owner,self.lease_seconds)
+                if not batch:return batch,None
+                with self.store.lock:
+                    row=self.store.db.execute("SELECT created_at FROM outbound WHERE message_id=?",(batch[0][0],)).fetchone()
+                ticket=(row[0] if row else "",batch[0][0])
+                with self._live_ack_condition:
+                    self._live_claim_sequence+=1
+                    self._live_ticket_sequences[ticket]=self._live_claim_sequence
+                    self._live_ack_tickets.append(ticket)
+                    self._live_ack_tickets.sort()
+                    ticket_registered=True
+                    self._live_ack_condition.notify_all()
+                return batch,ticket
+        except Exception:
+            if batch and not ticket_registered:
+                for message_id,_payload in batch:
+                    try:
+                        self.store.failed(message_id,"live_claim_ticket_registration_failed",worker_id=owner)
+                    except Exception:
+                        pass
+            raise
+        finally:
+            if not ticket_registered:
+                self._live_ack_slots.release()
 
-    def _wait_live_ack_turn(self,ticket):
+    def _wait_live_ack_turn(self,ticket,wait_started_ns:int|None=None):
         if ticket is None:return 0.0
-        wait_started_ns=time.monotonic_ns()
+        if wait_started_ns is None:
+            wait_started_ns=time.monotonic_ns()
         with self._live_ack_condition:
             while ticket in self._live_ack_tickets and self._live_ack_tickets[0]!=ticket:
                 self._live_ack_condition.wait()
@@ -1664,6 +1694,220 @@ class HttpDelivery:
                 self._live_ack_tickets.remove(ticket)
             getattr(self,"_live_ticket_sequences",{}).pop(ticket,None)
             self._live_ack_condition.notify_all()
+
+    def _dispatch_http_completion(self, completion:dict[str,Any])->int:
+        """Settle live HTTP results in FIFO order without pinning an HTTP sender while it waits."""
+        ticket=completion.get("ticket")
+        current_position=None
+        if ticket is not None:
+            with self._live_ack_condition:
+                if ticket in self._live_ack_tickets:
+                    current_position=self._live_ack_tickets.index(ticket)
+        response_context=completion.get("response_context")
+        if not isinstance(response_context,dict):
+            response_context={}
+        response_position=response_context.get("ack_ticket_position")
+        completion["ack_ticket_position_at_response"]=(response_position
+            if isinstance(response_position,int) else current_position)
+        completion["live_ack_ticket_depth_at_response"]=response_context.get("live_ack_ticket_depth")
+        completion["active_ordered_ack_waiters_at_response"]=response_context.get("active_ordered_ack_waiters")
+        completion["ordered_ack_wait_started_ns"]=time.monotonic_ns()
+        blocked_on_order=(ticket is not None and current_position is not None and current_position>0)
+        register_waiter=bool(blocked_on_order and completion.get("response_received")
+            and completion.get("diagnostic_enabled"))
+        completion["ordered_ack_waiter_registered"]=register_waiter
+        if register_waiter:
+            with self._activity_lock:
+                self._active_ordered_ack_waiters+=1
+        if blocked_on_order:
+            try:
+                # The claim semaphore bounds this executor's live work to one batch beyond the
+                # configured sender count; an older slow response always has a worker available.
+                self._live_settlement_executor.submit(self._settle_http_completion,completion)
+            except Exception:
+                # Shutdown races or executor submission faults must not strand a leased ticket.
+                return self._settle_http_completion(completion)
+            return 0
+        return self._settle_http_completion(completion)
+
+    def _settle_http_completion(self, completion:dict[str,Any])->int:
+        ticket=completion.get("ticket")
+        batch=completion["batch"]
+        owner=completion["owner"]
+        waiter_registered=bool(completion.get("ordered_ack_waiter_registered"))
+        ordered_ack_wait_ms=0.0
+        try:
+            if ticket is not None:
+                ordered_ack_wait_ms=self._wait_live_ack_turn(ticket,
+                    completion.get("ordered_ack_wait_started_ns"))
+            if waiter_registered:
+                with self._activity_lock:
+                    self._active_ordered_ack_waiters=max(0,self._active_ordered_ack_waiters-1)
+                waiter_registered=False
+            if completion.get("diagnostic_enabled") and completion.get("response_received"):
+                order_turn_ns=time.monotonic_ns()
+                order_context=self._activity_snapshot(ticket)
+                order_context["ordered_ack_wait_ms"]=round(ordered_ack_wait_ms,3)
+                order_context["ack_ticket_position_at_response"]=completion.get("ack_ticket_position_at_response")
+                order_context["live_ack_ticket_depth_at_response"]=completion.get("live_ack_ticket_depth_at_response")
+                order_context["active_ordered_ack_waiters_at_response"]=completion.get(
+                    "active_ordered_ack_waiters_at_response")
+                order_context["ordered_ack_wait_started_monotonic_ns"]=completion.get(
+                    "ordered_ack_wait_started_ns")
+                self._audit_batch_event("ordered_ack_turn_granted",batch,
+                    batch_fingerprint=completion["batch_fingerprint"],lane=completion["lane"],
+                    worker_id=owner,request_fingerprint=completion.get("request_fingerprint"),
+                    monotonic_ns=order_turn_ns,duration_ms=ordered_ack_wait_ms,context=order_context)
+            return self._apply_http_completion(completion,ordered_ack_wait_ms)
+        except Exception as exc:
+            self.metrics.increment("http_error")
+            self.metrics.increment("retry",len(batch))
+            for message_id,_payload in batch:
+                try:
+                    self.store.failed(message_id,type(exc).__name__,worker_id=owner)
+                except Exception:
+                    pass
+            logging.error("gateway_batch_retry lane=%s category=%s",completion["lane"],type(exc).__name__)
+            return 0
+        finally:
+            if waiter_registered:
+                with self._activity_lock:
+                    self._active_ordered_ack_waiters=max(0,self._active_ordered_ack_waiters-1)
+            if ticket is not None:
+                self._finish_live_ack_turn(ticket)
+                self._live_ack_slots.release()
+
+    def _apply_http_completion(self, completion:dict[str,Any], ordered_ack_wait_ms:float)->int:
+        batch=completion["batch"]
+        owner=completion["owner"]
+        lane=completion["lane"]
+        ticket=completion.get("ticket")
+        failure_type=completion.get("failure_type")
+        if failure_type is not None:
+            category=str(completion.get("failure_category") or failure_type)
+            if failure_type=="timeout":
+                self.metrics.increment("http_error")
+                self.metrics.increment("timeout")
+                self.metrics.increment("retry",len(batch))
+                for message_id,_payload in batch:
+                    self.store.failed(message_id,"timeout",worker_id=owner)
+                logging.warning("gateway_batch_retry lane=%s category=timeout batch_size=%d",lane,len(batch))
+                return 0
+            if failure_type=="http_status":
+                status=int(completion.get("response_status") or 0)
+                self.metrics.increment("http_error")
+                permanent=status in (400,401,403,404,413,422)
+                for message_id,_payload in batch:
+                    self.store.failed(message_id,category,permanent=permanent,worker_id=owner)
+                self.metrics.increment("rejected" if permanent else "retry",len(batch))
+                return 0
+            self.metrics.increment("http_error")
+            for message_id,_payload in batch:
+                self.store.failed(message_id,category,worker_id=owner)
+            self.metrics.increment("retry",len(batch))
+            logging.error("gateway_batch_retry lane=%s category=%s",lane,category)
+            return 0
+
+        response_status=int(completion["response_status"])
+        if response_status>=400:
+            self.metrics.increment("http_error")
+            permanent=response_status in (400,401,403,404,413,422)
+            category=f"http_{response_status}"
+            for message_id,_payload in batch:
+                self.store.failed(message_id,category,permanent=permanent,worker_id=owner)
+            self.metrics.increment("rejected" if permanent else "retry",len(batch))
+            logging.error("gateway_batch_failed lane=%s status=%s batch_size=%s",lane,response_status,len(batch))
+            return 0
+
+        response=completion["response"]
+        body=response.json()
+        perf=body.get("performance",{})
+        if completion.get("diagnostic_enabled") and isinstance(perf,dict):
+            remote_receive=perf.get("server_received_at_utc")
+            duration_fields={
+                "api_authentication_ms":"authentication_ms",
+                "api_pool_acquisition_ms":"pool_acquisition_ms",
+                "api_transaction_execution_ms":"transaction_execution_ms",
+                "api_db_transaction_ms":"db_transaction_ms",
+                "api_db_execute_ms":"db_execute_ms",
+                "api_commit_ms":"commit_ms",
+                "api_advisory_lock_wait_ms":"advisory_lock_wait_ms",
+                "api_advisory_lock_query_ms":"advisory_lock_query_ms",
+                "api_advisory_lock_round_trip_ms":"advisory_lock_round_trip_ms",
+                "api_snapshot_lock_wait_ms":"snapshot_lock_wait_ms",
+                "api_persistence_ms":"persistence_ms",
+                "api_request_total_ms":"request_total_ms",
+            }
+            response_context=completion.get("response_context")
+            api_context={"request_build_ms":round(completion["request_build_ms"],3)
+                if completion.get("request_build_ms") is not None else None,
+                **(response_context if isinstance(response_context,dict) else self._activity_snapshot(ticket))}
+            api_events=[]
+            if isinstance(remote_receive,str):
+                api_events.append({"event":"server_receive_utc","remote_utc":remote_receive,
+                    "context":api_context})
+            for event,field in duration_fields.items():
+                value=perf.get(field)
+                if isinstance(value,(int,float)) and not isinstance(value,bool) \
+                        and math.isfinite(float(value)) and value>=0:
+                    api_events.append({"event":event,"duration_ms":float(value),"context":api_context})
+            self._audit_batch_events(batch,batch_fingerprint=completion["batch_fingerprint"],lane=lane,
+                worker_id=owner,request_fingerprint=completion.get("request_fingerprint"),events=api_events)
+        if perf:
+            self.metrics.observe("backend_ms",float(perf.get("persistence_ms",0)))
+            self.metrics.observe("db_ms",float(perf.get("db_execute_ms",0)))
+            self.metrics.observe("db_tx_ms",float(perf.get("db_transaction_ms",0)))
+            self.metrics.observe("db_statements",float(perf.get("sql_statements",0)))
+        self.metrics.observe("batch_size",len(batch))
+        outcomes={str(item.get("message_id")):item for item in body.get("results",[])}
+        acked=0
+        for message_index,(message_id,queued_payload) in enumerate(batch):
+            item=outcomes.get(message_id)
+            if item and item.get("accepted") is True:
+                if completion.get("diagnostic_enabled"):
+                    ack_context={"batch_index":message_index,"batch_size":len(batch),
+                        "worker_fingerprint":_synthetic_fingerprint(owner),
+                        "ordered_ack_wait_ms":round(ordered_ack_wait_ms,3),
+                        "request_build_ms":(round(completion["request_build_ms"],3)
+                            if completion.get("request_build_ms") is not None else None),
+                        **self._activity_snapshot(ticket)}
+                    if completion.get("request_fingerprint"):
+                        ack_context["request_fingerprint"]=completion["request_fingerprint"]
+                    ack_succeeded=self.store.acknowledged(message_id,worker_id=owner,
+                        duplicate=bool(item.get("duplicate")),batch_fingerprint=completion["batch_fingerprint"],
+                        lane=lane,context=ack_context)
+                else:
+                    ack_succeeded=self.store.acknowledged(message_id,worker_id=owner,
+                        duplicate=bool(item.get("duplicate")))
+                if ack_succeeded:
+                    acked+=1
+                    self.metrics.increment("duplicate" if item.get("duplicate") else "inserted")
+                    stamp=self.store._parse_stamp(queued_payload)
+                    if stamp:
+                        age_ms=max(0,(datetime.now(timezone.utc)-stamp).total_seconds()*1000)
+                        self.metrics.observe("e2e_ms",age_ms)
+                        self.metrics.observe("e2e_live_ms" if lane=="live" else "e2e_history_ms",age_ms)
+                else:
+                    self.metrics.increment("lease_lost")
+            elif item and item.get("status")=="rejected":
+                category=str(item.get("error_category") or item.get("status"))
+                self.store.failed(message_id,category,permanent=True,worker_id=owner)
+                self.metrics.increment("rejected")
+            else:
+                category=str((item or {}).get("error_category","missing_per_message_ack"))
+                self.store.failed(message_id,category,worker_id=owner)
+                self.metrics.increment("retry")
+        self.metrics.increment("ack",acked)
+        backend_processing_ms=response.headers.get("X-Backend-Processing-Ms")
+        if backend_processing_ms:
+            self.metrics.observe("backend_ms",float(backend_processing_ms))
+        http_elapsed_ms=float(completion.get("http_elapsed_ms") or 0.0)
+        logging.info("gateway_batch lane=%s sent=%d acked=%d inserted=%d duplicate=%d retry=%d rejected=%d http_ms=%.2f backend_ms=%.2f db_ms=%.2f db_tx_ms=%.2f db_statements=%s",
+            lane,len(batch),acked,sum(x.get("status")=="inserted" for x in outcomes.values()),
+            sum(bool(x.get("duplicate")) for x in outcomes.values()),
+            sum(x.get("status")=="retry" for x in outcomes.values()),body.get("rejected_count",0),http_elapsed_ms,
+            perf.get("persistence_ms",0),perf.get("db_execute_ms",0),perf.get("db_transaction_ms",0),perf.get("sql_statements","n/a"))
+        return acked
 
     def heartbeat(self,metrics:dict[str,Any])->bool:
         if not all(self.identity.get(k) for k in ("tenant_id","factory_id","gateway_id")):return False
@@ -1686,6 +1930,7 @@ class HttpDelivery:
             logging.warning("gateway_heartbeat_failed category=%s",type(exc).__name__);return False
 
     def send_lane_once(self,lane:str,worker_id:str|None=None)->int:
+        """Attempt one batch; an out-of-order live result may settle asynchronously and return zero."""
         owner=worker_id or f"{self.worker_id}:{lane}:{uuid.uuid4().hex[:8]}"
         batch,ticket=self._claim_lane_batch(lane,self.batch_size,owner)
         if not batch:return 0
@@ -1697,14 +1942,29 @@ class HttpDelivery:
         request_fingerprint=None
         request_started_ns=None
         response_received_ns=None
-        ordered_ack_wait_ms=0.0
+        response_context=None
+        request_build_ms=None
+        completion_submitted=False
         request_start=time.perf_counter()
+
+        def make_completion(**values):
+            return {"batch":batch,"ticket":ticket,"owner":owner,"lane":lane,
+                "diagnostic_enabled":diagnostic_enabled,"batch_fingerprint":batch_fingerprint,
+                "request_fingerprint":request_fingerprint,"request_build_ms":request_build_ms,
+                "response_context":response_context,**values}
+
+        def dispatch(completion):
+            nonlocal completion_submitted
+            result=self._dispatch_http_completion(completion)
+            if ticket is not None:
+                completion_submitted=True
+            return result
+
         try:
             self.metrics.increment("http_request")
             headers={"X-Gateway-Token":self.token}
             if self.run_id:
                 headers["X-Benchmark-Run-Id"]=self.run_id
-            request_build_ms=None
             if diagnostic_enabled:
                 request_build_started_ns=time.monotonic_ns()
                 request_fingerprint=_synthetic_fingerprint(
@@ -1712,24 +1972,20 @@ class HttpDelivery:
                 if self.run_id:
                     headers["X-Gateway-Diagnostic-Batch"]=batch_fingerprint
                     headers["X-Gateway-Diagnostic-Request"]=request_fingerprint
-            body={"messages":[payload for _,payload in batch]}
+            request_body={"messages":[payload for _,payload in batch]}
             if diagnostic_enabled and hasattr(self.client,"build_request") and hasattr(self.client,"send"):
                 request=self.client.build_request("POST",self.api_url+"/api/telemetry/ingest/batch",
-                    json=body,headers=headers)
+                    json=request_body,headers=headers)
                 request_build_complete_ns=time.monotonic_ns()
-                request_build_ms=(request_build_complete_ns-request_build_started_ns)/1_000_000 \
-                    if diagnostic_enabled else None
-                if diagnostic_enabled:
-                    request.extensions["phase232_batch_fingerprint"]=batch_fingerprint
-                    request.extensions["phase232_request_fingerprint"]=request_fingerprint
+                request_build_ms=(request_build_complete_ns-request_build_started_ns)/1_000_000
+                request.extensions["phase232_batch_fingerprint"]=batch_fingerprint
+                request.extensions["phase232_request_fingerprint"]=request_fingerprint
                 request_started_ns=time.monotonic_ns()
-                if diagnostic_enabled:
-                    request.extensions["phase232_transport_started_monotonic_ns"]=request_started_ns
+                request.extensions["phase232_transport_started_monotonic_ns"]=request_started_ns
                 with self._activity_lock:
                     self._active_http_requests+=1
                 http_request_start_context=self._activity_snapshot(ticket)
-                if request_build_ms is not None:
-                    http_request_start_context["request_build_ms"]=round(request_build_ms,3)
+                http_request_start_context["request_build_ms"]=round(request_build_ms,3)
                 try:
                     response=self.client.send(request)
                 finally:
@@ -1742,16 +1998,18 @@ class HttpDelivery:
                         self._active_http_requests+=1
                     http_request_start_context=self._activity_snapshot(ticket)
                 try:
-                    response=self.client.post(self.api_url+"/api/telemetry/ingest/batch",json=body,headers=headers)
+                    response=self.client.post(self.api_url+"/api/telemetry/ingest/batch",
+                        json=request_body,headers=headers)
                 finally:
                     if diagnostic_enabled:
                         with self._activity_lock:
                             self._active_http_requests=max(0,self._active_http_requests-1)
             response_received_ns=time.monotonic_ns() if diagnostic_enabled else None
-            elapsed=(time.perf_counter()-request_start)*1000;self.metrics.observe("http_ms",elapsed)
+            elapsed=(time.perf_counter()-request_start)*1000
+            self.metrics.observe("http_ms",elapsed)
             if diagnostic_enabled:
                 pool_wait=(self._take_pool_wait_result(request_fingerprint,response_received_ns)
-                           if request_fingerprint else None)
+                    if request_fingerprint else None)
                 response_context=self._activity_snapshot(ticket)
                 response_context["request_build_ms"]=(round(request_build_ms,3)
                     if request_build_ms is not None else None)
@@ -1775,133 +2033,25 @@ class HttpDelivery:
                          "context":{**response_context,"response_status":int(response.status_code)}},
                         {"event":"http_pool_acquisition_observation",
                          "monotonic_ns":request_started_ns,"context":response_context}])
-            if diagnostic_enabled:
-                position=response_context.get("ack_ticket_position")
-                depth_at_response=response_context.get("live_ack_ticket_depth")
-                waiters_at_response=response_context.get("active_ordered_ack_waiters")
-                blocked_on_order=bool(ticket is not None and isinstance(position,int) and position>0)
-                if blocked_on_order:
-                    with self._activity_lock:
-                        self._active_ordered_ack_waiters+=1
-                order_wait_started_ns=time.monotonic_ns()
-                ordered_ack_wait_ms=self._wait_live_ack_turn(ticket)
-                order_turn_ns=time.monotonic_ns()
-                if blocked_on_order:
-                    with self._activity_lock:
-                        self._active_ordered_ack_waiters=max(0,self._active_ordered_ack_waiters-1)
-                order_context=self._activity_snapshot(ticket)
-                order_context["ordered_ack_wait_ms"]=round(ordered_ack_wait_ms,3)
-                order_context["ack_ticket_position_at_response"]=position
-                order_context["live_ack_ticket_depth_at_response"]=depth_at_response
-                order_context["active_ordered_ack_waiters_at_response"]=waiters_at_response
-                order_context["ordered_ack_wait_started_monotonic_ns"]=order_wait_started_ns
-                self._audit_batch_event("ordered_ack_turn_granted",batch,
-                    batch_fingerprint=batch_fingerprint,lane=lane,worker_id=owner,
-                    request_fingerprint=request_fingerprint,monotonic_ns=order_turn_ns,
-                    duration_ms=ordered_ack_wait_ms,context=order_context)
-            else:
-                self._wait_live_ack_turn(ticket)
-            if response.status_code>=400:
-                self.metrics.increment("http_error")
-                permanent=response.status_code in (400,401,403,404,413,422)
-                category=f"http_{response.status_code}"
-                for mid,_ in batch:self.store.failed(mid,category,permanent=permanent,worker_id=owner)
-                self.metrics.increment("rejected" if permanent else "retry",len(batch))
-                logging.error("gateway_batch_failed lane=%s status=%s batch_size=%s",lane,response.status_code,len(batch))
-                return 0
-            body=response.json(); outcomes={str(item.get("message_id")):item for item in body.get("results",[])}
-            perf=body.get("performance",{})
-            if self.store.audit_enabled and isinstance(perf, dict):
-                remote_receive=perf.get("server_received_at_utc")
-                duration_fields={
-                    "api_authentication_ms":"authentication_ms",
-                    "api_pool_acquisition_ms":"pool_acquisition_ms",
-                    "api_transaction_execution_ms":"transaction_execution_ms",
-                    "api_db_transaction_ms":"db_transaction_ms",
-                    "api_db_execute_ms":"db_execute_ms",
-                    "api_commit_ms":"commit_ms",
-                    "api_advisory_lock_wait_ms":"advisory_lock_wait_ms",
-                    "api_advisory_lock_query_ms":"advisory_lock_query_ms",
-                    "api_advisory_lock_round_trip_ms":"advisory_lock_round_trip_ms",
-                    "api_snapshot_lock_wait_ms":"snapshot_lock_wait_ms",
-                    "api_persistence_ms":"persistence_ms",
-                    "api_request_total_ms":"request_total_ms",
-                }
-                api_context={"request_build_ms":round(request_build_ms,3) if request_build_ms is not None else None,
-                    **self._activity_snapshot(ticket)}
-                api_events=[]
-                if isinstance(remote_receive,str):
-                    api_events.append({"event":"server_receive_utc","remote_utc":remote_receive,
-                        "context":api_context})
-                for event,field in duration_fields.items():
-                    value=perf.get(field)
-                    if isinstance(value,(int,float)) and not isinstance(value,bool) and math.isfinite(float(value)) and value>=0:
-                        api_events.append({"event":event,"duration_ms":float(value),"context":api_context})
-                self._audit_batch_events(batch,batch_fingerprint=batch_fingerprint,lane=lane,
-                    worker_id=owner,request_fingerprint=request_fingerprint,events=api_events)
-            if perf:
-                self.metrics.observe("backend_ms",float(perf.get("persistence_ms",0)))
-                self.metrics.observe("db_ms",float(perf.get("db_execute_ms",0)))
-                self.metrics.observe("db_tx_ms",float(perf.get("db_transaction_ms",0)))
-                self.metrics.observe("db_statements",float(perf.get("sql_statements",0)))
-            self.metrics.observe("batch_size",len(batch)); acked=0
-            for message_index,(mid,queued_payload) in enumerate(batch):
-                item=outcomes.get(mid)
-                if item and item.get("accepted") is True:
-                    if diagnostic_enabled:
-                        ack_context={"batch_index":message_index,"batch_size":len(batch),
-                            "worker_fingerprint":_synthetic_fingerprint(owner),
-                            "ordered_ack_wait_ms":round(ordered_ack_wait_ms,3),
-                            "request_build_ms":round(request_build_ms,3) if request_build_ms is not None else None,
-                            **self._activity_snapshot(ticket)}
-                        if request_fingerprint:
-                            ack_context["request_fingerprint"]=request_fingerprint
-                        ack_succeeded=self.store.acknowledged(mid,worker_id=owner,
-                            duplicate=bool(item.get("duplicate")),batch_fingerprint=batch_fingerprint,
-                            lane=lane,context=ack_context)
-                    else:
-                        ack_succeeded=self.store.acknowledged(mid,worker_id=owner,
-                            duplicate=bool(item.get("duplicate")))
-                    if ack_succeeded:
-                        acked+=1;self.metrics.increment("duplicate" if item.get("duplicate") else "inserted")
-                        stamp=self.store._parse_stamp(queued_payload)
-                        if stamp:
-                            age_ms=max(0,(datetime.now(timezone.utc)-stamp).total_seconds()*1000)
-                            self.metrics.observe("e2e_ms",age_ms);self.metrics.observe("e2e_live_ms" if lane=="live" else "e2e_history_ms",age_ms)
-                    else: self.metrics.increment("lease_lost")
-                elif item and item.get("status")=="rejected":
-                    category=str(item.get("error_category") or item.get("status"))
-                    self.store.failed(mid,category,permanent=True,worker_id=owner)
-                    self.metrics.increment("rejected")
-                else:
-                    category=str((item or {}).get("error_category","missing_per_message_ack"))
-                    self.store.failed(mid,category,worker_id=owner);self.metrics.increment("retry")
-            self.metrics.increment("ack",acked)
-            if response.headers.get("X-Backend-Processing-Ms"):
-                self.metrics.observe("backend_ms",float(response.headers["X-Backend-Processing-Ms"]))
-            logging.info("gateway_batch lane=%s sent=%d acked=%d inserted=%d duplicate=%d retry=%d rejected=%d http_ms=%.2f backend_ms=%.2f db_ms=%.2f db_tx_ms=%.2f db_statements=%s",
-                lane,len(batch),acked,sum(x.get("status")=="inserted" for x in outcomes.values()),sum(bool(x.get("duplicate")) for x in outcomes.values()),
-                sum(x.get("status")=="retry" for x in outcomes.values()),body.get("rejected_count",0),elapsed,
-                perf.get("persistence_ms",0),perf.get("db_execute_ms",0),perf.get("db_transaction_ms",0),perf.get("sql_statements","n/a"))
-            return acked
+
+            response_status=int(response.status_code)
+            completion=make_completion(response_received=True,response_status=response_status,
+                response=response,http_elapsed_ms=elapsed)
+            return dispatch(completion)
         except httpx.TimeoutException:
-            self._wait_live_ack_turn(ticket)
-            self.metrics.increment("http_error");self.metrics.increment("timeout");self.metrics.increment("retry",len(batch))
-            for mid,_ in batch:self.store.failed(mid,"timeout",worker_id=owner)
-            logging.warning("gateway_batch_retry lane=%s category=timeout batch_size=%d",lane,len(batch));return 0
+            return dispatch(make_completion(failure_type="timeout",failure_category="timeout"))
         except httpx.HTTPStatusError as exc:
-            self._wait_live_ack_turn(ticket)
-            self.metrics.increment("http_error")
-            permanent=exc.response.status_code in (400,401,403,404,413,422)
-            for mid,_ in batch:self.store.failed(mid,f"http_{exc.response.status_code}",permanent=permanent,worker_id=owner)
-            self.metrics.increment("rejected" if permanent else "retry",len(batch));return 0
+            status=int(exc.response.status_code)
+            return dispatch(make_completion(failure_type="http_status",failure_category=f"http_{status}",
+                response_status=status))
         except Exception as exc:
-            self._wait_live_ack_turn(ticket)
-            self.metrics.increment("http_error")
-            for mid,_ in batch:self.store.failed(mid,type(exc).__name__,worker_id=owner)
-            self.metrics.increment("retry",len(batch));logging.error("gateway_batch_retry lane=%s category=%s",lane,type(exc).__name__);return 0
+            return dispatch(make_completion(failure_type="exception",
+                failure_category=type(exc).__name__))
         finally:
-            self._finish_live_ack_turn(ticket)
+            if ticket is not None and not completion_submitted:
+                # Even an unexpected interruption must not leave the FIFO queue or lease window stuck.
+                self._settle_http_completion(make_completion(failure_type="exception",
+                    failure_category="sender_interrupted"))
             if diagnostic_enabled:
                 if request_fingerprint:
                     self._take_pool_wait_result(request_fingerprint,response_received_ns)
@@ -1912,6 +2062,7 @@ class HttpDelivery:
         self._pool_monitor_stop.set()
         if self._pool_monitor_thread is not None:
             self._pool_monitor_thread.join(timeout=1.0)
+        self._live_settlement_executor.shutdown(wait=True,cancel_futures=False)
         self.client.close()
 
 
@@ -1934,7 +2085,8 @@ def create_delivery(config: dict[str, Any], store: StoreAndForward, token: str |
         pool_timeout=float(config.get("http_pool_timeout_seconds",min(timeout,5))),
         max_connections=int(config.get("http_max_connections",int(config.get("max_concurrency",2))+2)),
         keepalive_connections=int(config.get("http_max_keepalive_connections",int(config.get("max_concurrency",2))+2)),
-        run_id=config.get("benchmark_run_id"))
+        run_id=config.get("benchmark_run_id"),
+        live_sender_workers=int(config.get("live_sender_workers",1)))
 
 async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
                      metrics: GatewayMetrics | None = None,
