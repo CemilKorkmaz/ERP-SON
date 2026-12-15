@@ -322,9 +322,16 @@ def smoke(app, report, token):
     app.vars["poll_interval_seconds"].set("0")
     app.save_btn.invoke()
     evidence["invalid_profile_refused"]=app.config.read_bytes()==original
-    app.vars["poll_interval_seconds"].set("1")
+    app.vars["poll_interval_seconds"].set("2")
     app.save_btn.invoke()
-    evidence["saved_profile"]=app.prepared()
+    evidence["saved_profile"]=app.prepared() and json.loads(app.config.read_text(encoding="utf-8"))["poll_interval_seconds"]==2
+    saved=app.config.read_bytes()
+    original_endpoint=app.vars["endpoint"].get()
+    app.vars["endpoint"].set("opc.tcp://127.0.0.1:1/secure/")
+    app.save_btn.invoke()
+    evidence["bound_profile_change_refused"]=app.config.read_bytes()==saved
+    app.vars["endpoint"].set(original_endpoint)
+    app.save_btn.invoke()
     app.token.set(token)
     app.test_btn.invoke()
 
@@ -352,7 +359,7 @@ def smoke(app, report, token):
             evidence["graceful_stop"]=app.stop_verified
             evidence["no_token_in_profile"]=token not in app.config.read_text(encoding="utf-8")
             evidence["passed"]=phase=="stop" and all(evidence.get(k) for k in (
-                "invalid_profile_refused","saved_profile","connection_test","token_cleared",
+                "invalid_profile_refused","saved_profile","bound_profile_change_refused","connection_test","token_cleared",
                 "acknowledged","settings_locked","graceful_stop","no_token_in_profile"))
             report.write_text(json.dumps(evidence),encoding="utf-8")
             app.close()
