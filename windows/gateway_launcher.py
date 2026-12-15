@@ -268,9 +268,13 @@ def main():
     commands.add_parser("self-test")
     commissioning=commands.add_parser("commissioning-preflight");commissioning.add_argument("--config",required=True,type=Path)
     auth=commands.add_parser("commissioning-auth");auth.add_argument("--config",required=True,type=Path)
+    auth.add_argument("--stored-token",action="store_true")
+    for name in ("credential-store","credential-status","credential-delete"):
+        item=commands.add_parser(name);item.add_argument("--config",required=True,type=Path)
     save=commands.add_parser("save-production-profile");save.add_argument("--config",required=True,type=Path)
     production=commands.add_parser("run-production");production.add_argument("--config",required=True,type=Path)
     production.add_argument("--stop-file",required=True,type=Path)
+    production.add_argument("--stored-token",action="store_true")
     init=commands.add_parser("init-demo");init.add_argument("--config",required=True,type=Path)
     init.add_argument("--opcua-port",type=int,default=4840);init.add_argument("--api-port",type=int,default=8000)
     check=commands.add_parser("check-config");check.add_argument("--config",required=True,type=Path)
@@ -291,17 +295,32 @@ def main():
                 raise ValueError("Invalid profile input")
             save_profile(path,raw,queue_lock)
             output({"status":"saved"});return 0
-        if args.command in {"commissioning-auth","run-production"}:
+        if args.command in {"credential-status","credential-delete"}:
+            from windows.credential_store import manage
+            if args.config.is_symlink():
+                raise ValueError("Invalid profile path")
+            output(manage(path,args.command.split("-")[1],queue_lock));return 0
+        if args.command in {"commissioning-auth","run-production","credential-store"}:
             from windows.commissioning import verify_gateway
             import getpass
             import warnings
-            if sys.stdin.isatty():
+            if args.config.is_symlink():
+                raise ValueError("Invalid profile path")
+            if getattr(args,"stored_token",False):
+                token=None
+            elif sys.stdin.isatty():
                 with warnings.catch_warnings():
                     warnings.simplefilter("error", getpass.GetPassWarning)
                     token=getpass.getpass("Gateway token: ")
             else:
                 token=sys.stdin.readline(1026).rstrip("\r\n")
+            if args.command=="credential-store":
+                from windows.credential_store import manage
+                output(manage(path,"store",queue_lock,token));return 0
             if args.command=="commissioning-auth":
+                if token is None:
+                    from windows.credential_store import verify_stored
+                    output(verify_stored(path,queue_lock));return 0
                 output(verify_gateway(path,token));return 0
             from windows.production_runtime import run_production
             stop=args.stop_file.absolute()

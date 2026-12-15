@@ -86,6 +86,19 @@ class ProductionApp:
         entry.pack(side="left", padx=5)
         self.controls.append(entry)
         self.token.trace_add("write", self.invalidate)
+        credentials = ttk.Frame(frame)
+        credentials.pack(fill="x", before=actions)
+        self.use_stored = tk.BooleanVar(value=False)
+        self.use_stored.trace_add("write", self.invalidate)
+        self.stored_status = tk.StringVar(value="Kayıtlı token kontrol edilmedi")
+        self.stored_check = ttk.Checkbutton(credentials,text="Windows'ta kayıtlı token'ı kullan",variable=self.use_stored)
+        self.stored_check.pack(side="left")
+        self.store_btn = ttk.Button(credentials,text="Token'ı güvenli sakla",command=self.store_token)
+        self.delete_btn = ttk.Button(credentials,text="Kayıtlı token'ı sil",command=self.delete_token)
+        for button in (self.store_btn,self.delete_btn):
+            button.pack(side="left",padx=3)
+        ttk.Label(credentials,textvariable=self.stored_status).pack(side="left",padx=5)
+        self.controls.extend((self.stored_check,self.store_btn,self.delete_btn))
         self.save_btn = ttk.Button(actions, text="Kaydet", command=self.save)
         self.test_btn = ttk.Button(actions, text="Bağlantıyı test et", command=self.test)
         self.start_btn = ttk.Button(actions, text="Başlat", command=self.start)
@@ -105,9 +118,10 @@ class ProductionApp:
             self.labels[key] = var
             ttk.Label(panel,text=label).grid(row=i//2,column=2*(i%2),sticky="w",padx=(0,8))
             ttk.Label(panel,textvariable=var).grid(row=i//2,column=2*(i%2)+1,sticky="w",padx=(0,14))
-        ttk.Label(frame,text="Token yalnızca oturum belleğinde kullanılır; dosyaya kaydedilmez. ERP ekranı ayrı web panelidir.").pack(anchor="w")
+        ttk.Label(frame,text="İsteğe bağlı token saklama: Windows DPAPI, yalnızca aynı kullanıcı ve profil. ERP ekranı ayrı web panelidir.").pack(anchor="w")
         root.protocol("WM_DELETE_WINDOW",self.close)
         root.after(200,self.tick)
+        self.refresh_credential()
 
     def invalidate(self,*_):
         self.test_passed = False
@@ -131,8 +145,10 @@ class ProductionApp:
         data["machines"] = json.loads(self.mapping.get("1.0","end-1c"))
         return json.dumps(data,ensure_ascii=True,sort_keys=True)
 
-    def cmd(self, name, text=None, timeout=30):
-        return subprocess.run([str(self.worker),name,"--config",str(self.config)],
+    def cmd(self, name, text=None, timeout=30, stored=False):
+        args=[str(self.worker),name,"--config",str(self.config)]
+        if stored: args.append("--stored-token")
+        return subprocess.run(args,
                               input=text if text is not None else "",capture_output=True,
                               encoding="utf-8",errors="replace",timeout=timeout,
                               cwd=self.folder,creationflags=FLAGS)
@@ -148,12 +164,58 @@ class ProductionApp:
             self.last_saved = raw
             self.invalidate()
             self.status.set("Profil doğrulandı ve kaydedildi")
+            self.refresh_credential()
             return True
         except (ValueError,OSError,subprocess.TimeoutExpired):
             self.status.set("Kaydedilemedi: alanları, sertifikaları ve mevcut veri kuyruğu profilini kontrol et.")
             return False
 
-    def credential(self):
+    def refresh_credential(self):
+        try:
+            result=self.cmd("credential-status",timeout=10)
+            status=json.loads(result.stdout.strip().splitlines()[-1])["status"] if result.returncode==0 else "error"
+        except (ValueError,OSError,IndexError,KeyError,subprocess.TimeoutExpired):
+            status="error"
+        self.stored_status.set({"available":"Kayıtlı (DPAPI)","missing":"Kayıtlı token yok"}.get(status,"Kayıtlı token kullanılamıyor"))
+        return status
+
+    def store_token(self):
+        if self.busy or self.process is not None or self.closing or not self.prepared():
+            self.status.set("Önce güncel profili kaydet.")
+            return
+        token=self.credential(manual=True)
+        if token is None: return
+        self.busy=True
+        self.toggle()
+        self.status.set("Token yetkisi doğrulanıyor…")
+        def task():
+            try:
+                result=self.cmd("credential-store",token+"\n",timeout=20)
+                passed=result.returncode==0
+            except (OSError,subprocess.TimeoutExpired):
+                passed=False
+            self.events.put(("stored",passed))
+        threading.Thread(target=task,daemon=True).start()
+
+    def delete_token(self):
+        if self.busy or self.process is not None or self.closing:
+            return
+        try:
+            result=self.cmd("credential-delete",timeout=10)
+            if result.returncode!=0: raise ValueError("Delete failed")
+            self.use_stored.set(False)
+            self.invalidate()
+            self.status.set("Yerel kayıtlı token silindi; sunucu yetkisi değişmedi.")
+        except (ValueError,OSError,subprocess.TimeoutExpired):
+            self.status.set("Token silinemedi.")
+        self.refresh_credential()
+
+    def credential(self,manual=False):
+        if not manual and self.use_stored.get():
+            if self.refresh_credential()!="available":
+                self.status.set("Kayıtlı token bu profil için kullanılamıyor.")
+                return None
+            return ""
         token = self.token.get()
         if not 1 <= len(token) <= 1024 or not token.isascii() or any(not 33 <= ord(c) <= 126 for c in token):
             self.status.set("Geçerli Gateway token'ı girilmeli.")
@@ -183,6 +245,7 @@ class ProductionApp:
             if token is not None:
                 self.status.set("Önce güncel profili kaydet.")
             return
+        stored=self.use_stored.get()
         self.busy = True
         self.invalidate()
         self.status.set("Şifreli PLC ve Gateway yetkisi test ediliyor…")
@@ -191,7 +254,7 @@ class ProductionApp:
             passed = False
             try:
                 a = self.cmd("commissioning-preflight",timeout=85)
-                b = self.cmd("commissioning-auth",token+"\n",timeout=20) if a.returncode==0 else None
+                b = self.cmd("commissioning-auth",None if stored else token+"\n",timeout=20,stored=stored) if a.returncode==0 else None
                 passed = bool(b is not None and b.returncode==0)
             except (OSError,subprocess.TimeoutExpired):
                 pass
@@ -212,15 +275,17 @@ class ProductionApp:
         self.metrics = None
         self.metrics_at = 0
         try:
-            self.process = subprocess.Popen([str(self.worker),"run-production","--config",str(self.config),
-                "--stop-file",str(self.stop_file)],cwd=self.folder,stdin=subprocess.PIPE,
+            args=[str(self.worker),"run-production","--config",str(self.config),"--stop-file",str(self.stop_file)]
+            stored=self.use_stored.get()
+            if stored: args.append("--stored-token")
+            self.process = subprocess.Popen(args,cwd=self.folder,stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,stderr=subprocess.STDOUT,encoding="utf-8",
                 errors="replace",creationflags=FLAGS)
             self.started_at = time.time()
             self.reader = threading.Thread(target=self.read_worker,args=(self.process,),daemon=True)
             self.reader.start()
             try:
-                self.process.stdin.write(token+"\n")
+                if not stored: self.process.stdin.write(token+"\n")
                 self.process.stdin.close()
             except OSError:
                 self.process.stdin.close()
@@ -287,6 +352,15 @@ class ProductionApp:
                 self.connection_status.set("PLC ve Gateway yetkisi doğrulandı" if self.test_passed else "Bağlantı/yetki testi başarısız")
                 self.status.set("Test tamamlandı")
                 self.toggle()
+            elif kind=="stored":
+                self.busy=False
+                if value:
+                    self.token.set("")
+                    self.use_stored.set(True)
+                self.invalidate()
+                self.refresh_credential()
+                self.status.set("Token Windows DPAPI ile saklandı" if value else "Token saklanamadı; eski kayıt korunuyor")
+                self.toggle()
             elif kind=="metrics":
                 self.metrics=value
                 self.metrics_at=time.monotonic()
@@ -333,13 +407,20 @@ def smoke(app, report, token):
     app.vars["endpoint"].set(original_endpoint)
     app.save_btn.invoke()
     app.token.set(token)
-    app.test_btn.invoke()
+    app.store_btn.invoke()
+    phase="store"
 
     def advance():
         nonlocal phase
         if time.monotonic()>deadline and phase not in {"stop","fail"}:
             phase="fail"
             app.stop()
+        if phase=="store" and not app.busy:
+            evidence["dpapi_stored"]=app.use_stored.get() and app.token.get()=="" and app.refresh_credential()=="available"
+            if evidence["dpapi_stored"]:
+                app.test_btn.invoke()
+                phase="test"
+            else: phase="fail"
         if phase=="test" and not app.busy:
             evidence["connection_test"]=app.test_passed
             if app.test_passed:
@@ -359,7 +440,7 @@ def smoke(app, report, token):
             evidence["graceful_stop"]=app.stop_verified
             evidence["no_token_in_profile"]=token not in app.config.read_text(encoding="utf-8")
             evidence["passed"]=phase=="stop" and all(evidence.get(k) for k in (
-                "invalid_profile_refused","saved_profile","bound_profile_change_refused","connection_test","token_cleared",
+                "invalid_profile_refused","saved_profile","bound_profile_change_refused","dpapi_stored","connection_test","token_cleared",
                 "acknowledged","settings_locked","graceful_stop","no_token_in_profile"))
             report.write_text(json.dumps(evidence),encoding="utf-8")
             app.close()
