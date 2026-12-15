@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, filedialog
 from urllib.parse import urlsplit
 import uuid
 
@@ -131,6 +131,8 @@ class App:
         self.stop_btn.pack(side="left", padx=8)
         self.settings_btn = ttk.Button(controls, text="Ayarlar", command=self.open_settings)
         self.settings_btn.pack(side="left")
+        self.production_btn = ttk.Button(controls, text="Üretim modu…", command=self.open_production)
+        self.production_btn.pack(side="left", padx=5)
         self.state = tk.StringVar(value="Durduruldu")
         ttk.Label(controls, textvariable=self.state).pack(side="left", padx=8)
         self.indicators = {}
@@ -190,6 +192,16 @@ class App:
                     if metrics is not None:
                         self.metrics, self.metrics_at = metrics, time.monotonic()
                     self.lines.append(line[:3000])
+
+    def open_production(self):
+        if self.process is not None or self.closing:
+            return
+        folder = filedialog.askdirectory(parent=self.root, title="Üretim profili için ayrı klasör seçin")
+        if folder:
+            try:
+                subprocess.Popen([sys.executable, "--production-folder", folder], creationflags=FLAGS)
+            except OSError:
+                messagebox.showerror(TITLE, "Üretim arayüzü açılamadı", parent=self.root)
 
     def save_settings(self, opcua, api, interval):
         if self.process is not None or self.closing:
@@ -278,6 +290,7 @@ class App:
         self.reader.start()
         self.start_btn.config(state="disabled")
         self.settings_btn.config(state="disabled")
+        self.production_btn.config(state="disabled")
         self.stop_btn.config(state="normal")
         self.state.set("Gateway çalışıyor — ölçüm bekleniyor")
         self.append("Gateway işlemi başlatıldı.")
@@ -328,6 +341,7 @@ class App:
         if not self.closing:
             self.start_btn.config(state="normal")
             self.settings_btn.config(state="normal")
+            self.production_btn.config(state="normal")
 
     def tick(self):
         self.check_exit()
@@ -372,6 +386,7 @@ class App:
         self.closing = True
         self.start_btn.config(state="disabled")
         self.settings_btn.config(state="disabled")
+        self.production_btn.config(state="disabled")
         self.stop()
 
 
@@ -445,6 +460,8 @@ def smoke(app, report):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile", type=Path)
+    parser.add_argument("--production-folder", type=Path)
+    parser.add_argument("--production-smoke-report", type=Path)
     parser.add_argument("--opcua-port", type=int, default=4840)
     parser.add_argument("--api-port", type=int, default=8000)
     parser.add_argument("--smoke-report", type=Path)
@@ -452,6 +469,33 @@ def main():
     if not getattr(sys, "frozen", False):
         raise RuntimeError("Use the packaged Windows UI")
     worker = Path(sys.executable).resolve().parent.parent / "ForgeOS-Gateway.exe"
+    smoke_token = os.environ.pop("FORGEOS_GUI_SMOKE_TOKEN", None)
+    if args.production_folder:
+        from windows.production_ui import ProductionApp, smoke as production_smoke
+        folder = args.production_folder.resolve()
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            with ui_lock(folder):
+                app = ProductionApp(root, worker, folder)
+                root.deiconify()
+                if args.production_smoke_report:
+                    if not smoke_token:
+                        raise ValueError("Missing synthetic smoke token")
+                    production_smoke(app, args.production_smoke_report.resolve(), smoke_token)
+                root.mainloop()
+            if args.production_smoke_report:
+                return 0 if json.loads(args.production_smoke_report.read_text(encoding="utf-8"))["passed"] else 1
+            return 0
+        except Exception as exc:
+            if args.production_smoke_report:
+                args.production_smoke_report.write_text(json.dumps({"passed":False,"error":type(exc).__name__}),encoding="utf-8")
+            else:
+                messagebox.showerror("ForgeOS Gateway", "Üretim arayüzü açılamadı: "+type(exc).__name__, parent=root)
+            return 1
+    if args.production_smoke_report:
+        parser.error("production smoke requires production folder")
     folder = (args.profile or Path(os.environ["LOCALAPPDATA"]) / "ForgeOS" / "demo-ui").resolve()
     root = tk.Tk()
     root.withdraw()
