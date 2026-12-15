@@ -1,8 +1,13 @@
-ForgeOS Gateway - Phase 4.1.2
+ForgeOS Gateway - Phase 4.1.3
 Windows x64 simulation-only prototype, not production-ready.
 GUI: open UI\ForgeOS-Gateway-UI.exe (keep the complete package intact).
 The GUI uses a separate %LOCALAPPDATA%\ForgeOS\demo-ui profile and the same packaged CLI.
 Start the local simulator (4840) and local API (8000) separately, then click Baslat.
+Ayarlar: edit loopback OPC UA/API ports (1-65535) and polling interval (1-60 seconds).
+Machine/tag mappings are displayed read-only in this simulation prototype.
+Settings are saved atomically only while the worker is stopped; endpoint changes also require an empty outbound and error queue.
+Existing profiles remain compatible. Changing ports does not start a new simulator/API; arrange the local services separately.
+CLI equivalent: update-demo --config <existing config> --opcua-port 4840 --api-port 8000 --poll-interval 2
 Durdur or window close requests cooperative shutdown. Wait for verification; never delete the queue.
 The API indicator measures local API accessibility, not cloud delivery; furnace values are last backend snapshots.
 Counters are actual worker session metrics; stale or missing metrics display a dash.
