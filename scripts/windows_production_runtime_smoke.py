@@ -180,10 +180,12 @@ def run(exe, report):
                 evidence["graceful_shutdown"]=True
                 evidence["final_pending"]=0
                 changed=root/"changed.json"
-                changed.write_text(json.dumps({**profile,"backend_url":"https://127.0.0.1:1"}),encoding="utf-8")
+                changed.write_text(json.dumps({**profile,"machines":[{"machine_id":"furnace-a","tags":[
+                    {"name":"temperature_actual","node_id":"ns=2;s=temperature"},
+                    {"name":"temperature_target","node_id":"ns=2;s=temperature"}]}]}),encoding="utf-8")
                 result=cmd(changed,folder/("stop-"+uuid.uuid4().hex+".request"),token)
                 assert result.returncode!=0
-                assert "Queue belongs" not in result.stdout  # launcher emits category only
+                assert json.loads(result.stdout.strip().splitlines()[-1]) == {"status":"error","category":"ValueError"}
                 evidence["changed_profile_refused"]=True
                 assert token not in (root/"worker.log").read_text(encoding="utf-8",errors="replace")
                 evidence["no_token_in_log"]=True
