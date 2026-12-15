@@ -5,6 +5,7 @@ on:
       - 'gateway/**'
       - 'windows/**'
       - 'scripts/windows_gateway_smoke.py'
+      - 'scripts/windows_commissioning_smoke.py'
       - '.github/workflows/windows-gateway.yml'
       - 'backend/**'
       - 'simulator/**'
@@ -40,6 +41,15 @@ jobs:
         run: python -m pip install -r backend/requirements.txt
       - name: Exercise frozen EXE against actual local OPC UA and FastAPI
         run: python scripts/windows_gateway_smoke.py --exe dist/ForgeOS-Gateway/ForgeOS-Gateway.exe --report windows-smoke-report.json --gui dist/ForgeOS-Gateway/UI/ForgeOS-Gateway-UI.exe
+      - name: Exercise secure commissioning with disposable certificates
+        run: python scripts/windows_commissioning_smoke.py --exe dist/ForgeOS-Gateway/ForgeOS-Gateway.exe --report windows-commissioning-report.json
+      - name: Preserve commissioning report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-commissioning-report
+          path: windows-commissioning-report.json
+          if-no-files-found: warn
       - name: Preserve test report
         if: always()
         uses: actions/upload-artifact@v4
