@@ -268,6 +268,8 @@ def main():
     commands.add_parser("self-test")
     commissioning=commands.add_parser("commissioning-preflight");commissioning.add_argument("--config",required=True,type=Path)
     auth=commands.add_parser("commissioning-auth");auth.add_argument("--config",required=True,type=Path)
+    production=commands.add_parser("run-production");production.add_argument("--config",required=True,type=Path)
+    production.add_argument("--stop-file",required=True,type=Path)
     init=commands.add_parser("init-demo");init.add_argument("--config",required=True,type=Path)
     init.add_argument("--opcua-port",type=int,default=4840);init.add_argument("--api-port",type=int,default=8000)
     check=commands.add_parser("check-config");check.add_argument("--config",required=True,type=Path)
@@ -281,7 +283,7 @@ def main():
         if args.command=="self-test":
             self_test();return 0
         path=args.config.resolve()
-        if args.command=="commissioning-auth":
+        if args.command in {"commissioning-auth","run-production"}:
             from windows.commissioning import verify_gateway
             import getpass
             import warnings
@@ -291,7 +293,13 @@ def main():
                     token=getpass.getpass("Gateway token: ")
             else:
                 token=sys.stdin.readline(1026).rstrip("\r\n")
-            output(verify_gateway(path,token));return 0
+            if args.command=="commissioning-auth":
+                output(verify_gateway(path,token));return 0
+            from windows.production_runtime import run_production
+            stop=args.stop_file.absolute()
+            if not re.fullmatch(r"stop-[0-9a-f]{32}\.request", stop.name):
+                raise ValueError("Use a fresh unique stop marker")
+            run_production(path,token,stop,queue_lock);return 0
         if args.command=="commissioning-preflight":
             from windows.commissioning import preflight
             output(preflight(path));return 0
