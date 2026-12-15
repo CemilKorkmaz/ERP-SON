@@ -7,6 +7,7 @@ on:
       - 'scripts/windows_gateway_smoke.py'
       - 'scripts/windows_commissioning_smoke.py'
       - 'scripts/windows_gateway_auth_smoke.py'
+      - 'scripts/windows_production_runtime_smoke.py'
       - '.github/workflows/windows-gateway.yml'
       - 'backend/**'
       - 'simulator/**'
@@ -46,6 +47,15 @@ jobs:
         run: python scripts/windows_commissioning_smoke.py --exe dist/ForgeOS-Gateway/ForgeOS-Gateway.exe --report windows-commissioning-report.json
       - name: Verify scoped gateway authorization against disposable HTTPS backend
         run: python scripts/windows_gateway_auth_smoke.py --exe dist/ForgeOS-Gateway/ForgeOS-Gateway.exe --report windows-gateway-auth-report.json
+      - name: Exercise production-profile runtime with actual HTTPS outage and recovery
+        run: python scripts/windows_production_runtime_smoke.py --exe dist/ForgeOS-Gateway/ForgeOS-Gateway.exe --report windows-production-runtime-report.json
+      - name: Preserve production runtime report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-production-runtime-report
+          path: windows-production-runtime-report.json
+          if-no-files-found: warn
       - name: Preserve authorization report
         if: always()
         uses: actions/upload-artifact@v4
