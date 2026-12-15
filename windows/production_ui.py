@@ -407,13 +407,20 @@ def smoke(app, report, token):
     app.vars["endpoint"].set(original_endpoint)
     app.save_btn.invoke()
     app.token.set(token)
-    app.test_btn.invoke()
+    app.store_btn.invoke()
+    phase="store"
 
     def advance():
         nonlocal phase
         if time.monotonic()>deadline and phase not in {"stop","fail"}:
             phase="fail"
             app.stop()
+        if phase=="store" and not app.busy:
+            evidence["dpapi_stored"]=app.use_stored.get() and app.token.get()=="" and app.refresh_credential()=="available"
+            if evidence["dpapi_stored"]:
+                app.test_btn.invoke()
+                phase="test"
+            else: phase="fail"
         if phase=="test" and not app.busy:
             evidence["connection_test"]=app.test_passed
             if app.test_passed:
@@ -433,7 +440,7 @@ def smoke(app, report, token):
             evidence["graceful_stop"]=app.stop_verified
             evidence["no_token_in_profile"]=token not in app.config.read_text(encoding="utf-8")
             evidence["passed"]=phase=="stop" and all(evidence.get(k) for k in (
-                "invalid_profile_refused","saved_profile","bound_profile_change_refused","connection_test","token_cleared",
+                "invalid_profile_refused","saved_profile","bound_profile_change_refused","dpapi_stored","connection_test","token_cleared",
                 "acknowledged","settings_locked","graceful_stop","no_token_in_profile"))
             report.write_text(json.dumps(evidence),encoding="utf-8")
             app.close()
