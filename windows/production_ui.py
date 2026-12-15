@@ -22,7 +22,7 @@ FIELDS = [
     ("poll_interval_seconds", "Okuma aralığı (sn)"),
 ]
 CERT_FIELDS = {"client_certificate", "client_private_key", "server_certificate", "https_ca_file"}
-DEFAULT = {"endpoint": "opc.tcp://192.168.1.10:4840", "backend_url": "",
+DEFAULT = {"endpoint": "", "backend_url": "",
            "application_uri": "urn:forgeos:gateway", "poll_interval_seconds": 2,
            "machines": [{"machine_id": "", "tags": [{"name": "temperature_actual", "node_id": ""}]}]}
 
