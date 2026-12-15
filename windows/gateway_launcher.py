@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -231,7 +232,7 @@ def main():
     init.add_argument("--opcua-port",type=int,default=4840);init.add_argument("--api-port",type=int,default=8000)
     check=commands.add_parser("check-config");check.add_argument("--config",required=True,type=Path)
     run=commands.add_parser("run");run.add_argument("--config",required=True,type=Path)
-    run.add_argument("--stop-file",type=Path,help="Optional new stop request file in the config directory")
+    run.add_argument("--stop-file",type=Path,help="Optional unique stop request file in the config directory")
     args=parser.parse_args()
     try:
         if args.command=="self-test":
@@ -243,8 +244,8 @@ def main():
         if args.command=="check-config":
             output({"status":"valid","mode":"simulation","transport":"http"});return 0
         stop=args.stop_file.resolve() if args.stop_file else None
-        if stop and (stop.parent!=path.parent or stop.name!="stop.request" or stop.exists()):
-            raise ValueError("Use a new stop.request file beside config")
+        if stop and (stop.parent!=path.parent or not re.fullmatch(r"stop(?:-[0-9a-f]{32})?\.request", stop.name) or stop.exists()):
+            raise ValueError("Use a new stop request file beside config")
         # This prototype must not inherit production auth or route via a proxy.
         os.environ["APP_ENV"]="local"
         os.environ["GATEWAY_TOKEN"]="demo-gateway-token"

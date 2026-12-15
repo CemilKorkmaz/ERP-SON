@@ -2342,6 +2342,10 @@ def run_http_gateway(config_path: str, *, stop_requested: Callable[[], bool] | N
                             if key not in {"last_success_monotonic", "last_progress_monotonic"}},
                             "seconds_since_last_success":(round(time.monotonic()-mqtt_sender_lifecycle["last_success_monotonic"],3)
                                 if mqtt_sender_lifecycle.get("last_success_monotonic") is not None else None)}}
+                if transport=="http":
+                    # HTTP delivery owns durable acknowledgement counters; the collector
+                    # stats must not be mistaken for sender acknowledgements.
+                    snapshot["http_delivery_totals"]=delivery.metrics.totals_snapshot()
                 logging.info("gateway_metrics %s",json.dumps(snapshot,sort_keys=True,separators=(",",":")))
 
             if transport=="mqtt":

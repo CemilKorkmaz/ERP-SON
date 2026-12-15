@@ -1,5 +1,14 @@
-ForgeOS Gateway 0.1.0 - Phase 4.1.1
-Windows x64 console prototype, not production-ready.
+ForgeOS Gateway - Phase 4.1.2
+Windows x64 simulation-only prototype, not production-ready.
+GUI: open UI\ForgeOS-Gateway-UI.exe (keep the complete package intact).
+The GUI uses a separate %LOCALAPPDATA%\ForgeOS\demo-ui profile and the same packaged CLI.
+Start the local simulator (4840) and local API (8000) separately, then click Baslat.
+Durdur or window close requests cooperative shutdown. Wait for verification; never delete the queue.
+The API indicator measures local API accessibility, not cloud delivery; furnace values are last backend snapshots.
+Counters are actual worker session metrics; stale or missing metrics display a dash.
+No installer, Windows service, production credentials, real PLC or cloud configuration.
+
+Legacy console commands:
 Extract the whole ZIP. Keep ForgeOS-Gateway.exe and _internal together.
 Open PowerShell inside the extracted folder:
 .\ForgeOS-Gateway.exe self-test
@@ -13,4 +22,4 @@ To request a graceful stop from another terminal, create the stop.request file:
 New-Item "$env:LOCALAPPDATA\ForgeOS\demo\stop.request" -ItemType File
 Remove only that stop request file after the process has exited, before next run.
 Never delete the queue database to recover from a failed connection.
-This unsigned developer build is not a Windows service, installer, GUI, or production gateway.
+This unsigned developer build is not a Windows service, installer, or production gateway.

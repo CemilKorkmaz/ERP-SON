@@ -29,10 +29,17 @@ jobs:
           python -m PyInstaller --noconfirm --clean --onedir --name ForgeOS-Gateway --paths . --collect-submodules asyncua --collect-data asyncua --collect-data certifi --collect-data tzdata windows/gateway_launcher.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path 'dist/ForgeOS-Gateway/ForgeOS-Gateway.exe')) { throw 'Missing EXE' }
+      - name: Build windowed GUI
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean --onedir --windowed --name ForgeOS-Gateway-UI --workpath build/ui windows/gateway_ui.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Move-Item dist/ForgeOS-Gateway-UI dist/ForgeOS-Gateway/UI
+          if (!(Test-Path 'dist/ForgeOS-Gateway/UI/ForgeOS-Gateway-UI.exe')) { throw 'Missing GUI EXE' }
       - name: Install local test server dependencies
         run: python -m pip install -r backend/requirements.txt
       - name: Exercise frozen EXE against actual local OPC UA and FastAPI
-        run: python scripts/windows_gateway_smoke.py --exe dist/ForgeOS-Gateway/ForgeOS-Gateway.exe --report windows-smoke-report.json
+        run: python scripts/windows_gateway_smoke.py --exe dist/ForgeOS-Gateway/ForgeOS-Gateway.exe --report windows-smoke-report.json --gui dist/ForgeOS-Gateway/UI/ForgeOS-Gateway-UI.exe
       - name: Preserve test report
         if: always()
         uses: actions/upload-artifact@v4
@@ -44,7 +51,7 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item windows/README.txt dist/ForgeOS-Gateway/README.txt
-          Get-FileHash dist/ForgeOS-Gateway/ForgeOS-Gateway.exe -Algorithm SHA256 | Format-List | Out-File dist/ForgeOS-Gateway/EXE-SHA256.txt
+          Get-FileHash dist/ForgeOS-Gateway/ForgeOS-Gateway.exe,dist/ForgeOS-Gateway/UI/ForgeOS-Gateway-UI.exe -Algorithm SHA256 | Format-List | Out-File dist/ForgeOS-Gateway/EXE-SHA256.txt
       - name: Upload verified portable Windows package
         uses: actions/upload-artifact@v4
         with:
