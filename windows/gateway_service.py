@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+from contextlib import contextmanager
 from ctypes import wintypes
 import json
 import os
@@ -26,6 +27,58 @@ class ServiceStatus(ctypes.Structure):
         "dwServiceSpecificExitCode","dwCheckPoint","dwWaitHint")]
 
 
+class BasicLimits(ctypes.Structure):
+    _fields_=[("PerProcessUserTimeLimit",ctypes.c_longlong),("PerJobUserTimeLimit",ctypes.c_longlong),
+              ("LimitFlags",wintypes.DWORD),("MinimumWorkingSetSize",ctypes.c_size_t),
+              ("MaximumWorkingSetSize",ctypes.c_size_t),("ActiveProcessLimit",wintypes.DWORD),
+              ("Affinity",ctypes.c_size_t),("PriorityClass",wintypes.DWORD),("SchedulingClass",wintypes.DWORD)]
+
+
+class IoCounters(ctypes.Structure):
+    _fields_=[(name,ctypes.c_ulonglong) for name in ("ReadOperationCount","WriteOperationCount",
+        "OtherOperationCount","ReadTransferCount","WriteTransferCount","OtherTransferCount")]
+
+
+class ExtendedLimits(ctypes.Structure):
+    _fields_=[("BasicLimitInformation",BasicLimits),("IoInfo",IoCounters),
+              ("ProcessMemoryLimit",ctypes.c_size_t),("JobMemoryLimit",ctypes.c_size_t),
+              ("PeakProcessMemoryUsed",ctypes.c_size_t),("PeakJobMemoryUsed",ctypes.c_size_t)]
+
+
+@contextmanager
+def worker_job():
+    """Contain child after launch; an abrupt supervisor death closes the job."""
+    kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+    kernel.CreateJobObjectW.argtypes=[ctypes.c_void_p,wintypes.LPCWSTR]
+    kernel.CreateJobObjectW.restype=wintypes.HANDLE
+    kernel.SetInformationJobObject.argtypes=[wintypes.HANDLE,ctypes.c_int,ctypes.c_void_p,wintypes.DWORD]
+    kernel.SetInformationJobObject.restype=wintypes.BOOL
+    kernel.AssignProcessToJobObject.argtypes=[wintypes.HANDLE,wintypes.HANDLE]
+    kernel.AssignProcessToJobObject.restype=wintypes.BOOL
+    kernel.OpenProcess.argtypes=[wintypes.DWORD,wintypes.BOOL,wintypes.DWORD]
+    kernel.OpenProcess.restype=wintypes.HANDLE
+    kernel.CloseHandle.argtypes=[wintypes.HANDLE]
+    kernel.CloseHandle.restype=wintypes.BOOL
+    job=kernel.CreateJobObjectW(None,None)
+    if not job: raise OSError("Cannot create worker job")
+    try:
+        limits=ExtendedLimits()
+        limits.BasicLimitInformation.LimitFlags=0x2000  # KILL_ON_JOB_CLOSE
+        if not kernel.SetInformationJobObject(job,9,ctypes.byref(limits),ctypes.sizeof(limits)):
+            raise OSError("Cannot configure worker job")
+        def attach(process):
+            handle=kernel.OpenProcess(0x0101,False,process.pid)
+            if not handle: raise OSError("Cannot open worker")
+            try:
+                if not kernel.AssignProcessToJobObject(job,handle):
+                    raise OSError("Cannot attach worker job")
+            finally:
+                kernel.CloseHandle(handle)
+        yield attach
+    finally:
+        kernel.CloseHandle(job)
+
+
 def worker_path():
     if not getattr(sys,"frozen",False):
         raise RuntimeError("Use the packaged service host")
@@ -40,7 +93,13 @@ def write_status(folder, **fields):
             json.dump({"version":1,"updated_unix":time.time(),**fields},stream)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp,target)
+        for i in range(10):
+            try:
+                os.replace(temp,target)
+                break
+            except PermissionError:
+                if i==9: raise
+                time.sleep(.05)
     finally:
         temp.unlink(missing_ok=True)
 
@@ -56,7 +115,7 @@ def supervise(worker, config, stopping, pulse=lambda:None):
     host_lock.mkdir(exist_ok=True)
     if host_lock.is_symlink() or host_lock.resolve().parent!=folder.resolve():
         raise ValueError("Invalid host lock directory")
-    with queue_lock(host_lock):
+    with queue_lock(host_lock), worker_job() as attach:
         attempt=0
         process=None
         marker=None
@@ -71,6 +130,7 @@ def supervise(worker, config, stopping, pulse=lambda:None):
                         "--stop-file",str(marker),"--stored-token"],
                         cwd=config.parent,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+                    attach(process)
                     write_status(folder,state="worker_process_running",attempt=attempt,worker_pid=process.pid)
                     while process.poll() is None:
                         if stopping():
@@ -172,7 +232,7 @@ def scm_dispatch(name, worker, config):
         finally:
             try: status(SERVICE_STOPPED,0 if code==0 else 1064)
             except Exception: pass
-    table=(Entry*2)(Entry(name,service_main),Entry(None,main_type()))
+    table=(Entry*2)(Entry(name,service_main),Entry())
     if not api.StartServiceCtrlDispatcherW(table):
         raise OSError("SCM dispatcher failed")
 
