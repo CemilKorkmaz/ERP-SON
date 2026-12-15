@@ -52,7 +52,7 @@ def rows(db, query):
         return conn.execute(query).fetchall()
 
 
-def run(exe, report, gui=None):
+def run(exe, report, gui=None, service=None):
     evidence = {"passed": False}
     try:
         with tempfile.TemporaryDirectory(prefix="forgeos-production-") as d:
@@ -213,6 +213,66 @@ def run(exe, report, gui=None):
                     assert vault("credential-status").returncode==0
                     assert vault("commissioning-auth",extra=("--stored-token",)).returncode==0
                     evidence["dpapi_cross_process_verified"]=True
+                    if service:
+                        host_stop=folder/("host-stop-"+uuid.uuid4().hex+".request")
+                        host_status=folder/"service-status.json"
+                        before=rows(db,"SELECT count(*) FROM telemetry")[0][0]
+                        host=subprocess.Popen([str(service),"--config",str(config),
+                            "--foreground-stop-file",str(host_stop)],cwd=root,
+                            stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                        try:
+                            def worker_status():
+                                assert host.poll() is None, "Supervisor exited"
+                                obj=json.loads(host_status.read_text(encoding="utf-8"))
+                                return obj if obj["state"]=="worker_process_running" else None
+                            first=wait_for(worker_status,60)
+                            wait_for(lambda:rows(db,"SELECT count(*) FROM telemetry")[0][0]>before,60)
+                            evidence["supervisor_stored_token_delivery"]=True
+                            # Simulate unexpected worker death only in this disposable fixture.
+                            stop_api()
+                            api=api_thread=None
+                            def crash_backlog():
+                                ids={r[0] for r in rows(queue,"SELECT message_id FROM outbound")}
+                                return ids if len(ids)>=3 else None
+                            pending=wait_for(crash_backlog,45)
+                            subprocess.run(["taskkill.exe","/PID",str(first["worker_pid"]),"/F"],
+                                check=True,capture_output=True,timeout=15)
+                            api,api_thread=start_api()
+                            wait_for(api_ready)
+                            def restarted():
+                                obj=worker_status()
+                                return obj if obj and obj["worker_pid"]!=first["worker_pid"] else None
+                            wait_for(restarted,70)
+                            baseline=rows(db,"SELECT count(*) FROM telemetry")[0][0]
+                            wait_for(lambda:rows(db,"SELECT count(*) FROM telemetry")[0][0]>baseline,60)
+                            evidence["supervisor_worker_restart"]=True
+                            # Prove recovery of the exact pre-crash records, not merely
+                            # a new live sample arriving after the restart.
+                            def recovered_crash_ids():
+                                stored={r[0] for r in rows(db,"SELECT message_id FROM telemetry")}
+                                receipts={r[0] for r in rows(db,"SELECT message_id FROM telemetry_ingestion_receipts")}
+                                queued={r[0] for r in rows(queue,"SELECT message_id FROM outbound")}
+                                return pending<=stored and pending<=receipts and pending.isdisjoint(queued)
+                            wait_for(recovered_crash_ids,40)
+                            evidence["supervisor_crash_recovered_ids"]=len(pending)
+                            host_stop.touch(exist_ok=False)
+                            assert host.wait(timeout=90)==0
+                            assert json.loads(host_status.read_text(encoding="utf-8"))["state"]=="stopped"
+                            assert rows(queue,"SELECT count(*) FROM outbound")==[(0,)]
+                            assert pending<={r[0] for r in rows(db,"SELECT message_id FROM telemetry_ingestion_receipts")}
+                            assert rows(queue,"PRAGMA integrity_check")==[("ok",)]
+                            assert rows(queue,"SELECT count(*) FROM error_queue")==[(0,)]
+                            shutdown=json.loads((folder/"shutdown.json").read_text(encoding="utf-8"))
+                            assert shutdown["shutdown_reason"]=="external_stop"
+                            assert shutdown["shutdown_stages"]["sqlite_closed"]["completed"] is True
+                            assert shutdown["shutdown_stages"]["default_executor_shutdown"]["completed"] is True
+                            evidence["supervisor_graceful_stop"]=True
+                        finally:
+                            if host.poll() is None:
+                                host_stop.touch(exist_ok=True)
+                                try: host.wait(timeout=90)
+                                except subprocess.TimeoutExpired:
+                                    host.kill();host.wait(timeout=10)
                     assert vault("credential-store",value=secrets.token_urlsafe(32)+"\n").returncode!=0
                     assert credential.read_bytes()==blob
                     evidence["invalid_replacement_preserved"]=True
@@ -259,5 +319,6 @@ if __name__=="__main__":
     p.add_argument("--exe",type=Path,required=True)
     p.add_argument("--report",type=Path,required=True)
     p.add_argument("--gui",type=Path)
+    p.add_argument("--service",type=Path)
     args=p.parse_args()
-    run(args.exe.resolve(),args.report.resolve(),args.gui.resolve() if args.gui else None)
+    run(args.exe.resolve(),args.report.resolve(),args.gui.resolve() if args.gui else None,args.service.resolve() if args.service else None)

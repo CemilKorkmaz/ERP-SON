@@ -307,6 +307,20 @@ class StoreAndForward:
         with self.lock:
             return {row[0] for row in self.db.execute("SELECT message_id FROM outbound")}
 
+    def recover_exclusive_runtime(self) -> int:
+        """Recover abandoned leases after the caller acquires the exclusive process lock.
+
+        Only the packaged production runtime may opt in. Do not use with a shared
+        queue or a live sender: a committed but unacknowledged message is replayed
+        with its original ID, and backend receipt idempotency handles duplicates.
+        """
+        with self.lock:
+            cursor = self.db.execute(
+                "UPDATE outbound SET lease_owner=NULL,lease_until=NULL,retry_after=0 "
+                "WHERE error_blocked=0 AND (lease_owner IS NOT NULL OR retry_after>0)")
+            self.db.commit()
+            return cursor.rowcount
+
     def prepare_shutdown_drain(self) -> None:
         """Make retryable, unleased records eligible for the bounded final delivery window."""
         with self.lock:
@@ -2203,7 +2217,8 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
 
 
 def run_http_gateway(config_path: str, *, stop_requested: Callable[[], bool] | None = None,
-                     config_override=None, gateway_token=None, secure_http_context=None, configure_client=None) -> None:
+                     config_override=None, gateway_token=None, secure_http_context=None, configure_client=None,
+                     exclusive_queue_recovery: bool = False) -> None:
     import asyncio, sys
     logging.basicConfig(level=getattr(logging,str(os.getenv("GATEWAY_LOG_LEVEL","INFO")).upper(),logging.INFO),
         format="%(asctime)s %(levelname)s %(message)s",stream=sys.stdout,force=True)
@@ -2231,6 +2246,8 @@ def run_http_gateway(config_path: str, *, stop_requested: Callable[[], bool] | N
     store=StoreAndForward(config.get("sqlite_path","gateway-data/gateway.sqlite3"),
         audit_enabled=audit_enabled,
         synthetic_stage_diagnostics=synthetic_stage_diagnostics)
+    if exclusive_queue_recovery:
+        logging.info("gateway_recovered_abandoned_queue_rows count=%s",store.recover_exclusive_runtime())
     stats=GatewayMetrics()
     delivery=create_delivery(config, store, token, **({"secure_http_context":secure_http_context}
         if secure_http_context is not None else {}))

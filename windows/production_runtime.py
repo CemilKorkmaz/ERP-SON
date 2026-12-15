@@ -84,7 +84,7 @@ def run_production(path, token, stop_file, queue_lock):
         os.environ["GATEWAY_LOG_LEVEL"] = "INFO"
         run_http_gateway(str(path), config_override=runtime, gateway_token=token,
                          secure_http_context=context, configure_client=configure,
-                         stop_requested=stop_file.exists)
+                         stop_requested=stop_file.exists, exclusive_queue_recovery=True)
 
 
 

@@ -118,3 +118,24 @@ Do not copy the encrypted credential to another account, machine or installation
 For a future service, provision credentials under that service's own account;
 the interactive user's DPAPI credential is not a service-account credential.
 No service, auto-start, reboot acceptance or physical PLC/cloud test yet.
+
+
+Phase 4.3.1 -- native Windows service supervisor (deployment preview):
+The Service\ForgeOS-Gateway-Service.exe binary is a native Windows SCM host.
+It supervises the existing run-production --stored-token worker, restarts failed
+workers with bounded backoff and requests cooperative shutdown on SCM STOP or
+SHUTDOWN. A Windows job object contains the launched worker after attachment.
+service-status.json is a supervisor state file, not proof of PLC or API health;
+SCM RUNNING means the supervisor is running, not that telemetry is being delivered.
+The foreground diagnostic mode uses the identical supervisor and account-bound
+stored credential, with a fresh host-stop-<32 hex>.request in production-data.
+This phase does not supply a production installation command. Use only isolated
+test environments until dedicated service-account provisioning and restrictive
+ACLs are implemented. Never run the production supervisor as LocalSystem or
+from a directory writable by an unprivileged account. The existing interactive
+user DPAPI token cannot simply be copied to a service identity.
+CI tests the supervisor with the existing synthetic secure OPC UA/HTTPS fixture
+and a worker crash with queued measurements, plus actual SCM registration,
+automatic-start configuration, failure retry and stop under LocalService with
+an intentionally invalid profile. Successful credentialed SCM service operation,
+reboot acceptance, installer and physical PLC/cloud tests remain pending.
