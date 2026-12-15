@@ -246,14 +246,27 @@ def run(exe, report, gui=None, service=None):
                             baseline=rows(db,"SELECT count(*) FROM telemetry")[0][0]
                             wait_for(lambda:rows(db,"SELECT count(*) FROM telemetry")[0][0]>baseline,60)
                             evidence["supervisor_worker_restart"]=True
+                            # Prove recovery of the exact pre-crash records, not merely
+                            # a new live sample arriving after the restart.
+                            def recovered_crash_ids():
+                                stored={r[0] for r in rows(db,"SELECT message_id FROM telemetry")}
+                                receipts={r[0] for r in rows(db,"SELECT message_id FROM telemetry_ingestion_receipts")}
+                                queued={r[0] for r in rows(queue,"SELECT message_id FROM outbound")}
+                                return pending<=stored and pending<=receipts and pending.isdisjoint(queued)
+                            wait_for(recovered_crash_ids,40)
+                            evidence["supervisor_crash_recovered_ids"]=len(pending)
                             host_stop.touch(exist_ok=False)
                             assert host.wait(timeout=90)==0
                             assert json.loads(host_status.read_text(encoding="utf-8"))["state"]=="stopped"
                             assert rows(queue,"SELECT count(*) FROM outbound")==[(0,)]
                             assert pending<={r[0] for r in rows(db,"SELECT message_id FROM telemetry_ingestion_receipts")}
                             assert rows(queue,"PRAGMA integrity_check")==[("ok",)]
+                            assert rows(queue,"SELECT count(*) FROM error_queue")==[(0,)]
+                            shutdown=json.loads((folder/"shutdown.json").read_text(encoding="utf-8"))
+                            assert shutdown["shutdown_reason"]=="external_stop"
+                            assert shutdown["shutdown_stages"]["sqlite_closed"]["completed"] is True
+                            assert shutdown["shutdown_stages"]["default_executor_shutdown"]["completed"] is True
                             evidence["supervisor_graceful_stop"]=True
-                            evidence["supervisor_crash_recovered_ids"]=len(pending)
                         finally:
                             if host.poll() is None:
                                 host_stop.touch(exist_ok=True)
