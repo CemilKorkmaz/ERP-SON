@@ -52,7 +52,7 @@ def rows(db, query):
         return conn.execute(query).fetchall()
 
 
-def run(exe, report):
+def run(exe, report, gui=None):
     evidence = {"passed": False}
     try:
         with tempfile.TemporaryDirectory(prefix="forgeos-production-") as d:
@@ -189,6 +189,19 @@ def run(exe, report):
                 evidence["changed_profile_refused"]=True
                 assert token not in (root/"worker.log").read_text(encoding="utf-8",errors="replace")
                 evidence["no_token_in_log"]=True
+                if gui:
+                    gui_report=root/"production-ui-report.json"
+                    env={**os.environ,"FORGEOS_GUI_SMOKE_TOKEN":token}
+                    previous_count=rows(db,"SELECT count(*) FROM telemetry")[0][0]
+                    result=subprocess.run([str(gui),"--production-folder",str(root),
+                        "--production-smoke-report",str(gui_report)],cwd=root,env=env,timeout=200)
+                    ui=json.loads(gui_report.read_text(encoding="utf-8"))
+                    evidence["production_gui"]=ui
+                    assert result.returncode==0 and ui["passed"] is True
+                    assert rows(db,"SELECT count(*) FROM telemetry")[0][0]>previous_count
+                    assert rows(queue,"SELECT count(*) FROM outbound")==[(0,)]
+                    assert rows(queue,"PRAGMA integrity_check")==[("ok",)]
+                    assert json.loads(config.read_text(encoding="utf-8"))["poll_interval_seconds"]==2
                 evidence["passed"]=True
             finally:
                 if process is not None and process.poll() is None:
@@ -215,5 +228,6 @@ if __name__=="__main__":
     p=argparse.ArgumentParser()
     p.add_argument("--exe",type=Path,required=True)
     p.add_argument("--report",type=Path,required=True)
+    p.add_argument("--gui",type=Path)
     args=p.parse_args()
-    run(args.exe.resolve(),args.report.resolve())
+    run(args.exe.resolve(),args.report.resolve(),args.gui.resolve() if args.gui else None)
