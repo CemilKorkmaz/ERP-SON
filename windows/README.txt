@@ -60,3 +60,21 @@ revocation checks). The endpoint does not record heartbeats or telemetry.
 A successful auth check is point-in-time only; it is not provisioning, permanent
 authorization, production ingestion, Windows secret storage or real PLC acceptance.
 The API must be deployed with the new endpoint before a real commissioning check.
+
+
+Phase 4.2.3 -- explicit production-profile console runtime (NOT field accepted):
+.\ForgeOS-Gateway.exe run-production --config C:\path\commissioning.json --stop-file C:\path\production-data\stop-0123456789abcdef0123456789abcdef.request
+Use a new unique 32-hex-character stop filename for each session. Enter the token
+at the hidden prompt or supply it via a protected stdin pipe; never store it in JSON.
+Startup requires successful online gateway authorization and encrypted PLC tag
+preflight. While running, HTTPS outages are buffered durably in production-data.
+Authentication failures are retried without acknowledging or discarding records.
+The production queue is separate from demo data and bound to the exact identity,
+endpoint, mapping and trust files; only polling interval may change in-place.
+Certificate renewal or routing changes require an explicit reviewed migration;
+never delete the binding marker or database to bypass the safeguard.
+To stop, create the selected stop request file from a separate terminal, then wait
+for the worker to exit and inspect production-data\shutdown.json.
+This command is an opt-in prototype. The GUI remains simulation-only. Persistent
+Windows token storage, service operation, offline cold start, disk quota handling,
+real PLC commissioning and live cloud acceptance are not implemented/verified here.

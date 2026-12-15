@@ -103,8 +103,7 @@ def validate(path):
     return config
 
 
-async def probe_opcua(config):
-    client = Client(url=config["endpoint"], timeout=5)
+async def configure_secure_client(client, config):
     client.application_uri = config["application_uri"]
     pin = certificate(config["server_certificate"]).fingerprint(hashes.SHA256())
 
@@ -121,6 +120,11 @@ async def probe_opcua(config):
                               config["client_certificate"], config["client_private_key"],
                               server_certificate=config["server_certificate"],
                               mode=ua.MessageSecurityMode.SignAndEncrypt)
+
+
+async def probe_opcua(config):
+    client = Client(url=config["endpoint"], timeout=5)
+    await configure_secure_client(client, config)
     count = 0
     connected = False
     try:
@@ -166,7 +170,10 @@ def preflight(path):
 
 def verify_gateway(path, token):
     """Verify the configured principal via HTTPS, without a heartbeat or ingestion."""
-    config = validate(path)
+    return verify_gateway_config(validate(path), token)
+
+
+def verify_gateway_config(config, token):
     if (not isinstance(token, str) or not 1 <= len(token) <= 1024
             or not token.isascii() or any(not 33 <= ord(c) <= 126 for c in token)):
         raise ValueError("Invalid gateway credential")

@@ -1435,7 +1435,7 @@ class HttpDelivery:
                  max_concurrency:int=2,identity:dict[str,str]|None=None,connect_timeout:float=5,
                  read_timeout:float|None=None,write_timeout:float|None=None,pool_timeout:float=5,
                  max_connections:int|None=None,keepalive_connections:int|None=None,run_id:str|None=None,
-                 live_sender_workers:int=1):
+                 live_sender_workers:int=1, *, secure_http_context=None):
         self.store,self.api_url,self.token=store,api_url.rstrip("/"),token
         self.batch_size=max(1,min(500,batch_size)); self.max_concurrency=max(2,min(8,max_concurrency))
         # Keep one live-batch slot beyond the actual live sender count. This lets a sender
@@ -1453,8 +1453,11 @@ class HttpDelivery:
         pool_size=max(self.max_concurrency+1,int(max_connections or self.max_concurrency+2))
         keepalive=max(1,min(pool_size,int(keepalive_connections or pool_size)))
         limits=httpx.Limits(max_connections=pool_size,max_keepalive_connections=keepalive)
+        self.secure_http = secure_http_context is not None
+        secure_options = ({"verify": secure_http_context, "trust_env": False, "follow_redirects": False}
+                          if self.secure_http else {})
         self.client=httpx.Client(timeout=httpx.Timeout(connect=connect_timeout,read=read_timeout or timeout,
-            write=write_timeout or timeout,pool=pool_timeout),limits=limits)
+            write=write_timeout or timeout,pool=pool_timeout),limits=limits,**secure_options)
         self.lease_seconds=max(45.0,connect_timeout+(read_timeout or timeout)+(write_timeout or timeout)+pool_timeout+10)
         self.metrics=GatewayMetrics()
         # Live HTTP requests may finish out of order; the bounded settlement window keeps
@@ -1796,7 +1799,7 @@ class HttpDelivery:
             if failure_type=="http_status":
                 status=int(completion.get("response_status") or 0)
                 self.metrics.increment("http_error")
-                permanent=status in (400,401,403,404,413,422)
+                permanent=status in (400,401,403,404,413,422) and not (self.secure_http and status in (401,403))
                 for message_id,_payload in batch:
                     self.store.failed(message_id,category,permanent=permanent,worker_id=owner)
                 self.metrics.increment("rejected" if permanent else "retry",len(batch))
@@ -1811,7 +1814,7 @@ class HttpDelivery:
         response_status=int(completion["response_status"])
         if response_status>=400:
             self.metrics.increment("http_error")
-            permanent=response_status in (400,401,403,404,413,422)
+            permanent=response_status in (400,401,403,404,413,422) and not (self.secure_http and response_status in (401,403))
             category=f"http_{response_status}"
             for message_id,_payload in batch:
                 self.store.failed(message_id,category,permanent=permanent,worker_id=owner)
@@ -2066,7 +2069,7 @@ class HttpDelivery:
         self.client.close()
 
 
-def create_delivery(config: dict[str, Any], store: StoreAndForward, token: str | None = None) -> DeliveryTransport:
+def create_delivery(config: dict[str, Any], store: StoreAndForward, token: str | None = None, *, secure_http_context=None) -> DeliveryTransport:
     """Select exactly one explicitly configured transport; HTTP remains the safe default."""
     transport = config.get("transport", "http")
     if transport == "mqtt":
@@ -2086,11 +2089,12 @@ def create_delivery(config: dict[str, Any], store: StoreAndForward, token: str |
         max_connections=int(config.get("http_max_connections",int(config.get("max_concurrency",2))+2)),
         keepalive_connections=int(config.get("http_max_keepalive_connections",int(config.get("max_concurrency",2))+2)),
         run_id=config.get("benchmark_run_id"),
-        live_sender_workers=int(config.get("live_sender_workers",1)))
+        live_sender_workers=int(config.get("live_sender_workers",1)),
+        **({"secure_http_context":secure_http_context} if secure_http_context is not None else {}))
 
 async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
                      metrics: GatewayMetrics | None = None,
-                     stop_event=None) -> None:
+                     stop_event=None, *, configure_client=None) -> None:
     """Poll OPC UA until quiesced, then close the client with an explicit finite timeout."""
     import asyncio
     from asyncua import Client
@@ -2116,6 +2120,8 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
         client = Client(url=endpoint, timeout=float(config.get("timeout_seconds", 5)))
         connected = False
         try:
+            if configure_client is not None:
+                await configure_client(client)
             await client.connect()
             connected = True
             reconnect_attempt = 0
@@ -2196,15 +2202,21 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
             if metrics: metrics.opcua_connected = False
 
 
-def run_http_gateway(config_path: str, *, stop_requested: Callable[[], bool] | None = None) -> None:
+def run_http_gateway(config_path: str, *, stop_requested: Callable[[], bool] | None = None,
+                     config_override=None, gateway_token=None, secure_http_context=None, configure_client=None) -> None:
     import asyncio, sys
     logging.basicConfig(level=getattr(logging,str(os.getenv("GATEWAY_LOG_LEVEL","INFO")).upper(),logging.INFO),
         format="%(asctime)s %(levelname)s %(message)s",stream=sys.stdout,force=True)
-    config=json.loads(Path(config_path).read_text(encoding="utf-8"));transport=config.get("transport","http")
+    config=(json.loads(Path(config_path).read_text(encoding="utf-8")) if config_override is None else config_override)
+    transport=config.get("transport","http")
+    if secure_http_context is not None or configure_client is not None:
+        if (transport != "http" or secure_http_context is None or configure_client is None
+                or not gateway_token or not config["backend_url"].startswith("https://")):
+            raise ValueError("Secure runtime requires HTTPS, secured OPC UA and explicit credentials")
     if transport not in {"http", "mqtt"}:
         raise ValueError("transport must be either 'http' or 'mqtt'")
     progress=ShutdownProgress(config.get("shutdown_status_path"))
-    token=os.getenv("GATEWAY_TOKEN")
+    token=gateway_token if gateway_token is not None else os.getenv("GATEWAY_TOKEN")
     if transport == "http" and not token:
         if os.getenv("APP_ENV","local").lower() not in {"local","demo","test"}:
             raise RuntimeError("GATEWAY_TOKEN is required outside local/demo/test mode")
@@ -2220,7 +2232,8 @@ def run_http_gateway(config_path: str, *, stop_requested: Callable[[], bool] | N
         audit_enabled=audit_enabled,
         synthetic_stage_diagnostics=synthetic_stage_diagnostics)
     stats=GatewayMetrics()
-    delivery=create_delivery(config, store, token)
+    delivery=create_delivery(config, store, token, **({"secure_http_context":secure_http_context}
+        if secure_http_context is not None else {}))
     logging.info("gateway_start transport=%s tenant=%s factory=%s gateway=%s poll_interval_s=%s batch_size=%s concurrency=%s queue=%s",
         transport,config.get("tenant_id","n/a"),config.get("factory_id","n/a"),config.get("gateway_id","n/a"),
         config.get("poll_interval_seconds",2),config.get("batch_size",100),getattr(delivery,"max_concurrency",1),store.metrics())
@@ -2382,7 +2395,8 @@ def run_http_gateway(config_path: str, *, stop_requested: Callable[[], bool] | N
                 mqtt_sender_lifecycle, interval=float(config.get("flush_interval_seconds",.25)),
                 drain_complete=mqtt_drain_complete, on_fatal=mqtt_sender_fatal)
         drain_deadline={"at":float("inf")}
-        collector=asyncio.create_task(poll_opcua(config,store,stats,stop_event),name="opcua-collector")
+        collector=asyncio.create_task(poll_opcua(config,store,stats,stop_event,**({"configure_client":configure_client}
+            if configure_client is not None else {})),name="opcua-collector")
         if transport=="mqtt":
             sender_tasks.append(asyncio.create_task(mqtt_sender(),name="mqtt-sender"))
         else:

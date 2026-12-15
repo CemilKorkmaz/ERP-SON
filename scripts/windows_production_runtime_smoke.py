@@ -1,0 +1,219 @@
+"""Packaged secure runtime: encrypted source, actual scoped HTTPS API, offline recovery."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import sqlite3
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+
+import httpx
+import uvicorn
+from asyncua import Server, ua
+from windows_commissioning_smoke import make_certificate
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+
+def port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def wait_for(fn, seconds=45):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            result = fn()
+            if result:
+                return result
+        except (sqlite3.Error, OSError, httpx.HTTPError):
+            pass
+        time.sleep(.25)
+    raise RuntimeError("Evidence deadline exceeded")
+
+
+def rows(db, query):
+    with closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True, timeout=3)) as conn:
+        return conn.execute(query).fetchall()
+
+
+def run(exe, report):
+    evidence = {"passed": False}
+    try:
+        with tempfile.TemporaryDirectory(prefix="forgeos-production-") as d:
+            root = Path(d).resolve()
+            db = root/"api.sqlite3"
+            os.environ.update(DATABASE_URL="sqlite:///"+db.as_posix(), APP_ENV="local")
+            from backend.app import main
+            from backend.app.database import Base, engine, SessionLocal
+            from backend.app.models import Tenant, Factory, Gateway, Machine
+            assert engine.url.get_backend_name()=="sqlite" and Path(engine.url.database).resolve()==db
+            Base.metadata.create_all(engine)
+            main.APP_ENV = "production"
+            token = secrets.token_urlsafe(32)
+            with SessionLocal() as session:
+                session.add(Tenant(id="tenant-a",name="A",slug="tenant-a")); session.commit()
+                session.add(Factory(id="factory-a",tenant_id="tenant-a",name="A")); session.commit()
+                session.add(Gateway(id="gateway-a",tenant_id="tenant-a",factory_id="factory-a",
+                                    name="A",credential_hash=hashlib.sha256(token.encode()).hexdigest())); session.commit()
+                session.add(Machine(id="furnace-a",tenant_id="tenant-a",factory_id="factory-a",
+                                    gateway_id="gateway-a",name="Furnace",machine_type="melting")); session.commit()
+            plc_cert, plc_key = make_certificate(root,"plc","urn:freeopcua:python:server")
+            client_cert, client_key = make_certificate(root,"client","urn:forgeos:client")
+            https_cert, https_key = make_certificate(root,"https","urn:forgeos:https")
+            plc_port, api_port = port(), port()
+            assert plc_port != api_port
+            ready, quit_plc = threading.Event(), threading.Event()
+            plc_error = []
+            async def source():
+                server = Server()
+                await server.init()
+                server.set_endpoint(f"opc.tcp://127.0.0.1:{plc_port}/secure/")
+                await server.load_certificate(str(plc_cert))
+                await server.load_private_key(str(plc_key))
+                server.set_security_policy([ua.SecurityPolicyType.Basic256Sha256_SignAndEncrypt])
+                ns = await server.register_namespace("urn:forgeos:fixture")
+                node = await server.nodes.objects.add_variable(ua.NodeId("temperature",ns),"temperature",700.0)
+                async with server:
+                    ready.set()
+                    while not quit_plc.is_set():
+                        await asyncio.sleep(.1)
+                    assert await node.read_value()==700.0
+            def plc():
+                try:
+                    asyncio.run(source())
+                except Exception as exc:
+                    plc_error.append(type(exc).__name__)
+                    ready.set()
+            plc_thread = threading.Thread(target=plc,daemon=True)
+            plc_thread.start()
+            api = api_thread = process = None
+            folder = root/"production-data"
+            queue = folder/"gateway.sqlite3"
+            profile = {"tenant_id":"tenant-a","factory_id":"factory-a","gateway_id":"gateway-a",
+                "endpoint":f"opc.tcp://127.0.0.1:{plc_port}/secure/",
+                "backend_url":f"https://127.0.0.1:{api_port}",
+                "application_uri":"urn:forgeos:client","client_certificate":str(client_cert),
+                "client_private_key":str(client_key),"server_certificate":str(plc_cert),
+                "https_ca_file":str(https_cert),"poll_interval_seconds":1,
+                "machines":[{"machine_id":"furnace-a","tags":[{"name":"temperature_actual","node_id":"ns=2;s=temperature"}]}]}
+            config = root/"commissioning.json"
+            config.write_text(json.dumps(profile),encoding="utf-8")
+            stop = folder/("stop-"+uuid.uuid4().hex+".request")
+            ctx = ssl.create_default_context(cafile=str(https_cert))
+            def start_api():
+                instance = uvicorn.Server(uvicorn.Config(main.app,host="127.0.0.1",port=api_port,
+                    ssl_certfile=str(https_cert),ssl_keyfile=str(https_key),lifespan="off",
+                    access_log=False,log_level="warning"))
+                thread = threading.Thread(target=instance.run,daemon=True)
+                thread.start()
+                return instance, thread
+            def stop_api():
+                api.should_exit = True
+                api_thread.join(timeout=15)
+                assert not api_thread.is_alive()
+            def api_ready():
+                with httpx.Client(verify=ctx,trust_env=False,timeout=2) as client:
+                    return client.get(profile["backend_url"]+"/ready").status_code==200
+            def cmd(path, marker, credential):
+                return subprocess.run([str(exe),"run-production","--config",str(path),"--stop-file",str(marker)],
+                    input=credential+"\n",text=True,capture_output=True,cwd=root,timeout=85)
+            try:
+                assert ready.wait(30) and not plc_error
+                api,api_thread=start_api()
+                wait_for(api_ready)
+                bad=cmd(config,stop,secrets.token_urlsafe(32))
+                assert bad.returncode!=0 and not queue.exists()
+                evidence["wrong_token_no_queue"]=True
+                with (root/"worker.log").open("w",encoding="utf-8") as log:
+                    process=subprocess.Popen([str(exe),"run-production","--config",str(config),"--stop-file",str(stop)],
+                        stdin=subprocess.PIPE,stdout=log,stderr=subprocess.STDOUT,text=True,cwd=root)
+                    process.stdin.write(token+"\n"); process.stdin.close()
+                    def delivered():
+                        assert process.poll() is None, "Worker exited"
+                        return rows(db,"SELECT message_id FROM telemetry")
+                    wait_for(delivered,60)
+                    evidence["initial_delivery"]=True
+                    stop_api()
+                    api=api_thread=None
+                    def queued():
+                        assert process.poll() is None, "Worker exited during outage"
+                        ids={r[0] for r in rows(queue,"SELECT message_id FROM outbound")}
+                        return ids if len(ids)>=3 else None
+                    offline_ids=wait_for(queued)
+                    evidence["offline_ids"]=len(offline_ids)
+                    assert offline_ids.isdisjoint({r[0] for r in rows(db,"SELECT message_id FROM telemetry")})
+                    api,api_thread=start_api()
+                    wait_for(api_ready)
+                    def recovered():
+                        stored={r[0] for r in rows(db,"SELECT message_id FROM telemetry")}
+                        receipts={r[0] for r in rows(db,"SELECT message_id FROM telemetry_ingestion_receipts")}
+                        return offline_ids<=stored and offline_ids<=receipts
+                    wait_for(recovered,90)
+                    stop.touch(exist_ok=False)
+                    assert process.wait(timeout=90)==0
+                evidence["offline_receipts"]=len(offline_ids)
+                evidence["queue_integrity"]=rows(queue,"PRAGMA integrity_check")[0][0]
+                assert evidence["queue_integrity"]=="ok"
+                assert rows(queue,"SELECT count(*) FROM outbound")==[(0,)]
+                assert rows(queue,"SELECT count(*) FROM error_queue")==[(0,)]
+                assert rows(db,"SELECT DISTINCT source FROM telemetry")==[("opcua",)]
+                status=json.loads((folder/"shutdown.json").read_text(encoding="utf-8"))
+                assert status["shutdown_reason"]=="external_stop"
+                assert status["shutdown_stages"]["sqlite_closed"]["completed"]
+                assert status["shutdown_stages"]["default_executor_shutdown"]["completed"]
+                evidence["graceful_shutdown"]=True
+                evidence["final_pending"]=0
+                changed=root/"changed.json"
+                changed.write_text(json.dumps({**profile,"machines":[{"machine_id":"furnace-a","tags":[
+                    {"name":"temperature_actual","node_id":"ns=2;s=temperature"},
+                    {"name":"temperature_target","node_id":"ns=2;s=temperature"}]}]}),encoding="utf-8")
+                result=cmd(changed,folder/("stop-"+uuid.uuid4().hex+".request"),token)
+                assert result.returncode!=0
+                assert json.loads(result.stdout.strip().splitlines()[-1]) == {"status":"error","category":"ValueError"}
+                evidence["changed_profile_refused"]=True
+                assert token not in (root/"worker.log").read_text(encoding="utf-8",errors="replace")
+                evidence["no_token_in_log"]=True
+                evidence["passed"]=True
+            finally:
+                if process is not None and process.poll() is None:
+                    stop.touch(exist_ok=True)
+                    try: process.wait(timeout=45)
+                    except subprocess.TimeoutExpired:
+                        process.kill(); process.wait(timeout=10)
+                if api is not None:
+                    stop_api()
+                quit_plc.set(); plc_thread.join(timeout=15)
+                engine.dispose()
+                if plc_error or plc_thread.is_alive():
+                    evidence["passed"]=False
+                    raise RuntimeError("OPC UA fixture cleanup failed")
+                if not evidence["passed"] and (root/"worker.log").exists():
+                    # The worker log contains no token; keep bounded evidence, redact defensively.
+                    print((root/"worker.log").read_text(encoding="utf-8",errors="replace")[-5000:].replace(token,"[redacted]"))
+    finally:
+        report.write_text(json.dumps(evidence),encoding="utf-8")
+        print(json.dumps(evidence))
+
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser()
+    p.add_argument("--exe",type=Path,required=True)
+    p.add_argument("--report",type=Path,required=True)
+    args=p.parse_args()
+    run(args.exe.resolve(),args.report.resolve())
