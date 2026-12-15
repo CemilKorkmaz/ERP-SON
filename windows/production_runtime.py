@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import ssl
+import tempfile
 
 import certifi
 
@@ -81,3 +82,36 @@ def run_production(path, token, stop_file, queue_lock):
         run_http_gateway(str(path), config_override=runtime, gateway_token=token,
                          secure_http_context=context, configure_client=configure,
                          stop_requested=stop_file.exists)
+
+
+
+def save_profile(path, raw, queue_lock):
+    """Validate the proposed profile and atomically save under the runtime queue lock."""
+    if path.is_symlink() or path.name != "commissioning.json":
+        raise ValueError("Use commissioning.json in a dedicated profile directory")
+    folder = path.parent / "production-data"
+    if folder.is_symlink():
+        raise ValueError("Invalid production folder")
+    folder.mkdir(parents=True, exist_ok=True)
+    if folder.resolve().parent != path.parent.resolve():
+        raise ValueError("Invalid production folder")
+    with queue_lock(folder):
+        temp = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                             prefix=".profile-", suffix=".json", delete=False) as stream:
+                temp = Path(stream.name)
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            config = validate(temp)
+            marker = folder / "profile-binding.json"
+            if marker.is_symlink() or marker.exists():
+                bind_queue(folder, fingerprint(config))
+            elif any((folder / name).exists() for name in ("gateway.sqlite3", "gateway.sqlite3-wal",
+                                                           "gateway.sqlite3-shm", "shutdown.json")):
+                raise ValueError("Unbound production data")
+            os.replace(temp, path)
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
