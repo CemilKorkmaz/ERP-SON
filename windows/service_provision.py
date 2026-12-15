@@ -105,7 +105,7 @@ def provision_server(service,nonce,worker,config,stopping):
                             input=token+"\n",encoding="ascii",stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                             timeout=30,cwd=config.parent,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
                         return 0 if result.returncode==0 else 1
-                elif ctypes.get_last_error() not in (232,):
+                elif ctypes.get_last_error() not in (232,233,536):
                     raise OSError("Credential pipe read failed")
             time.sleep(.1)
         return 1
@@ -148,7 +148,7 @@ def provision_client(name,token):
             if status.state==4 and status.pid:
                 # SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION: the server
                 # must not impersonate the administrator who is provisioning.
-                handle=k.CreateFileW(address,0x40000000,0,None,3,0x00110000,None)
+                handle=k.CreateFileW(address,0x40000080,0,None,3,0x00110000,None)
                 if handle and handle!=INVALID:
                     try:
                         pid=DWORD()
