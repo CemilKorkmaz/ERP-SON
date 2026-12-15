@@ -139,3 +139,30 @@ and a worker crash with queued measurements, plus actual SCM registration,
 automatic-start configuration, failure retry and stop under LocalService with
 an intentionally invalid profile. Successful credentialed SCM service operation,
 reboot acceptance, installer and physical PLC/cloud tests remain pending.
+
+
+Phase 4.3.2 -- service identity credential provisioning (pre-installer):
+For an already registered, stopped ForgeOS service with a protected binary
+directory, protected profile/certificate files, and service-SID-scoped writable
+production-data, an elevated administrator may use:
+  ForgeOS-Gateway-Service.exe --provision-token --service-name ForgeOSGateway
+The SCM launches a one-shot provisioning session, not the collector. Enter the
+Gateway token in the hidden console prompt. The token is sent over an exclusive
+local named pipe allowing administrators and SYSTEM only; the client verifies the
+pipe server PID against SCM. Remote pipe clients are refused. The service child
+validates the token via HTTPS and encrypts it with current-user DPAPI under the
+actual service account. No token on the command line, environment, or profile.
+After provisioning stops, the administrator can start the registered service.
+Use a fresh dedicated LocalService installation with its unique service SID
+enabled and ACLs granting that SID read/execute on binaries/profile and modify
+on production-data; SYSTEM and Administrators retain control. LocalService is
+a shared OS account, so DPAPI alone does not isolate it from other LocalService
+processes; the service SID ACL is necessary. A privileged administrator remains
+trusted. Do not grant general Users access to production-data or private keys.
+Do not use the interactive user's profile directory or credential blob as the
+service installation. Stop the service before rotating its token; a rejected
+token leaves the previous encrypted credential unchanged.
+CI tests actual SCM credential provisioning and two start/stop sessions with
+disposable encrypted OPC UA and HTTPS API. A production installer that applies
+and verifies the ACLs and service registration, physical reboot acceptance,
+service monitoring UI, and live factory/cloud tests remain separate work.
