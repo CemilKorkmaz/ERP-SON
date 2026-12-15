@@ -12,7 +12,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
-VERSION = "0.1.0-phase4.1.1"
+VERSION = "0.1.0-phase4.1.3"
 DEMO = {
   "tenant_id": "demo-tenant",
   "factory_id": "demo-factory",
@@ -173,13 +173,16 @@ def validate(path: Path) -> dict:
     allowed = set(DEMO) | {"endpoint","backend_url","sqlite_path","shutdown_status_path"}
     if set(config) != allowed:
         raise ValueError("Only generated demo configuration is supported")
+    interval = config["poll_interval_seconds"]
+    if type(interval) is not int or not 1 <= interval <= 60:
+        raise ValueError("Polling interval must be an integer from 1 to 60 seconds")
     for key in DEMO:
-        if config[key] != DEMO[key]:
+        if key != "poll_interval_seconds" and config[key] != DEMO[key]:
             raise ValueError("Prototype requires the generated simulation profile")
     for key,scheme,expected_path in (("endpoint","opc.tcp","/freeopcua/server/"),("backend_url","http","")):
         address=urlsplit(config[key])
         if (address.scheme!=scheme or address.hostname!="127.0.0.1" or
-            address.port is None or address.username is not None or address.password is not None or
+            not address.port or address.username is not None or address.password is not None or
             address.path!=expected_path or address.query or address.fragment):
             raise ValueError("Prototype is loopback-only")
     for key,filename in (("sqlite_path","gateway.sqlite3"),("shutdown_status_path","shutdown.json")):
@@ -203,6 +206,41 @@ def queue_lock(folder: Path):
         finally:
             handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+def update_demo(path: Path, opcua_port: int, api_port: int, interval: int) -> None:
+    if not all(1 <= p <= 65535 for p in (opcua_port, api_port)):
+        raise ValueError("Invalid port")
+    if type(interval) is not int or not 1 <= interval <= 60:
+        raise ValueError("Invalid polling interval")
+    with queue_lock(path.parent):
+        config = validate(path)
+        endpoint = f"opc.tcp://127.0.0.1:{opcua_port}/freeopcua/server/"
+        backend = f"http://127.0.0.1:{api_port}"
+        if endpoint != config["endpoint"] or backend != config["backend_url"]:
+            # Never reroute persisted measurements to a different endpoint.
+            db = Path(config["sqlite_path"])
+            if db.exists():
+                with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
+                    for table in ("outbound", "error_queue"):
+                        if conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                            raise ValueError("Endpoint changes require an empty queue and error queue")
+        config.update(endpoint=endpoint, backend_url=backend, poll_interval_seconds=interval)
+        # Write on the same volume, flush, validate, then atomically replace.
+        temp = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                             prefix=".config-", suffix=".json", delete=False) as stream:
+                temp = Path(stream.name)
+                json.dump(config, stream, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+            validate(temp)
+            os.replace(temp, path)
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
+    output({"status":"updated","poll_interval_seconds":interval})
+
 
 def self_test():
     from gateway.core import StoreAndForward
@@ -231,6 +269,9 @@ def main():
     init=commands.add_parser("init-demo");init.add_argument("--config",required=True,type=Path)
     init.add_argument("--opcua-port",type=int,default=4840);init.add_argument("--api-port",type=int,default=8000)
     check=commands.add_parser("check-config");check.add_argument("--config",required=True,type=Path)
+    edit=commands.add_parser("update-demo");edit.add_argument("--config",required=True,type=Path)
+    edit.add_argument("--opcua-port",required=True,type=int);edit.add_argument("--api-port",required=True,type=int)
+    edit.add_argument("--poll-interval",required=True,type=int)
     run=commands.add_parser("run");run.add_argument("--config",required=True,type=Path)
     run.add_argument("--stop-file",type=Path,help="Optional unique stop request file in the config directory")
     args=parser.parse_args()
@@ -240,8 +281,10 @@ def main():
         path=args.config.resolve()
         if args.command=="init-demo":
             init_demo(path,args.opcua_port,args.api_port);return 0
-        validate(path)
+        if args.command=="update-demo":
+            update_demo(path,args.opcua_port,args.api_port,args.poll_interval);return 0
         if args.command=="check-config":
+            validate(path)
             output({"status":"valid","mode":"simulation","transport":"http"});return 0
         stop=args.stop_file.resolve() if args.stop_file else None
         if stop and (stop.parent!=path.parent or not re.fullmatch(r"stop(?:-[0-9a-f]{32})?\.request", stop.name) or stop.exists()):
@@ -255,6 +298,7 @@ def main():
         os.environ["NO_PROXY"]="127.0.0.1,localhost"
         from gateway.core import run_http_gateway
         with queue_lock(path.parent):
+            validate(path)
             run_http_gateway(str(path),stop_requested=stop.exists if stop else None)
         return 0
     except Exception as exc:
