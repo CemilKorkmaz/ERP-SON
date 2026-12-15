@@ -55,6 +55,11 @@ def run_production(path, token, stop_file, queue_lock):
             if (folder / name).is_symlink():
                 raise ValueError("Invalid production data path")
         binding = fingerprint(config)
+        marker = folder / "profile-binding.json"
+        if marker.is_symlink() or marker.exists():
+            bind_queue(folder, binding)
+        elif any((folder / name).exists() for name in ("gateway.sqlite3", "gateway.sqlite3-wal", "gateway.sqlite3-shm", "shutdown.json")):
+            raise ValueError("Unbound production data")
         # Authentication and real tag reads are mandatory before first collection.
         verify_gateway_config(config, token)
         asyncio.run(asyncio.wait_for(probe_opcua(config), timeout=60))
@@ -72,6 +77,7 @@ def run_production(path, token, stop_file, queue_lock):
         runtime = {**config, "source": "opcua", "transport": "http",
                    "sqlite_path": str(folder / "gateway.sqlite3"),
                    "shutdown_status_path": str(folder / "shutdown.json")}
+        os.environ["GATEWAY_LOG_LEVEL"] = "INFO"
         run_http_gateway(str(path), config_override=runtime, gateway_token=token,
                          secure_http_context=context, configure_client=configure,
                          stop_requested=stop_file.exists)
