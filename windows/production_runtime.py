@@ -42,7 +42,6 @@ def bind_queue(folder, binding):
 
 def run_production(path, token, stop_file, queue_lock):
     from gateway.core import run_http_gateway
-    config = validate(path)
     folder = path.parent / "production-data"
     if folder.is_symlink():
         raise ValueError("Production folder must not be a symlink")
@@ -52,6 +51,7 @@ def run_production(path, token, stop_file, queue_lock):
     if stop_file.parent != folder or stop_file.exists() or stop_file.is_symlink():
         raise ValueError("Use a fresh stop marker in production-data")
     with queue_lock(folder):
+        config = validate(path)
         for name in ("gateway.sqlite3", "gateway.sqlite3-wal", "gateway.sqlite3-shm", "shutdown.json"):
             if (folder / name).is_symlink():
                 raise ValueError("Invalid production data path")
