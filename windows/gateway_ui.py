@@ -98,6 +98,7 @@ class App:
     def __init__(self, root, worker, config):
         self.root, self.worker, self.config = root, worker, config
         self.port = api_port(config)
+        self.profile_generation = 0
         self.process = None
         self.stop_file = None
         self.started_at = 0
@@ -128,6 +129,8 @@ class App:
         self.start_btn.pack(side="left")
         self.stop_btn = ttk.Button(controls, text="Durdur", command=self.stop, state="disabled")
         self.stop_btn.pack(side="left", padx=8)
+        self.settings_btn = ttk.Button(controls, text="Ayarlar", command=self.open_settings)
+        self.settings_btn.pack(side="left")
         self.state = tk.StringVar(value="Durduruldu")
         ttk.Label(controls, textvariable=self.state).pack(side="left", padx=8)
         self.indicators = {}
@@ -167,12 +170,15 @@ class App:
 
     def poll_api(self):
         while not self.exit_event.is_set():
+            with self.guard:
+                port, generation = self.port, self.profile_generation
             try:
-                rows = snapshots(self.port)
+                rows = snapshots(port)
             except (OSError, ValueError, http.client.HTTPException, TypeError, KeyError):
                 rows = None
             with self.guard:
-                self.api, self.api_at = rows, time.monotonic()
+                if generation == self.profile_generation:
+                    self.api, self.api_at = rows, time.monotonic()
             self.exit_event.wait(2)
 
     def read_worker(self, process):
@@ -184,6 +190,70 @@ class App:
                     if metrics is not None:
                         self.metrics, self.metrics_at = metrics, time.monotonic()
                     self.lines.append(line[:3000])
+
+    def save_settings(self, opcua, api, interval):
+        if self.process is not None or self.closing:
+            raise RuntimeError("Gateway çalışırken ayarlar değiştirilemez.")
+        # CLI validates all fields and holds the same lock used by the worker.
+        command(self.worker, "update-demo", "--config", self.config,
+                "--opcua-port", opcua, "--api-port", api, "--poll-interval", interval)
+        new_port = api_port(self.config)
+        with self.guard:
+            self.port = new_port
+            self.profile_generation += 1
+            self.api, self.api_at = None, 0
+            self.metrics, self.metrics_at = None, 0
+        self.append("Simülasyon ayarları kaydedildi.")
+ 
+    def open_settings(self):
+        if self.process is not None or self.closing:
+            return
+        config = json.loads(self.config.read_text(encoding="utf-8"))
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Gateway yapılandırması — yerel simülasyon")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        frame = ttk.Frame(dialog, padding=16)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Yalnızca 127.0.0.1 · Gerçek PLC ve bulut kapalı").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        values = [
+            ("OPC UA portu", urlsplit(config["endpoint"]).port),
+            ("Yerel API portu", urlsplit(config["backend_url"]).port),
+            ("Veri okuma aralığı (1–60 sn)", config["poll_interval_seconds"]),
+        ]
+        self.settings_vars = []
+        for i, (label, value) in enumerate(values, 1):
+            var = tk.StringVar(value=str(value))
+            self.settings_vars.append(var)
+            ttk.Label(frame, text=label).grid(row=i, column=0, sticky="w", pady=4)
+            ttk.Entry(frame, textvariable=var, width=20).grid(row=i, column=1, sticky="ew")
+        ttk.Label(frame, text="Simülasyon makine ve tag eşleştirmeleri (salt okunur)").grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(12, 4))
+        tags = ttk.Treeview(frame, columns=("node",), show="tree headings", height=9)
+        tags.heading("#0", text="Makine / Tag")
+        tags.heading("node", text="OPC UA NodeId")
+        tags.column("#0", width=180)
+        tags.column("node", width=340)
+        for machine in config["machines"]:
+            parent = tags.insert("", "end", text=MACHINES.get(machine["machine_id"], machine["machine_id"]))
+            for tag in machine["tags"]:
+                tags.insert(parent, "end", text=tag["name"], values=(tag["node_id"],))
+        tags.grid(row=5, column=0, columnspan=2, sticky="nsew")
+        status = tk.StringVar(value="")
+        self.settings_status = status
+        ttk.Label(frame, textvariable=status, wraplength=480).grid(row=6, column=0, columnspan=2, sticky="w")
+        def save():
+            try:
+                self.save_settings(*(int(v.get()) for v in self.settings_vars))
+            except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired):
+                status.set("Kaydedilemedi: port 1–65535, aralık 1–60 sn olmalı. Gateway durmalı; adres değişiminde kuyruk boş olmalı.")
+                return
+            dialog.destroy()
+        self.settings_save_btn = ttk.Button(frame, text="Kaydet", command=save)
+        self.settings_save_btn.grid(row=7, column=0, sticky="w", pady=(10, 0))
+        ttk.Button(frame, text="Vazgeç", command=dialog.destroy).grid(row=7, column=1, sticky="e")
+        self.settings_dialog = dialog
 
     def start(self):
         if self.process is not None or self.closing:
@@ -207,6 +277,7 @@ class App:
         self.reader = threading.Thread(target=self.read_worker, args=(self.process,), daemon=True)
         self.reader.start()
         self.start_btn.config(state="disabled")
+        self.settings_btn.config(state="disabled")
         self.stop_btn.config(state="normal")
         self.state.set("Gateway çalışıyor — ölçüm bekleniyor")
         self.append("Gateway işlemi başlatıldı.")
@@ -256,6 +327,7 @@ class App:
         self.stop_btn.config(state="disabled")
         if not self.closing:
             self.start_btn.config(state="normal")
+            self.settings_btn.config(state="normal")
 
     def tick(self):
         self.check_exit()
@@ -299,6 +371,7 @@ class App:
     def close(self):
         self.closing = True
         self.start_btn.config(state="disabled")
+        self.settings_btn.config(state="disabled")
         self.stop()
 
 
@@ -307,6 +380,23 @@ def smoke(app, report):
     deadline = time.monotonic() + 100
     evidence = {"passed": False, "frozen": bool(getattr(sys, "frozen", False))}
     phase = "run"
+    # Drive actual settings widgets, prove invalid input is non-destructive.
+    before = app.config.read_bytes()
+    app.settings_btn.invoke()
+    app.settings_vars[2].set("0")
+    app.settings_save_btn.invoke()
+    if app.config.read_bytes() != before or not app.settings_status.get():
+        report.write_text(json.dumps({"passed":False,"error":"invalid_settings_not_rejected"}), encoding="utf-8")
+        app.close()
+        return
+    app.settings_vars[2].set("1")
+    app.settings_save_btn.invoke()
+    if (app.settings_dialog.winfo_exists() or
+            json.loads(app.config.read_text(encoding="utf-8"))["poll_interval_seconds"] != 1):
+        report.write_text(json.dumps({"passed":False,"error":"settings_not_saved"}), encoding="utf-8")
+        app.close()
+        return
+    evidence.update(settings_invalid_rejected=True, settings_persisted=True, poll_interval_seconds=1)
     app.start_btn.invoke()
 
     def advance():
@@ -321,9 +411,12 @@ def smoke(app, report):
                     and app.indicators["ack"].get().isdigit()
                     and int(app.indicators["ack"].get()) > 0
                     and all(row[0] != "—" for row in rows)
-                    and str(app.start_btn["state"]) == "disabled"):
+                    and str(app.start_btn["state"]) == "disabled"
+                    and str(app.settings_btn["state"]) == "disabled"
+                    and metrics.get("poll_interval_seconds") == 1):
                 evidence.update(acknowledged=int(app.indicators["ack"].get()), machine_rows=len(rows),
-                                opcua_connected=True, api_reachable=True, duplicate_start_disabled=True)
+                                opcua_connected=True, api_reachable=True, duplicate_start_disabled=True,
+                                settings_disabled_while_running=True, worker_poll_interval_verified=True)
                 app.stop_btn.invoke()
                 phase = "stop"
             elif time.monotonic() > deadline or app.process is None:
