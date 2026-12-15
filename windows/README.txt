@@ -95,3 +95,26 @@ Production indicators come from actual worker metrics; no demo API token or
 fabricated temperature snapshots are used in production mode.
 The default GUI remains simulation. No Windows service, credential vault,
 installer, offline cold start, or physical PLC/cloud acceptance in this phase.
+
+
+Phase 4.2.5 -- optional Windows DPAPI token storage:
+In production GUI, save the profile, enter the provisioned token and choose
+"Token'i guvenli sakla". The worker verifies authorization over HTTPS before
+replacing any previous encrypted credential. Select the saved-token checkbox,
+run the connection test and start. No plaintext credential is saved to JSON.
+CLI equivalents:
+  ForgeOS-Gateway.exe credential-store --config C:\path\commissioning.json
+  ForgeOS-Gateway.exe credential-status --config C:\path\commissioning.json
+  ForgeOS-Gateway.exe commissioning-auth --config C:\path\commissioning.json --stored-token
+  ForgeOS-Gateway.exe credential-delete --config C:\path\commissioning.json
+The run-production command also accepts --stored-token. DPAPI uses current-user
+scope, with extra entropy bound to the canonical profile path, identities, routing,
+tag mapping and certificate contents. Polling interval changes do not invalidate
+the credential. Missing, corrupt, moved or incompatible credentials fail closed.
+Deletion removes the local encrypted blob; it does not revoke the server token.
+DPAPI protects against offline plaintext exposure, not a malicious process
+running as the same Windows user. Protect the profile directory with Windows ACLs.
+Do not copy the encrypted credential to another account, machine or installation.
+For a future service, provision credentials under that service's own account;
+the interactive user's DPAPI credential is not a service-account credential.
+No service, auto-start, reboot acceptance or physical PLC/cloud test yet.
