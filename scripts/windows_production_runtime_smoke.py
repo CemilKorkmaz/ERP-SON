@@ -202,6 +202,36 @@ def run(exe, report, gui=None):
                     assert rows(queue,"SELECT count(*) FROM outbound")==[(0,)]
                     assert rows(queue,"PRAGMA integrity_check")==[("ok",)]
                     assert json.loads(config.read_text(encoding="utf-8"))["poll_interval_seconds"]==2
+                    credential=folder/"gateway-token.dpapi"
+                    blob=credential.read_bytes()
+                    assert blob and token.encode("ascii") not in blob
+                    def vault(command, profile_path=config, extra=(), value=""):
+                        p=subprocess.run([str(exe),command,"--config",str(profile_path),*extra],
+                            input=value,text=True,capture_output=True,cwd=root,timeout=30)
+                        assert token not in p.stdout+p.stderr
+                        return p
+                    assert vault("credential-status").returncode==0
+                    assert vault("commissioning-auth",extra=("--stored-token",)).returncode==0
+                    evidence["dpapi_cross_process_verified"]=True
+                    assert vault("credential-store",value=secrets.token_urlsafe(32)+"\n").returncode!=0
+                    assert credential.read_bytes()==blob
+                    evidence["invalid_replacement_preserved"]=True
+                    other=root/"other-profile"
+                    other.mkdir()
+                    (other/"production-data").mkdir()
+                    other_config=other/"commissioning.json"
+                    other_config.write_bytes(config.read_bytes())
+                    (other/"production-data"/credential.name).write_bytes(blob)
+                    assert vault("commissioning-auth",other_config,("--stored-token",)).returncode!=0
+                    evidence["copied_profile_refused"]=True
+                    credential.write_bytes(blob[:len(blob)//2])
+                    assert vault("commissioning-auth",extra=("--stored-token",)).returncode!=0
+                    evidence["corrupt_blob_refused"]=True
+                    credential.write_bytes(blob)
+                    assert vault("credential-delete").returncode==0 and not credential.exists()
+                    assert vault("commissioning-auth",extra=("--stored-token",)).returncode!=0
+                    evidence["deleted_credential_refused"]=True
+                    assert rows(queue,"PRAGMA integrity_check")==[("ok",)]
                 evidence["passed"]=True
             finally:
                 if process is not None and process.poll() is None:
