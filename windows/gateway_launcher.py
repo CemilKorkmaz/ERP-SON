@@ -267,6 +267,7 @@ def main():
     commands=parser.add_subparsers(dest="command",required=True)
     commands.add_parser("self-test")
     commissioning=commands.add_parser("commissioning-preflight");commissioning.add_argument("--config",required=True,type=Path)
+    auth=commands.add_parser("commissioning-auth");auth.add_argument("--config",required=True,type=Path)
     init=commands.add_parser("init-demo");init.add_argument("--config",required=True,type=Path)
     init.add_argument("--opcua-port",type=int,default=4840);init.add_argument("--api-port",type=int,default=8000)
     check=commands.add_parser("check-config");check.add_argument("--config",required=True,type=Path)
@@ -280,6 +281,17 @@ def main():
         if args.command=="self-test":
             self_test();return 0
         path=args.config.resolve()
+        if args.command=="commissioning-auth":
+            from windows.commissioning import verify_gateway
+            import getpass
+            import warnings
+            if sys.stdin.isatty():
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", getpass.GetPassWarning)
+                    token=getpass.getpass("Gateway token: ")
+            else:
+                token=sys.stdin.readline(1026).rstrip("\r\n")
+            output(verify_gateway(path,token));return 0
         if args.command=="commissioning-preflight":
             from windows.commissioning import preflight
             output(preflight(path));return 0
