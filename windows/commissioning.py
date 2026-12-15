@@ -161,3 +161,22 @@ def preflight(path):
             "opcua_sign_and_encrypt": True, "server_certificate_pinned": True,
             "tags_read": tags, "https_readiness": True,
             "gateway_auth_verified": False, "ingestion_started": False}
+
+
+
+def verify_gateway(path, token):
+    """Verify the configured principal via HTTPS, without a heartbeat or ingestion."""
+    config = validate(path)
+    if (not isinstance(token, str) or not 1 <= len(token) <= 1024
+            or not token.isascii() or any(not 33 <= ord(c) <= 126 for c in token)):
+        raise ValueError("Invalid gateway credential")
+    principal = {key: config[key] for key in ("tenant_id", "factory_id", "gateway_id")}
+    context = ssl.create_default_context(cafile=config["https_ca_file"] or certifi.where())
+    with httpx.Client(verify=context, trust_env=False, follow_redirects=False, timeout=5) as client:
+        response = client.post(config["backend_url"].rstrip("/") + "/api/gateway/verify",
+                               json=principal, headers={"X-Gateway-Token": token})
+        response.raise_for_status()
+        if response.json() != {"authorized": True, **principal}:
+            raise ValueError("Unexpected gateway authorization response")
+    return {"status": "passed", "gateway_auth_verified": True, "ingestion_started": False,
+            "heartbeat_sent": False, **principal}

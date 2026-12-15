@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select, text, tuple_, event, func
@@ -1113,6 +1113,27 @@ async def ingest_rest(payload: TelemetryIn, x_gateway_token: str | None = Header
 class TelemetryBatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
     messages: list[TelemetryIn] = Field(min_length=1, max_length=500)
+
+class GatewayVerifyIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tenant_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+    factory_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+    gateway_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+@app.post("/api/gateway/verify")
+async def gateway_verify(payload: GatewayVerifyIn, response: Response,
+                         x_gateway_token: str | None = Header(default=None)) -> dict[str, Any]:
+    """Verify the same gateway principal used for ingestion, without marking it online."""
+    if (not x_gateway_token or len(x_gateway_token) > 1024
+            or not x_gateway_token.isascii() or any(not 33 <= ord(c) <= 126 for c in x_gateway_token)
+            or not await authorize_gateway_identity(payload.tenant_id, payload.factory_id,
+                                                    payload.gateway_id, x_gateway_token)):
+        raise HTTPException(401, "Gateway kimlik doğrulaması başarısız",
+                            headers={"Cache-Control": "no-store"})
+    response.headers["Cache-Control"] = "no-store"
+    return {"authorized": True, **payload.model_dump()}
+
 
 class GatewayHeartbeatIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
