@@ -28,3 +28,21 @@ New-Item "$env:LOCALAPPDATA\ForgeOS\demo\stop.request" -ItemType File
 Remove only that stop request file after the process has exited, before next run.
 Never delete the queue database to recover from a failed connection.
 This unsigned developer build is not a Windows service, installer, or production gateway.
+
+
+Phase 4.2.1 -- read-only commissioning (CLI preview):
+.\ForgeOS-Gateway.exe commissioning-preflight --config C:\path\commissioning.json
+The profile is separate from the local demo profile. Required JSON keys:
+tenant_id, factory_id, gateway_id (non-demo IDs), endpoint (opc.tcp://host:port/path),
+backend_url (https://host[:port]), application_uri (client certificate URN),
+client_certificate, client_private_key, server_certificate (absolute PEM/DER paths),
+https_ca_file (absolute PEM CA bundle path or null for public roots),
+poll_interval_seconds (1-60), machines (list of machine_id and tags; each tag has name and node_id).
+Example tag name: temperature_actual. Server certificate must be explicitly trusted/pinned;
+Basic256Sha256 SignAndEncrypt is mandatory. Obtain the PLC certificate through a trusted
+commissioning channel and use a PLC account/session with read-only permissions.
+No credentials or private keys should be committed to Git or shared in logs.
+The probe reads configured nodes and checks HTTPS /ready only. It never starts ingestion,
+writes PLC values, opens the production queue, verifies gateway token authorization,
+or claims factory acceptance. Actual production start is intentionally not exposed.
+GUI continues to support local simulation only.
