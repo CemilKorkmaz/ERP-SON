@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -142,7 +143,7 @@ def run(exe, report):
                     check("inactive_tenant")
                     change(Tenant,"tenant-a","is_active",True)
                     check("restored_principal",success=True)
-                    with sqlite3.connect(db) as connection:
+                    with closing(sqlite3.connect(db)) as connection:
                         for table in ("telemetry","telemetry_ingestion_receipts","gateway_health","machine_latest_values"):
                             assert connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]==0, table
                         assert connection.execute("SELECT last_seen_at FROM gateways WHERE id='gateway-a'").fetchone()[0] is None
