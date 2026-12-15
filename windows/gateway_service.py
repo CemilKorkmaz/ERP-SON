@@ -104,18 +104,34 @@ def write_status(folder, **fields):
         temp.unlink(missing_ok=True)
 
 
+@contextmanager
+def acquire_host_lock(folder):
+    import msvcrt
+    file=folder/"gateway.lock"
+    if file.is_symlink(): raise ValueError("Invalid host lock")
+    with file.open("a+b") as handle:
+        if handle.seek(0,os.SEEK_END)==0:
+            handle.write(b"0");handle.flush()
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(),msvcrt.LK_NBLCK,1)
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(),msvcrt.LK_UNLCK,1)
+
+
 def supervise(worker, config, stopping, pulse=lambda:None):
     """Restart failed workers with bounded backoff; request cooperative stop only."""
     folder=config.parent/"production-data"
     if folder.is_symlink() or not folder.is_dir() or folder.resolve().parent!=config.parent.resolve():
         raise ValueError("Production data folder must be provisioned")
-    from windows.gateway_launcher import queue_lock
     # Distinct host lock; the child owns the normal queue lock.
     host_lock=folder/"service-host"
     host_lock.mkdir(exist_ok=True)
     if host_lock.is_symlink() or host_lock.resolve().parent!=folder.resolve():
         raise ValueError("Invalid host lock directory")
-    with queue_lock(host_lock), worker_job() as attach:
+    with acquire_host_lock(host_lock), worker_job() as attach:
         attempt=0
         process=None
         marker=None
