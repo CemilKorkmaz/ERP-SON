@@ -131,3 +131,12 @@ def manage(path, operation, queue_lock, token=None):
             if temp is not None:
                 temp.unlink(missing_ok=True)
         return {"status": "stored", "scope": "current_user"}
+
+
+
+def verify_stored(path, queue_lock):
+    file = credential_file(path)
+    with queue_lock(file.parent):
+        config = validate(path)
+        _check_binding(file.parent, config)
+        return verify_gateway_config(config, load_token(path, config))
