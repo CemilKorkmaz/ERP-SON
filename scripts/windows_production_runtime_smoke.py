@@ -229,9 +229,16 @@ def run(exe, report, gui=None, service=None):
                             wait_for(lambda:rows(db,"SELECT count(*) FROM telemetry")[0][0]>before,60)
                             evidence["supervisor_stored_token_delivery"]=True
                             # Simulate unexpected worker death only in this disposable fixture.
-                            pending={r[0] for r in rows(queue,"SELECT message_id FROM outbound")}
+                            stop_api()
+                            api=api_thread=None
+                            def crash_backlog():
+                                ids={r[0] for r in rows(queue,"SELECT message_id FROM outbound")}
+                                return ids if len(ids)>=3 else None
+                            pending=wait_for(crash_backlog,45)
                             subprocess.run(["taskkill.exe","/PID",str(first["worker_pid"]),"/F"],
                                 check=True,capture_output=True,timeout=15)
+                            api,api_thread=start_api()
+                            wait_for(api_ready)
                             def restarted():
                                 obj=worker_status()
                                 return obj if obj and obj["worker_pid"]!=first["worker_pid"] else None
@@ -246,6 +253,7 @@ def run(exe, report, gui=None, service=None):
                             assert pending<={r[0] for r in rows(db,"SELECT message_id FROM telemetry_ingestion_receipts")}
                             assert rows(queue,"PRAGMA integrity_check")==[("ok",)]
                             evidence["supervisor_graceful_stop"]=True
+                            evidence["supervisor_crash_recovered_ids"]=len(pending)
                         finally:
                             if host.poll() is None:
                                 host_stop.touch(exist_ok=True)
