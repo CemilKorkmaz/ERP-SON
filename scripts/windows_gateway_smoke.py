@@ -66,6 +66,21 @@ def run(exe:Path, report:Path, gui:Path|None=None):
                 original=config.read_bytes()
                 command("init-demo","--config",config,success=False);assert config.read_bytes()==original
                 command("check-config","--config",config)
+                def edit(opc, api, interval, success=True):
+                    return command("update-demo","--config",config,"--opcua-port",opc,
+                                   "--api-port",api,"--poll-interval",interval,success=success)
+                edit(ua_port,api_port,0,success=False)
+                edit(0,api_port,2,success=False)
+                assert config.read_bytes()==original
+                alternate=free_port()
+                if alternate in {ua_port,api_port,sim_port}:raise RuntimeError("Port collision")
+                edit(ua_port,alternate,3)
+                changed=json.loads(config.read_text(encoding="utf-8"))
+                assert changed["backend_url"]==f"http://127.0.0.1:{alternate}" and changed["poll_interval_seconds"]==3
+                edit(ua_port,api_port,2)
+                assert json.loads(config.read_text(encoding="utf-8"))==json.loads(original)
+                original=config.read_bytes()
+                evidence["settings_validation_and_port_roundtrip"]=True
                 invalid=root/"invalid.json";bad=json.loads(original);bad["backend_url"]="http://192.0.2.1:8000"
                 invalid.write_text(json.dumps(bad),encoding="utf-8")
                 command("check-config","--config",invalid,success=False)
@@ -82,6 +97,9 @@ def run(exe:Path, report:Path, gui:Path|None=None):
                 evidence["offline_ids"]=len(offline_ids)
                 # Queue must survive a refused concurrent launcher.
                 command("run","--config",config,success=False)
+                edit(ua_port,alternate,2,success=False)
+                assert config.read_bytes()==original
+                evidence["running_settings_change_refused"]=True
                 assert offline_ids<={r[0] for r in select(queue,"SELECT message_id FROM outbound")}
                 api=launch("api",[sys.executable,"-m","uvicorn","backend.app.main:app","--host","127.0.0.1","--port",str(api_port)],ROOT)
                 wait_for("API readiness",lambda:httpx.get(f"http://127.0.0.1:{api_port}/ready",timeout=2).status_code==200)
@@ -118,6 +136,8 @@ def run(exe:Path, report:Path, gui:Path|None=None):
                     assert result.returncode==0 and gui_evidence["passed"] is True
                     assert gui_evidence["acknowledged"]>0 and gui_evidence["machine_rows"]==3
                     assert gui_evidence["graceful_stop"] is True
+                    assert gui_evidence["settings_invalid_rejected"] and gui_evidence["settings_persisted"]
+                    assert gui_evidence["settings_disabled_while_running"] and gui_evidence["worker_poll_interval_verified"]
                     assert select(root/"gui-profile"/"gateway.sqlite3","PRAGMA integrity_check")==[("ok",)]
                 evidence["passed"]=True
             finally:
