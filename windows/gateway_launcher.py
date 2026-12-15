@@ -268,6 +268,7 @@ def main():
     commands.add_parser("self-test")
     commissioning=commands.add_parser("commissioning-preflight");commissioning.add_argument("--config",required=True,type=Path)
     auth=commands.add_parser("commissioning-auth");auth.add_argument("--config",required=True,type=Path)
+    save=commands.add_parser("save-production-profile");save.add_argument("--config",required=True,type=Path)
     production=commands.add_parser("run-production");production.add_argument("--config",required=True,type=Path)
     production.add_argument("--stop-file",required=True,type=Path)
     init=commands.add_parser("init-demo");init.add_argument("--config",required=True,type=Path)
@@ -283,6 +284,13 @@ def main():
         if args.command=="self-test":
             self_test();return 0
         path=args.config.resolve()
+        if args.command=="save-production-profile":
+            from windows.production_runtime import save_profile
+            raw=sys.stdin.read(262145)
+            if len(raw)>262144 or args.config.is_symlink():
+                raise ValueError("Invalid profile input")
+            save_profile(path,raw,queue_lock)
+            output({"status":"saved"});return 0
         if args.command in {"commissioning-auth","run-production"}:
             from windows.commissioning import verify_gateway
             import getpass

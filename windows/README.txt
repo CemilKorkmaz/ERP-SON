@@ -78,3 +78,20 @@ for the worker to exit and inspect production-data\shutdown.json.
 This command is an opt-in prototype. The GUI remains simulation-only. Persistent
 Windows token storage, service operation, offline cold start, disk quota handling,
 real PLC commissioning and live cloud acceptance are not implemented/verified here.
+
+
+Phase 4.2.4 -- production GUI preview:
+Open UI\ForgeOS-Gateway-UI.exe, then choose "Uretim modu..." and select a dedicated
+production profile directory (create a new directory for a new installation).
+The production window edits the commissioning.json profile, certificate paths,
+identity, endpoints, interval and machine/tag JSON. Save validates locally and
+atomically replaces the profile under the production queue lock. Once the queue
+is bound, routing, identity, trust and mappings cannot be changed in-place.
+Enter the gateway token, run the connection test, then start. Runtime repeats
+the online auth and encrypted source preflight before collecting. The token is
+passed through the child stdin pipe and cleared from the form on start; it is
+not persisted. Stop requests cooperative shutdown and reports verified closure.
+Production indicators come from actual worker metrics; no demo API token or
+fabricated temperature snapshots are used in production mode.
+The default GUI remains simulation. No Windows service, credential vault,
+installer, offline cold start, or physical PLC/cloud acceptance in this phase.

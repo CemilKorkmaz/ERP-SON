@@ -35,7 +35,7 @@ jobs:
       - name: Build windowed GUI
         shell: pwsh
         run: |
-          python -m PyInstaller --noconfirm --clean --onedir --windowed --name ForgeOS-Gateway-UI --workpath build/ui windows/gateway_ui.py
+          python -m PyInstaller --noconfirm --clean --onedir --windowed --name ForgeOS-Gateway-UI --paths . --workpath build/ui windows/gateway_ui.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Move-Item dist/ForgeOS-Gateway-UI dist/ForgeOS-Gateway/UI
           if (!(Test-Path 'dist/ForgeOS-Gateway/UI/ForgeOS-Gateway-UI.exe')) { throw 'Missing GUI EXE' }
@@ -48,7 +48,7 @@ jobs:
       - name: Verify scoped gateway authorization against disposable HTTPS backend
         run: python scripts/windows_gateway_auth_smoke.py --exe dist/ForgeOS-Gateway/ForgeOS-Gateway.exe --report windows-gateway-auth-report.json
       - name: Exercise production-profile runtime with actual HTTPS outage and recovery
-        run: python scripts/windows_production_runtime_smoke.py --exe dist/ForgeOS-Gateway/ForgeOS-Gateway.exe --report windows-production-runtime-report.json
+        run: python scripts/windows_production_runtime_smoke.py --exe dist/ForgeOS-Gateway/ForgeOS-Gateway.exe --report windows-production-runtime-report.json --gui dist/ForgeOS-Gateway/UI/ForgeOS-Gateway-UI.exe
       - name: Preserve production runtime report
         if: always()
         uses: actions/upload-artifact@v4
