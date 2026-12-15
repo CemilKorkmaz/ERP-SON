@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 import os
 from pathlib import Path
 import re
@@ -85,7 +86,7 @@ def run_credentialed(service, profile, token, receipt_ids):
                 assert shutdown["shutdown_reason"]=="external_stop"
                 assert shutdown["shutdown_stages"]["sqlite_closed"]["completed"] is True
                 assert shutdown["shutdown_stages"]["default_executor_shutdown"]["completed"] is True
-                with sqlite3.connect(data/"gateway.sqlite3") as db:
+                with closing(sqlite3.connect(data/"gateway.sqlite3")) as db:
                     assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
                     assert db.execute("SELECT count(*) FROM outbound").fetchone()==(0,)
                     assert db.execute("SELECT count(*) FROM error_queue").fetchone()==(0,)
