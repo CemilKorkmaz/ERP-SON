@@ -61,6 +61,9 @@ def run_production(path, token, stop_file, queue_lock):
             bind_queue(folder, binding)
         elif any((folder / name).exists() for name in ("gateway.sqlite3", "gateway.sqlite3-wal", "gateway.sqlite3-shm", "shutdown.json")):
             raise ValueError("Unbound production data")
+        if token is None:
+            from windows.credential_store import load_token
+            token = load_token(path, config)
         # Authentication and real tag reads are mandatory before first collection.
         verify_gateway_config(config, token)
         asyncio.run(asyncio.wait_for(probe_opcua(config), timeout=60))
