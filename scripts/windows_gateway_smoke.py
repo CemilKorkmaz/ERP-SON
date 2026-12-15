@@ -100,6 +100,18 @@ def run(exe:Path, report:Path, gui:Path|None=None):
                 edit(ua_port,alternate,2,success=False)
                 assert config.read_bytes()==original
                 evidence["running_settings_change_refused"]=True
+                # Copy a genuine durable offline queue using SQLite's online backup.
+                isolated=root/"queued-profile"/"config.json"
+                command("init-demo","--config",isolated,"--opcua-port",ua_port,"--api-port",api_port)
+                with closing(sqlite3.connect(queue.as_uri()+"?mode=ro",uri=True,timeout=3)) as src:
+                    with closing(sqlite3.connect(isolated.parent/"gateway.sqlite3")) as dest:
+                        src.backup(dest)
+                isolated_before=isolated.read_bytes()
+                command("update-demo","--config",isolated,"--opcua-port",ua_port,
+                        "--api-port",alternate,"--poll-interval",2,success=False)
+                assert isolated.read_bytes()==isolated_before
+                assert offline_ids<={r[0] for r in select(isolated.parent/"gateway.sqlite3","SELECT message_id FROM outbound")}
+                evidence["nonempty_queue_endpoint_change_refused"]=True
                 assert offline_ids<={r[0] for r in select(queue,"SELECT message_id FROM outbound")}
                 api=launch("api",[sys.executable,"-m","uvicorn","backend.app.main:app","--host","127.0.0.1","--port",str(api_port)],ROOT)
                 wait_for("API readiness",lambda:httpx.get(f"http://127.0.0.1:{api_port}/ready",timeout=2).status_code==200)
