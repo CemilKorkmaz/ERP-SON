@@ -46,3 +46,17 @@ The probe reads configured nodes and checks HTTPS /ready only. It never starts i
 writes PLC values, opens the production queue, verifies gateway token authorization,
 or claims factory acceptance. Actual production start is intentionally not exposed.
 GUI continues to support local simulation only.
+
+
+Phase 4.2.2 -- gateway authorization (separate read-only CLI check):
+.\ForgeOS-Gateway.exe commissioning-auth --config C:\path\commissioning.json
+Enter the provisioned gateway token at the hidden console prompt. Do not put the
+token in command-line arguments, configuration, shell history or Git.
+Noninteractive callers may provide it through a protected stdin pipe.
+This uses HTTPS /api/gateway/verify with normal TLS and hostname verification,
+no redirects or proxy inheritance. The backend reuses the existing ingestion
+principal authorization (tenant/factory/gateway, token hash, active scope and
+revocation checks). The endpoint does not record heartbeats or telemetry.
+A successful auth check is point-in-time only; it is not provisioning, permanent
+authorization, production ingestion, Windows secret storage or real PLC acceptance.
+The API must be deployed with the new endpoint before a real commissioning check.
