@@ -107,27 +107,43 @@ def run_installer(setup, profile, token, receipt_ids, outage, restore):
             assert re.search(r"SERVICE_SID_TYPE\s*:\s*UNRESTRICTED",run_cmd("sc.exe","qsidtype",NAME).stdout)
             evidence["clean_install"]=True
             evidence["uncommissioned_service_not_started"]=True
-            # Only synthetic fixture certificate files enter the protected profile.
-            cfg=dict(profile)
-            for field in ("client_certificate","client_private_key","server_certificate","https_ca_file"):
-                if cfg[field]:
-                    path=root/(field+Path(cfg[field]).suffix)
-                    shutil.copyfile(cfg[field],path)
-                    cfg[field]=str(path)
-            config.write_text(json.dumps(cfg),encoding="utf-8")
-            result=subprocess.run([str(service),"--provision-token","--service-name",NAME],
-                input=token+"\n",text=True,capture_output=True,timeout=110)
-            assert result.returncode==0 and token not in result.stdout+result.stderr
-            wait(lambda:state(1))
+            from windows.service_admin import InstalledService
+            admin=InstalledService()
+            admin.verify_installation()
+            assert admin.state()==1 and admin.read_profile() is None
+            cfg=admin.save(profile)
+            assert all(Path(cfg[k]).parent==root for k in
+                ("client_certificate","client_private_key","server_certificate","https_ca_file") if cfg[k])
             original_cfg=config.read_bytes()
+            admin.test_and_provision(token)
             original_blob=credential.read_bytes()
             assert original_blob and token.encode("ascii") not in original_blob
-            run_cmd("sc.exe","config",NAME,"start=","auto")
+            evidence["admin_profile_and_protected_material_saved"]=True
+            evidence["admin_token_provisioned"]=True
+            try:
+                admin.test_and_provision("invalid-synthetic-credential")
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("Invalid credential accepted")
+            assert credential.read_bytes()==original_blob and config.read_bytes()==original_cfg
+            evidence["admin_invalid_token_preserved"]=True
+            gui=install/"Admin"/"ForgeOS-Gateway-Admin.exe"
+            report=logs/"admin-ui.json"
+            p=subprocess.run([str(gui),"--smoke-report",str(report)],timeout=90)
+            assert p.returncode==0 and json.loads(report.read_text(encoding="utf-8"))["passed"]
+            evidence["installed_admin_gui_loaded_profile"]=True
             before=set(receipt_ids())
-            run_cmd("sc.exe","start",NAME)
+            admin.start()
             wait(lambda:state(4))
             wait(lambda:len(set(receipt_ids())-before)>=3,80)
             evidence["installed_service_delivery"]=True
+            evidence["admin_service_start"]=True
+            admin.stop()
+            assert state(1)
+            evidence["admin_service_stop"]=True
+            admin.start()
+            wait(lambda:state(4))
             outage()
             offline=True
             wait(lambda:len(safe_pending())>=3,60)
