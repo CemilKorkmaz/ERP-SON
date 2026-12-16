@@ -292,6 +292,10 @@ def run(exe, report, gui=None, service=None):
                     assert vault("commissioning-auth",extra=("--stored-token",)).returncode!=0
                     evidence["deleted_credential_refused"]=True
                     assert rows(queue,"PRAGMA integrity_check")==[("ok",)]
+                    if service:
+                        from windows_service_credential_smoke import run_credentialed
+                        evidence["credentialed_scm"]=run_credentialed(service,profile,token,
+                            lambda:{r[0] for r in rows(db,"SELECT message_id FROM telemetry_ingestion_receipts")})
                 evidence["passed"]=True
             finally:
                 if process is not None and process.poll() is None:

@@ -1,4 +1,4 @@
-"""Native Windows SCM host for the production Gateway; never handles plaintext tokens."""
+"""Native Windows SCM host; token plaintext only during explicit one-shot provisioning."""
 from __future__ import annotations
 
 import argparse
@@ -242,7 +242,14 @@ def scm_dispatch(name, worker, config):
         try:
             status(SERVICE_START_PENDING)
             status(SERVICE_RUNNING)
-            code=supervise(worker,config,stop.is_set,lambda:status(SERVICE_STOP_PENDING) if stop.is_set() else None)
+            arguments=[argv[i] for i in range(1,argc)]
+            if arguments:
+                if len(arguments)!=2 or arguments[0]!="provision-token":
+                    raise ValueError("Unknown service start arguments")
+                from windows.service_provision import provision_server
+                code=provision_server(name,arguments[1],worker,config,stop.is_set)
+            else:
+                code=supervise(worker,config,stop.is_set,lambda:status(SERVICE_STOP_PENDING) if stop.is_set() else None)
         except Exception:
             code=1
         finally:
@@ -255,13 +262,23 @@ def scm_dispatch(name, worker, config):
 
 def main():
     parser=argparse.ArgumentParser(description="ForgeOS Gateway Windows service supervisor")
-    parser.add_argument("--config",required=True,type=Path)
+    parser.add_argument("--config",type=Path)
+    parser.add_argument("--provision-token",action="store_true")
     parser.add_argument("--service-name",default="ForgeOSGateway")
     parser.add_argument("--foreground-stop-file",type=Path)
     args=parser.parse_args()
     if not re.fullmatch(r"ForgeOSGateway[A-Za-z0-9_-]{0,48}",args.service_name):
         raise ValueError("Invalid service name")
-    if not args.config.is_absolute() or args.config.is_symlink() or args.config.name!="commissioning.json":
+    if args.provision_token:
+        if args.config or args.foreground_stop_file:
+            raise ValueError("Provisioning uses the registered service profile")
+        if not ctypes.windll.shell32.IsUserAnAdmin():
+            raise PermissionError("Administrator elevation required")
+        from windows.service_provision import provision_client, read_token
+        provision_client(args.service_name,read_token())
+        print(json.dumps({"status":"stored","scope":"service_account"}),flush=True)
+        return 0
+    if args.config is None or not args.config.is_absolute() or args.config.is_symlink() or args.config.name!="commissioning.json":
         raise ValueError("Expected absolute production commissioning.json")
     config=args.config.resolve()
     if not config.is_file():
