@@ -85,7 +85,8 @@ class InstalledService:
             raw=stream.read(1024*1024+1)
         if not 0<len(raw)<=1024*1024:
             raise ValueError("Invalid certificate size")
-        dest=self.folder/(field+"-"+hashlib.sha256(raw).hexdigest()+".pem")
+        suffix=".pem" if raw.lstrip().startswith(b"-----BEGIN") else ".der"
+        dest=self.folder/(field+"-"+hashlib.sha256(raw).hexdigest()+suffix)
         if dest.exists():
             if dest.is_symlink() or dest.read_bytes()!=raw:
                 raise ValueError("Protected material conflict")
