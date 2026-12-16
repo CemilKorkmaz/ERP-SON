@@ -124,10 +124,10 @@ try {
             Ensure-Root $ExpectedInstall $false $true
             Ensure-Root $ExpectedData $false $false
             Ensure-Root $Data $true $false
+            $running = Stop-OwnedService
             Assert-Tree $ExpectedInstall $false $true
             Assert-Tree $ExpectedData $false $false $true
             Assert-Tree $Data $true $false
-            $running = Stop-OwnedService
             if (!$StateFile) { throw 'Missing upgrade state file' }
             [IO.File]::WriteAllText($StateFile, $(if ($running) {'running'} else {'stopped'}))
         }
@@ -142,8 +142,10 @@ try {
             $s = Find-Service
             if ($null -eq $s) {
                 # First installation must not start an uncommissioned gateway.
-                Sc-Run @('create',$Name,'binPath=',$BinPath,'start=','demand','obj=','NT AUTHORITY\LocalService')
+                $escapedBinPath = $BinPath.Replace('"','\"')
+                Sc-Run @('create',$Name,'binPath=',$escapedBinPath,'start=','demand','obj=','NT AUTHORITY\LocalService')
                 try {
+                    $null = Find-Service
                     Sc-Run @('sidtype',$Name,'unrestricted')
                     Sc-Run @('failure',$Name,'reset=','86400','actions=','restart/5000/restart/15000/restart/60000')
                 } catch {
