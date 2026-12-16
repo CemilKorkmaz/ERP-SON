@@ -45,7 +45,8 @@ Name: "{commondesktop}\ForgeOS Gateway"; Filename: "{app}\UI\ForgeOS-Gateway-UI.
 [Code]
 function RunLifecycle(const Phase, ScriptPath, StatePath: String): Boolean;
 var
-  Params: String;
+  Params, DiagnosticPath: String;
+  Diagnostic: AnsiString;
   ExitCode: Integer;
 begin
   Params := '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
@@ -54,10 +55,17 @@ begin
     '" -DataRoot "' + ExpandConstant('{commonappdata}\ForgeOSGateway') + '"';
   if StatePath <> '' then
     Params := Params + ' -StateFile "' + StatePath + '"';
+  DiagnosticPath := ExpandConstant('{tmp}\forgeos-lifecycle-error.txt');
+  DeleteFile(DiagnosticPath);
+  Params := Params + ' -DiagnosticFile "' + DiagnosticPath + '"';
+  ExitCode := -1;
   Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     Params, '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
   Result := Result and (ExitCode = 0);
   Log('ForgeOS lifecycle ' + Phase + ': ' + IntToStr(ExitCode));
+  if not Result then
+    if LoadStringFromFile(DiagnosticPath, Diagnostic) then
+      Log('ForgeOS diagnostic: ' + String(Diagnostic));
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
