@@ -53,7 +53,10 @@ def run_installer(setup, profile, token, receipt_ids, outage, restore):
             if result.returncode!=0:
                 log=logs/(label+".log")
                 if log.exists():
-                    print(log.read_text(encoding="utf-8",errors="replace")[-4000:])
+                    raw=log.read_bytes()
+                    encoding="utf-16" if raw.startswith((b"\xff\xfe",b"\xfe\xff")) else "utf-8-sig"
+                    excerpt=raw.decode(encoding,errors="replace")[-12000:]
+                    print(excerpt.encode("ascii",errors="backslashreplace").decode("ascii"),flush=True)
                 raise RuntimeError(f"{label} failed: {result.returncode}")
 
         def safe_pending():
