@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory=$true)][ValidateSet('prepare','install','uninstall')][string]$Action,
     [Parameter(Mandatory=$true)][string]$InstallRoot,
     [Parameter(Mandatory=$true)][string]$DataRoot,
-    [string]$StateFile
+    [string]$StateFile,
+    [string]$DiagnosticFile
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -175,6 +176,10 @@ try {
     }
     exit 0
 } catch {
-    Write-Error -ErrorAction Continue ('ForgeOS installation operation failed: '+$_.Exception.Message)
+    $failure = 'ForgeOS lifecycle '+$Action+' failed: '+$_.Exception.Message+' | line '+$_.InvocationInfo.ScriptLineNumber+' | '+$_.FullyQualifiedErrorId
+    if ($DiagnosticFile) {
+        try { [IO.File]::WriteAllText($DiagnosticFile,$failure,[Text.Encoding]::ASCII) } catch {}
+    }
+    Write-Error -ErrorAction Continue $failure
     exit 1
 }
