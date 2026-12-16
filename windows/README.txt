@@ -166,3 +166,35 @@ CI tests actual SCM credential provisioning and two start/stop sessions with
 disposable encrypted OPC UA and HTTPS API. A production installer that applies
 and verifies the ACLs and service registration, physical reboot acceptance,
 service monitoring UI, and live factory/cloud tests remain separate work.
+
+
+Phase 4.4.1 -- machine-wide Turkish Setup.exe preview:
+ForgeOS-Gateway-Setup.exe installs the worker, simulation GUI and SCM supervisor
+to the fixed 64-bit Program Files\ForgeOS Gateway directory. The protected
+profile is separate: ProgramData\ForgeOSGateway\commissioning.json, with queue,
+DPAPI credential and service status in production-data. Setup requires elevation,
+creates restrictive ACLs and registers the LocalService service with its unique
+service SID and restart recovery policy. The uncommissioned service starts on
+demand only; Setup never guesses PLC, API or credential settings.
+For the current commissioning preview an administrator must create the validated
+production profile and copy its certificate/key material into protected paths,
+then provision the service token using the installed service EXE:
+  "C:\Program Files\ForgeOS Gateway\Service\ForgeOS-Gateway-Service.exe" --provision-token --service-name ForgeOSGateway
+After validating the profile and successful credential provisioning, enable
+automatic start with sc.exe config ForgeOSGateway start= auto, then start with
+sc.exe start ForgeOSGateway. Do not start an uncommissioned service.
+The simulation shortcut is intentionally labeled simulation; it is not a
+service management console. The interactive production GUI is not the service
+account token management UI. Service commissioning wizard/management UI is
+remaining work, as is physical reboot acceptance.
+An in-place reinstall stops the owned service without force-killing, preserves
+the profile, credentials and queue outside Program Files, and resumes a
+previously running service. It rejects unexpected service identity, custom
+directories, reparse points and unexpected access rules. Uninstall stops and
+removes the owned service and installed binaries, retaining all production data
+for recovery/reinstallation. It does not revoke a backend token or erase data.
+CI tests a real Setup.exe install/reinstall/uninstall with a synthetic secure
+PLC/API, including a confirmed offline backlog and exact receipt recovery.
+This is a preview: no Authenticode signing, rollback/downgrade acceptance,
+physical reboot or real factory acceptance yet. Current cloud credentials are
+not modified or embedded into the installer.
