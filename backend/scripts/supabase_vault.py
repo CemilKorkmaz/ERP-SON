@@ -6,6 +6,7 @@ master key, password, plaintext DSN or plaintext temporary file is written.
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -40,7 +41,8 @@ def default_root():
 
 
 def profile_id(value):
-    if not isinstance(value,str) or not PROFILE_ID.fullmatch(value):
+    if (not isinstance(value,str) or not PROFILE_ID.fullmatch(value)
+            or value in {"con","prn","aux","nul",*(f"com{i}" for i in range(1,10)),*(f"lpt{i}" for i in range(1,10))}):
         raise VaultError("invalid_profile_name")
     return value
 
@@ -95,10 +97,13 @@ class Vault:
             raise VaultError("absolute_vault_directory_required")
 
     def ensure_root(self):
-        self.root.mkdir(mode=0o700,parents=True,exist_ok=True)
-        # Reject symlink/reparse ancestors too: no redirected vault destination.
-        for path in (self.root,*self.root.parents):
-            info=path.lstat()
+        # Walk from the filesystem root before creating anything; refuse redirects.
+        for path in (*reversed(self.root.parents),self.root):
+            try:
+                info=path.lstat()
+            except FileNotFoundError:
+                path.mkdir(mode=0o700,exist_ok=True)
+                info=path.lstat()
             if not stat.S_ISDIR(info.st_mode) or reparse(info):
                 raise VaultError("unsafe_vault_directory")
         info=self.root.lstat()
@@ -192,8 +197,6 @@ class Vault:
 
     def load(self,name,password):
         return unseal(name,password,self.read_blob(name))
-
-    from contextlib import contextmanager
 
     @contextmanager
     def materialize(self,payload):
