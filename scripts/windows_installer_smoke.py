@@ -142,11 +142,23 @@ def run_installer(setup, profile, token, receipt_ids, outage, restore):
             admin.stop()
             assert state(1)
             evidence["admin_service_stop"]=True
+            # SCM RUNNING only confirms the supervisor has started. The new
+            # collector must finish its online auth and OPC UA preflight before
+            # we deliberately disconnect the API; otherwise it cannot collect.
+            before_restart=set(receipt_ids())
             admin.start()
             wait(lambda:state(4))
+            wait(lambda:len(set(receipt_ids())-before_restart)>=3,80)
+            evidence["admin_service_restart_delivery"]=True
             outage()
             offline=True
-            wait(lambda:len(safe_pending())>=3,60)
+            try:
+                wait(lambda:len(safe_pending())>=3,60)
+            except RuntimeError:
+                print("Offline collection diagnostics: "+json.dumps({
+                    "service":admin.snapshot(),"pending_count":len(safe_pending()),
+                    "new_receipts_since_restart":len(set(receipt_ids())-before_restart)}),flush=True)
+                raise
             pending=safe_pending()
             assert len(pending)>=3 and pending.isdisjoint(set(receipt_ids()))
             invoke(setup,"in-place-reinstall")
