@@ -10,6 +10,7 @@ on:
       - 'scripts/windows_production_runtime_smoke.py'
       - 'scripts/windows_scm_smoke.py'
       - 'scripts/windows_service_credential_smoke.py'
+      - 'scripts/windows_installer_smoke.py'
       - '.github/workflows/windows-gateway.yml'
       - 'backend/**'
       - 'simulator/**'
@@ -20,7 +21,7 @@ permissions:
 jobs:
   build-and-smoke:
     runs-on: windows-2022
-    timeout-minutes: 40
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -48,6 +49,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Move-Item dist/ForgeOS-Gateway-Service dist/ForgeOS-Gateway/Service
           if (!(Test-Path 'dist/ForgeOS-Gateway/Service/ForgeOS-Gateway-Service.exe')) { throw 'Missing service EXE' }
+      - name: Prepare portable distribution
+        shell: pwsh
+        run: |
+          Copy-Item windows/README.txt dist/ForgeOS-Gateway/README.txt
+          Get-FileHash dist/ForgeOS-Gateway/ForgeOS-Gateway.exe,dist/ForgeOS-Gateway/UI/ForgeOS-Gateway-UI.exe,dist/ForgeOS-Gateway/Service/ForgeOS-Gateway-Service.exe -Algorithm SHA256 | Format-List | Out-File dist/ForgeOS-Gateway/EXE-SHA256.txt
+      - name: Build Turkish Setup.exe
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (!(Test-Path $iscc)) { throw 'Inno Setup 6 is required on the Windows runner' }
+          & $iscc /Qp windows/installer/ForgeOS-Gateway.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path 'dist/installer/ForgeOS-Gateway-Setup.exe')) { throw 'Missing installer' }
       - name: Install local test server dependencies
         run: python -m pip install -r backend/requirements.txt
       - name: Exercise frozen EXE against actual local OPC UA and FastAPI
@@ -57,7 +71,7 @@ jobs:
       - name: Verify scoped gateway authorization against disposable HTTPS backend
         run: python scripts/windows_gateway_auth_smoke.py --exe dist/ForgeOS-Gateway/ForgeOS-Gateway.exe --report windows-gateway-auth-report.json
       - name: Exercise production-profile runtime with actual HTTPS outage and recovery
-        run: python scripts/windows_production_runtime_smoke.py --exe dist/ForgeOS-Gateway/ForgeOS-Gateway.exe --report windows-production-runtime-report.json --gui dist/ForgeOS-Gateway/UI/ForgeOS-Gateway-UI.exe --service dist/ForgeOS-Gateway/Service/ForgeOS-Gateway-Service.exe
+        run: python scripts/windows_production_runtime_smoke.py --exe dist/ForgeOS-Gateway/ForgeOS-Gateway.exe --report windows-production-runtime-report.json --gui dist/ForgeOS-Gateway/UI/ForgeOS-Gateway-UI.exe --service dist/ForgeOS-Gateway/Service/ForgeOS-Gateway-Service.exe --setup dist/installer/ForgeOS-Gateway-Setup.exe
       - name: Exercise native SCM registration and failure recovery
         run: python scripts/windows_scm_smoke.py --service dist/ForgeOS-Gateway/Service/ForgeOS-Gateway-Service.exe --report windows-scm-report.json
       - name: Preserve SCM report
@@ -95,15 +109,18 @@ jobs:
           name: windows-gateway-smoke-report
           path: windows-smoke-report.json
           if-no-files-found: warn
-      - name: Prepare portable distribution
-        shell: pwsh
-        run: |
-          Copy-Item windows/README.txt dist/ForgeOS-Gateway/README.txt
-          Get-FileHash dist/ForgeOS-Gateway/ForgeOS-Gateway.exe,dist/ForgeOS-Gateway/UI/ForgeOS-Gateway-UI.exe,dist/ForgeOS-Gateway/Service/ForgeOS-Gateway-Service.exe -Algorithm SHA256 | Format-List | Out-File dist/ForgeOS-Gateway/EXE-SHA256.txt
       - name: Upload verified portable Windows package
         uses: actions/upload-artifact@v4
         with:
           name: ForgeOS-Gateway-Windows-x64
           path: dist/ForgeOS-Gateway/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload verified Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: ForgeOS-Gateway-Setup-Windows-x64
+          path: dist/installer/ForgeOS-Gateway-Setup.exe
           if-no-files-found: error
           retention-days: 14
