@@ -8,6 +8,9 @@ param(
     [string]$DiagnosticFile
 )
 $ErrorActionPreference = 'Stop'
+# Setup invokes Windows PowerShell 5.1, even when launched from pwsh 7.
+# Never autoload modules from the parent shell or user-controlled module paths.
+$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
 Set-StrictMode -Version Latest
 $Name = 'ForgeOSGateway'
 $AdminSid = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
@@ -54,7 +57,14 @@ function New-DirectoryAcl([bool]$WritableService,[bool]$PublicRead) {
 function Assert-Acl([string]$Path,[bool]$WritableService,[bool]$PublicRead,[bool]$Root=$false) {
     $item = Get-Item -LiteralPath $Path -Force
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse points are not supported' }
-    $acl = Get-Acl -LiteralPath $Path
+    # Native .NET Framework security APIs avoid Microsoft.PowerShell.Security
+    # module autoloading and preserve the exact ACL verification below.
+    $sections = [Security.AccessControl.AccessControlSections]::Access -bor [Security.AccessControl.AccessControlSections]::Owner
+    $acl = if ($item.PSIsContainer) {
+        [IO.Directory]::GetAccessControl($Path,$sections)
+    } else {
+        [IO.File]::GetAccessControl($Path,$sections)
+    }
     if ($Root -and (!$acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin @($AdminSid.Value,$SystemSid.Value))) {
         throw 'Unsafe installation root ownership or inheritance'
     }
