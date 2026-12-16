@@ -49,11 +49,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Move-Item dist/ForgeOS-Gateway-Service dist/ForgeOS-Gateway/Service
           if (!(Test-Path 'dist/ForgeOS-Gateway/Service/ForgeOS-Gateway-Service.exe')) { throw 'Missing service EXE' }
+      - name: Build elevated production service management GUI
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean --onedir --windowed --uac-admin --name ForgeOS-Gateway-Admin --paths . --workpath build/admin windows/service_admin_ui.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Move-Item dist/ForgeOS-Gateway-Admin dist/ForgeOS-Gateway/Admin
+          if (!(Test-Path 'dist/ForgeOS-Gateway/Admin/ForgeOS-Gateway-Admin.exe')) { throw 'Missing admin GUI EXE' }
       - name: Prepare portable distribution
         shell: pwsh
         run: |
           Copy-Item windows/README.txt dist/ForgeOS-Gateway/README.txt
-          Get-FileHash dist/ForgeOS-Gateway/ForgeOS-Gateway.exe,dist/ForgeOS-Gateway/UI/ForgeOS-Gateway-UI.exe,dist/ForgeOS-Gateway/Service/ForgeOS-Gateway-Service.exe -Algorithm SHA256 | Format-List | Out-File dist/ForgeOS-Gateway/EXE-SHA256.txt
+          Get-FileHash dist/ForgeOS-Gateway/ForgeOS-Gateway.exe,dist/ForgeOS-Gateway/UI/ForgeOS-Gateway-UI.exe,dist/ForgeOS-Gateway/Service/ForgeOS-Gateway-Service.exe,dist/ForgeOS-Gateway/Admin/ForgeOS-Gateway-Admin.exe -Algorithm SHA256 | Format-List | Out-File dist/ForgeOS-Gateway/EXE-SHA256.txt
       - name: Build Turkish Setup.exe
         shell: pwsh
         run: |

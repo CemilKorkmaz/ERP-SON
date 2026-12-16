@@ -1,6 +1,6 @@
 ﻿; ForgeOS Gateway machine-wide installer. Build only from tested portable package.
 #define ProductName "ForgeOS Gateway"
-#define ProductVersion "0.4.4.1"
+#define ProductVersion "0.4.4.2"
 
 [Setup]
 AppId={{AE4ED252-E39E-4CD2-892C-6F96E17BB420}
@@ -37,10 +37,11 @@ Source: "manage-install.ps1"; Flags: dontcopy
 Source: "manage-install.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
+Name: "{group}\ForgeOS Gateway (Üretim Servisi)"; Filename: "{app}\Admin\ForgeOS-Gateway-Admin.exe"
 Name: "{group}\ForgeOS Gateway (Simülasyon)"; Filename: "{app}\UI\ForgeOS-Gateway-UI.exe"
 Name: "{group}\Kurulum ve yapılandırma notları"; Filename: "{app}\README.txt"
 Name: "{group}\Kaldır"; Filename: "{uninstallexe}"
-Name: "{commondesktop}\ForgeOS Gateway"; Filename: "{app}\UI\ForgeOS-Gateway-UI.exe"; Tasks: desktopicon
+Name: "{commondesktop}\ForgeOS Gateway"; Filename: "{app}\Admin\ForgeOS-Gateway-Admin.exe"; Tasks: desktopicon
 
 [Code]
 function RunLifecycle(const Phase, ScriptPath, StatePath: String): Boolean;

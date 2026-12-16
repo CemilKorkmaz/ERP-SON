@@ -1,7 +1,7 @@
 # Elevated installer lifecycle. Fixed machine-wide roots; no credentials on argv.
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('prepare','install','uninstall')][string]$Action,
+    [Parameter(Mandatory=$true)][ValidateSet('prepare','install','uninstall','check')][string]$Action,
     [Parameter(Mandatory=$true)][string]$InstallRoot,
     [Parameter(Mandatory=$true)][string]$DataRoot,
     [string]$StateFile,
@@ -129,6 +129,17 @@ try {
     Assert-Directory $env:ProgramFiles
     Assert-Directory $env:ProgramData
     switch ($Action) {
+        'check' {
+            Assert-Directory $ExpectedInstall
+            Assert-Directory $ExpectedData
+            Assert-Directory $Data
+            Assert-Acl $ExpectedInstall $false $true $true
+            Assert-Acl $ExpectedData $false $false $true
+            Assert-Acl $Data $true $false $true
+            Assert-Tree $ExpectedInstall $false $true
+            Assert-Tree $ExpectedData $false $false $true
+            if ($null -eq (Find-Service)) { throw 'Installed service not found' }
+        }
         'prepare' {
             $existing = Find-Service
             # Reject unsafe pre-existing paths instead of claiming ownership.
