@@ -52,7 +52,7 @@ def rows(db, query):
         return conn.execute(query).fetchall()
 
 
-def run(exe, report, gui=None, service=None):
+def run(exe, report, gui=None, service=None, setup=None):
     evidence = {"passed": False}
     try:
         with tempfile.TemporaryDirectory(prefix="forgeos-production-") as d:
@@ -296,6 +296,19 @@ def run(exe, report, gui=None, service=None):
                         from windows_service_credential_smoke import run_credentialed
                         evidence["credentialed_scm"]=run_credentialed(service,profile,token,
                             lambda:{r[0] for r in rows(db,"SELECT message_id FROM telemetry_ingestion_receipts")})
+                if setup:
+                    from windows_installer_smoke import run_installer
+                    def installer_outage():
+                        nonlocal api,api_thread
+                        stop_api()
+                        api=api_thread=None
+                    def installer_restore():
+                        nonlocal api,api_thread
+                        api,api_thread=start_api()
+                        wait_for(api_ready)
+                    evidence["installer"]=run_installer(setup,profile,token,
+                        lambda:{r[0] for r in rows(db,"SELECT message_id FROM telemetry_ingestion_receipts")},
+                        installer_outage,installer_restore)
                 evidence["passed"]=True
             finally:
                 if process is not None and process.poll() is None:
@@ -324,5 +337,6 @@ if __name__=="__main__":
     p.add_argument("--report",type=Path,required=True)
     p.add_argument("--gui",type=Path)
     p.add_argument("--service",type=Path)
+    p.add_argument("--setup",type=Path)
     args=p.parse_args()
-    run(args.exe.resolve(),args.report.resolve(),args.gui.resolve() if args.gui else None,args.service.resolve() if args.service else None)
+    run(args.exe.resolve(),args.report.resolve(),args.gui.resolve() if args.gui else None,args.service.resolve() if args.service else None,args.setup.resolve() if args.setup else None)
