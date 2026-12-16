@@ -5,6 +5,8 @@ Only run on a disposable Windows CI machine. Never touch an existing installatio
 from __future__ import annotations
 
 from contextlib import closing
+import ctypes
+from ctypes import wintypes
 import json
 import os
 from pathlib import Path
@@ -18,6 +20,22 @@ import time
 from windows_scm_smoke import run_cmd, wait
 
 NAME="ForgeOSGateway"
+
+
+def closed_log(path):
+    """Only read the log after its writer has released the Windows file handle."""
+    kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+    kernel.CreateFileW.argtypes=[wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,ctypes.c_void_p,wintypes.DWORD,wintypes.DWORD,wintypes.HANDLE]
+    kernel.CreateFileW.restype=wintypes.HANDLE
+    kernel.CloseHandle.argtypes=[wintypes.HANDLE]
+    kernel.CloseHandle.restype=wintypes.BOOL
+    handle=kernel.CreateFileW(str(path),0x80000000,0,None,3,0x80,None)
+    if not handle or handle==ctypes.c_void_p(-1).value:
+        return None
+    kernel.CloseHandle(handle)
+    raw=path.read_bytes()
+    encoding="utf-16" if raw.startswith((b"\xff\xfe",b"\xfe\xff")) else "utf-8-sig"
+    return raw.decode(encoding,errors="replace")
 
 
 def read_rows(path, query):
@@ -48,16 +66,31 @@ def run_installer(setup, profile, token, receipt_ids, outage, restore):
         logs=Path(tmp)
 
         def invoke(exe,label):
+            log=logs/(label+".log")
             result=subprocess.run([str(exe),"/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART",
-                "/SP-",f"/LOG={logs/ (label+'.log')}"],capture_output=True,text=True,timeout=300)
-            if result.returncode!=0:
-                log=logs/(label+".log")
-                if log.exists():
-                    raw=log.read_bytes()
-                    encoding="utf-16" if raw.startswith((b"\xff\xfe",b"\xfe\xff")) else "utf-8-sig"
-                    excerpt=raw.decode(encoding,errors="replace")[-12000:]
-                    print(excerpt.encode("ascii",errors="backslashreplace").decode("ascii"),flush=True)
-                raise RuntimeError(f"{label} failed: {result.returncode}")
+                "/SP-",f"/LOG={log}"],capture_output=True,text=True,timeout=300)
+            try:
+                if result.returncode!=0:
+                    raise RuntimeError(f"{label} failed: {result.returncode}")
+                if exe==uninstall:
+                    # Inno's original uninstaller launches a temporary copy.
+                    # Waiting for the original EXE alone is not completion.
+                    def completed():
+                        contents=closed_log(log)
+                        return bool(contents and "Uninstallation process succeeded." in contents
+                            and not uninstall.exists() and not service.exists()
+                            and run_cmd("sc.exe","query",NAME,check=False).returncode==1060)
+                    wait(completed,120)
+                else:
+                    wait(lambda:closed_log(log) is not None,30)
+            except Exception:
+                try:
+                    contents=closed_log(log)
+                    if contents:
+                        print(contents[-12000:].encode("ascii",errors="backslashreplace").decode("ascii"),flush=True)
+                except OSError:
+                    pass
+                raise
 
         def safe_pending():
             try:
@@ -115,13 +148,15 @@ def run_installer(setup, profile, token, receipt_ids, outage, restore):
             evidence["reinstall_recovered_receipts"]=len(pending)
             invoke(uninstall,"uninstall")
             wait(lambda:run_cmd("sc.exe","query",NAME,check=False).returncode==1060,60)
-            assert not service.exists()
+            assert not service.exists() and not uninstall.exists()
+            evidence["uninstaller_child_completed"]=True
             assert config.read_bytes()==original_cfg and credential.read_bytes()==original_blob
             assert read_rows(queue,"PRAGMA integrity_check")==[("ok",)]
             evidence["uninstalled_service_and_binaries"]=True
             evidence["uninstall_retained_profile_and_queue"]=True
             evidence["passed"]=True
         finally:
+            print("Installer lifecycle evidence: "+json.dumps(evidence),flush=True)
             if offline:
                 restore()
             if uninstall.exists():
