@@ -198,3 +198,30 @@ PLC/API, including a confirmed offline backlog and exact receipt recovery.
 This is a preview: no Authenticode signing, rollback/downgrade acceptance,
 physical reboot or real factory acceptance yet. Current cloud credentials are
 not modified or embedded into the installer.
+
+
+Phase 4.4.2 -- installed production service management GUI:
+Open "ForgeOS Gateway (Uretim Servisi)" in the Start menu (administrator
+elevation required). The simulation shortcut remains separate.
+Enter the existing ERP tenant/factory/gateway IDs, secure OPC UA and HTTPS
+addresses, application URI, certificate/key files and polling interval. Add
+machine IDs and NodeIds in the tag table. Save the profile; selected trust
+material is copied by content hash into the protected ProgramData directory.
+The existing queue/profile binding still refuses changed routing or trust
+material once bound. No queue deletion or migration is offered.
+"Baglantiyi test et ve token'i kaydet" performs read-only encrypted OPC UA
+and HTTPS readiness, scoped Gateway auth, and actual service-account DPAPI
+provisioning. The masked token field is cleared; no Supabase secret is needed.
+"Otomatik servisi baslat" enables SCM auto-start, starts the service, and
+shows its SCM/worker status; the worker repeats credential and trust checks.
+"Servisi durdur" requests cooperative shutdown; auto-start remains configured
+for the next boot. Close the UI without stopping the service if desired.
+Settings are locked while the service is running. A stored credential file
+indicator is not a proof of decryptability or telemetry delivery; verify live
+data from the ERP web panel. No certificate rotation or profile migration
+with a bound queue is offered; protected unused imported files are retained.
+The CI installer test uses the same administration controller with disposable
+PLC/API, verifies token rejection and actual service delivery/start/stop,
+and launches the installed elevated GUI to verify the saved profile and
+mapping table. It is not a complete manual UI usability or reboot test.
+Supabase project configuration and physical factory acceptance remain separate.
