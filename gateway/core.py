@@ -153,6 +153,8 @@ class StoreAndForward:
             message_id TEXT PRIMARY KEY, payload TEXT NOT NULL, created_at TEXT NOT NULL,
             moved_at TEXT NOT NULL, attempts INTEGER NOT NULL, last_error TEXT NOT NULL)""")
         self.db.execute("CREATE INDEX IF NOT EXISTS ix_outbound_lane_ready ON outbound(lane,error_blocked,retry_after,lease_until,created_at)")
+        # MQTT admission counts durable unexpired leases, including orphaned leases.
+        self.db.execute("CREATE INDEX IF NOT EXISTS ix_outbound_active_lease ON outbound(lease_until) WHERE lease_until IS NOT NULL")
         if self.audit_enabled:
             self.db.execute("""CREATE TABLE IF NOT EXISTS gateway_audit (
                 event_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -392,7 +394,8 @@ class StoreAndForward:
             if i<len(history): out.append(history[i])
         return out[:limit]
 
-    def claim(self, lane: str, limit: int, worker_id: str, lease_seconds: float = 45) -> list[tuple[str, dict[str, Any]]]:
+    def claim(self, lane: str, limit: int, worker_id: str, lease_seconds: float = 45, *,
+              active_lease_cap: int | None = None) -> list[tuple[str, dict[str, Any]]]:
         if lane not in {"live","history"}: raise ValueError("Unknown outbound lane")
         self.refresh_lanes()
         now=time.time()
@@ -402,6 +405,17 @@ class StoreAndForward:
             lock_acquired_ns=time.monotonic_ns() if self.audit_enabled else None
             self.db.execute("BEGIN IMMEDIATE")
             try:
+                if active_lease_cap is not None:
+                    if type(active_lease_cap) is not int or active_lease_cap < 1:
+                        raise ValueError("active_lease_cap must be a positive integer")
+                    # Clamp inside the same SQLite write transaction as claiming.
+                    # A previous interrupted or partially claimed batch may still
+                    # own an unexpired lease even after the in-memory lock is free.
+                    active = self.db.execute("SELECT count(*) FROM outbound WHERE lease_until>?", (now,)).fetchone()[0]
+                    limit = max(0, min(limit, active_lease_cap - active))
+                    if not limit:
+                        self.db.commit()
+                        return []
                 rows=self.db.execute("SELECT message_id,payload FROM outbound WHERE lane=? AND error_blocked=0 AND retry_after<=? AND (lease_owner IS NULL OR lease_until<=?) ORDER BY created_at,message_id LIMIT ?",(lane,now,now,limit)).fetchall()
                 claimed=[]
                 lease_until_by_id={} if self.audit_enabled else None
@@ -930,14 +944,16 @@ class MqttDelivery:
 
     def _claim_fair(self, owner: str):
         cap = self.max_inflight
+        def claim(lane, limit):
+            return self.store.claim(lane, limit, owner, self.lease_seconds, active_lease_cap=cap)
         if cap == 1:
             first, second = ("live", "history") if getattr(self, "_next_single_lane", "live") == "live" else ("history", "live")
             self._next_single_lane = second
-            claimed = self.store.claim(first, 1, owner, self.lease_seconds)
-            return claimed or self.store.claim(second, 1, owner, self.lease_seconds)
-        live = self.store.claim("live", max(1, cap // 2), owner, self.lease_seconds)
-        history = self.store.claim("history", max(1, cap - len(live)), owner, self.lease_seconds)
-        claimed_live = self.store.claim("live", max(0, cap - len(live) - len(history)), owner, self.lease_seconds) if len(live) + len(history) < cap else []
+            claimed = claim(first, 1)
+            return claimed or claim(second, 1)
+        live = claim("live", max(1, cap // 2))
+        history = claim("history", max(1, cap - len(live)))
+        claimed_live = claim("live", max(0, cap - len(live) - len(history))) if len(live) + len(history) < cap else []
         live.extend(claimed_live)
         selected = []
         for index in range(max(len(live), len(history))):

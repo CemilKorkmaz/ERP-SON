@@ -60,7 +60,9 @@ def test_gateway_persists_batch_of_valid_application_acks_before_counting_them()
                 payload["message_id"] = mid
             self.deleted = set()
             self.claimed = set()
-        def claim(self, lane, limit, worker_id, lease_seconds):
+        def claim(self, lane, limit, worker_id, lease_seconds, *, active_lease_cap=None):
+            if active_lease_cap is not None:
+                limit = max(0, min(limit, active_lease_cap - len(self.claimed - self.deleted)))
             selected = [row for row in self.rows
                 if row[0] not in self.deleted and row[0] not in self.claimed][:limit]
             self.claimed.update(mid for mid, _payload in selected)
