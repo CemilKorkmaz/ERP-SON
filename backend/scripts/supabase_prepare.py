@@ -17,6 +17,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.pool import NullPool
 
 from backend.scripts import supabase_candidate as candidate
+from backend.scripts.supabase_runtime_policy import classify_runtime_policies
 from backend.scripts.supabase_vault import Vault
 
 # The original deployment is permanently excluded from this fresh-install tool.
@@ -90,12 +91,15 @@ def _inspect(conn):
             or any(r[1] not in ("r", "p", "i", "I", "S") for r in rows)):
         raise PreparationError("nonempty_or_unrecognized_public_schema")
     versions = _execute(conn, "SELECT version_num FROM public.alembic_version").scalars().all()
-    policies = _execute(conn, """SELECT tablename, roles::text[], cmd FROM pg_catalog.pg_policies
+    policies = _execute(conn, """SELECT tablename, policyname, roles::text[], cmd, permissive, qual, with_check FROM pg_catalog.pg_policies
         WHERE schemaname='public'""").all()
+    baseline, runtime_state = classify_runtime_policies(policies)
     if (versions != [candidate.EXPECTED_REVISION]
-            or len(policies) != len(POLICY_TABLES)
-            or {r[0] for r in policies} != POLICY_TABLES
-            or any(r[1] != ["authenticated"] or r[2] != "SELECT" for r in policies)):
+            or runtime_state == "unrecognized"
+            or len(baseline) != len(POLICY_TABLES)
+            or {r[0] for r in baseline} != POLICY_TABLES
+            or any(r[2] != ["authenticated"] or r[3] != "SELECT"
+                   or r[4] != "PERMISSIVE" for r in baseline)):
         raise PreparationError("existing_schema_revision_or_policies_unrecognized")
     return "prepared"
 
