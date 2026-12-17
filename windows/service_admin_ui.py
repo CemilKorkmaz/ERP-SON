@@ -10,6 +10,7 @@ import tkinter as tk
 from tkinter import filedialog, ttk
 
 from windows.service_admin import InstalledService, CERT_FIELDS
+from windows.commissioning import read_draft
 
 FIELDS = [
     ("tenant_id","Şirket kimliği"),("factory_id","Fabrika kimliği"),
@@ -93,6 +94,9 @@ class ServiceApp:
         self.controls.append(entry)
         buttons=ttk.Frame(actions)
         buttons.pack(fill="x",pady=(6,0))
+        import_btn=ttk.Button(buttons,text="ERP profili al",command=self.import_draft)
+        import_btn.pack(side="left",padx=3)
+        self.controls.append(import_btn)
         self.save_btn=ttk.Button(buttons,text="Profili kaydet",command=self.save)
         self.test_btn=ttk.Button(buttons,text="Bağlantıyı test et ve token'ı kaydet",command=self.test)
         self.start_btn=ttk.Button(buttons,text="Otomatik servisi başlat",command=self.start)
@@ -113,6 +117,26 @@ class ServiceApp:
         for machine in profile.get("machines",[]):
             for tag in machine["tags"]:
                 self.tree.insert("","end",values=(machine["machine_id"],tag["name"],tag["node_id"]))
+
+    def import_draft(self):
+        if self.busy or self.state!=1: return
+        path=filedialog.askopenfilename(parent=self.root,filetypes=[("JSON","*.json")])
+        if not path: return
+        self.load_draft(path)
+
+    def load_draft(self,path):
+        if self.busy or self.state!=1: return False
+        try:
+            profile=read_draft(path)
+        except Exception:
+            self.status.set("Geçersiz ERP profil taslağı. Yalnız kayıt aracından çıkan JSON dosyasını seçin.")
+            return False
+        # Do not save or start anything. Existing profile/queue stays intact until
+        # the operator selects local trust files and passes the usual save guard.
+        self.token.set("")
+        self.load(profile)
+        self.status.set("ERP profili alındı. Yerel sertifika ve anahtarları seçin; ardından profili kaydedin.")
+        return True
 
     def changed(self,*_):
         if hasattr(self,"status") and not self.busy:
@@ -240,6 +264,7 @@ class ServiceApp:
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("--smoke-report",type=Path)
+    p.add_argument("--smoke-draft",type=Path)
     args=p.parse_args()
     root=tk.Tk()
     root.withdraw()
@@ -253,6 +278,14 @@ def main():
                 evidence={"passed":app.state==1 and app.saved is not None
                     and app.prepared() and len(app.tree.get_children())>=1
                     and str(app.save_btn["state"])=="normal"}
+                if args.smoke_draft:
+                    before=admin.read_profile()
+                    imported=app.load_draft(args.smoke_draft)
+                    after=admin.read_profile()
+                    evidence["draft_imported_without_save"]=bool(imported and
+                        app.payload()==read_draft(args.smoke_draft) and
+                        not app.prepared() and before==after and not app.token.get())
+                    evidence["passed"]=evidence["passed"] and evidence["draft_imported_without_save"]
                 args.smoke_report.write_text(json.dumps(evidence),encoding="utf-8")
                 app.close()
             root.after(1800,smoke)

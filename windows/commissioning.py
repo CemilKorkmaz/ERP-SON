@@ -39,7 +39,26 @@ def certificate(path):
 
 
 def validate(path):
-    config = json.loads(Path(path).read_text(encoding="utf-8"))
+    return validate_config(json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+def read_draft(path):
+    with Path(path).open("rb") as stream:
+        body=stream.read(262145)
+    if len(body)>262144:
+        raise ValueError("Draft too large")
+    def unique(items):
+        result={}
+        for key,value in items:
+            if key in result:
+                raise ValueError("Duplicate draft key")
+            result[key]=value
+        return result
+    return validate_config(json.loads(body,object_pairs_hook=unique),draft=True)
+
+
+def validate_config(config, *, draft=False):
+    """Drafts are non-secret UI imports, never eligible for ingestion or saving."""
     if not isinstance(config, dict) or set(config) != FIELDS:
         raise ValueError("Unexpected commissioning fields")
     for key in ("tenant_id", "factory_id", "gateway_id"):
@@ -56,20 +75,26 @@ def validate(path):
                 or (key == "endpoint" and url.port is None)
                 or (key == "backend_url" and url.path not in ("", "/"))):
             raise ValueError("Invalid secure endpoint")
-    if not isinstance(config["application_uri"], str) or not config["application_uri"].startswith("urn:"):
+    if (not isinstance(config["application_uri"], str) or not config["application_uri"].startswith("urn:")
+            or not 5 <= len(config["application_uri"]) <= 500
+            or any(c.isspace() or ord(c) < 32 for c in config["application_uri"])):
         raise ValueError("Expected client application URN")
-    for key in ("client_certificate", "client_private_key", "server_certificate", "https_ca_file"):
-        value = config[key]
-        if key == "https_ca_file" and value is None:
-            continue
-        if not isinstance(value, str) or not Path(value).is_absolute() or not Path(value).is_file():
-            raise ValueError("Certificate/key must be an existing absolute file path")
-    client_cert = certificate(config["client_certificate"])
-    certificate(config["server_certificate"])
-    uris = client_cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(
-        x509.UniformResourceIdentifier)
-    if config["application_uri"] not in uris:
-        raise ValueError("Client certificate application URI mismatch")
+    if draft:
+        if any(config[key] != "" for key in ("client_certificate", "client_private_key", "server_certificate")) or config["https_ca_file"] is not None:
+            raise ValueError("Draft must not include certificate paths")
+    else:
+        for key in ("client_certificate", "client_private_key", "server_certificate", "https_ca_file"):
+            value = config[key]
+            if key == "https_ca_file" and value is None:
+                continue
+            if not isinstance(value, str) or not Path(value).is_absolute() or not Path(value).is_file():
+                raise ValueError("Certificate/key must be an existing absolute file path")
+        client_cert = certificate(config["client_certificate"])
+        certificate(config["server_certificate"])
+        uris = client_cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(
+            x509.UniformResourceIdentifier)
+        if config["application_uri"] not in uris:
+            raise ValueError("Client certificate application URI mismatch")
     interval = config["poll_interval_seconds"]
     if type(interval) is not int or not 1 <= interval <= 60:
         raise ValueError("Invalid polling interval")

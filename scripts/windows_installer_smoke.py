@@ -130,8 +130,14 @@ def run_installer(setup, profile, token, receipt_ids, outage, restore):
             evidence["admin_invalid_token_preserved"]=True
             gui=install/"Admin"/"ForgeOS-Gateway-Admin.exe"
             report=logs/"admin-ui.json"
-            p=subprocess.run([str(gui),"--smoke-report",str(report)],timeout=90)
-            assert p.returncode==0 and json.loads(report.read_text(encoding="utf-8"))["passed"]
+            draft=logs/"customer-commissioning-draft.json"
+            draft.write_text(json.dumps({**cfg,"client_certificate":"","client_private_key":"",
+                "server_certificate":"","https_ca_file":None}),encoding="utf-8")
+            p=subprocess.run([str(gui),"--smoke-report",str(report),"--smoke-draft",str(draft)],timeout=90)
+            gui_report=json.loads(report.read_text(encoding="utf-8"))
+            assert p.returncode==0 and gui_report["passed"] and gui_report["draft_imported_without_save"]
+            assert config.read_bytes()==original_cfg and credential.read_bytes()==original_blob
+            evidence["installed_admin_gui_imported_draft_without_save"]=True
             evidence["installed_admin_gui_loaded_profile"]=True
             before=set(receipt_ids())
             admin.start()
