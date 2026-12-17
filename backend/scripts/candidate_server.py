@@ -8,11 +8,13 @@ import sys
 from urllib.parse import urlsplit
 
 from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from sqlalchemy import text
 
 from backend.scripts import supabase_activate as activate
 from backend.scripts import supabase_candidate as candidate
+from backend.scripts import candidate_release as release
 
 
 def child_settings(env):
@@ -53,12 +55,16 @@ def child_settings(env):
     return config,origin,port,dist,ready
 
 
-def mount_frontend(app,dist,origin):
+def mount_frontend(app,dist,origin,info=None):
     host=urlsplit(origin).hostname
     app.add_middleware(TrustedHostMiddleware,allowed_hosts=[host,"localhost","127.0.0.1"])
     # No publicly exposed interactive API docs in the candidate distribution.
     app.router.routes[:]=[route for route in app.router.routes
                          if getattr(route,"path",None) not in ("/docs","/docs/oauth2-redirect","/redoc","/openapi.json")]
+    if info is not None:
+        @app.get("/api/deployment/info",include_in_schema=False)
+        def deployment_info():
+            return JSONResponse(info,headers={"Cache-Control":"no-store"})
     app.mount("/",StaticFiles(directory=dist,html=True),name="candidate_frontend")
 
 
@@ -83,6 +89,13 @@ async def run_server(app,port,ready):
 def main():
     try:
         config,origin,port,dist,ready=child_settings(os.environ)
+        info=None
+        expected=os.getenv("ERPSON_CANDIDATE_ARTIFACT_SHA256")
+        if expected is not None:
+            actual=release.artifact_digest(release.inventory(dist))
+            if actual!=expected:
+                raise activate.ActivationError("service_artifact_digest_mismatch")
+            info={"project_ref":config.project_ref,"artifact_sha256":actual}
         # Fresh read-only guard after frontend build, before importing the ERP
         # global engine. Phase 2 protected cloud-test preflight is not relaxed.
         activate.runtime_preflight(config)
@@ -90,7 +103,7 @@ def main():
         with engine.connect() as conn:
             if tuple(conn.execute(text("SELECT current_user,current_database()")).one())!=("erp_runtime","postgres"):
                 raise activate.ActivationError("application_engine_identity_mismatch")
-        mount_frontend(app,dist,origin)
+        mount_frontend(app,dist,origin,info)
         return asyncio.run(run_server(app,port,ready))
     except Exception:
         print("candidate_server_failed",file=sys.stderr)
