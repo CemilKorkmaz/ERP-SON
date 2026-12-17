@@ -36,7 +36,11 @@ class MemoryStore:
             body = _payload()
             self.rows[body["message_id"]] = body
 
-    def claim(self, lane, limit, worker_id, lease_seconds):
+    def claim(self, lane, limit, worker_id, lease_seconds, *, active_lease_cap=None):
+        if active_lease_cap is not None:
+            limit = max(0, min(limit, active_lease_cap - len(self.leases)))
+        if limit <= 0:
+            return []
         selected = []
         for message_id, payload in self.rows.items():
             if message_id in self.leases or self.retry_after.get(message_id, 0) > time.time():
@@ -558,3 +562,50 @@ def test_graceful_sender_stop_keeps_unacked_durable_record_and_releases_lease():
     assert store.attempts[message_id] == 1
     assert delivery._active == {}
     assert not delivery._send_lock.locked()
+
+
+def test_mqtt_partial_claim_failure_preserves_durable_global_inflight_cap(tmp_path, monkeypatch):
+    """A previous batch's committed lease must consume capacity after a recoverable failure."""
+    store = StoreAndForward(str(tmp_path / "partial-claim.sqlite3"))
+    try:
+        from datetime import datetime, timezone
+        for _ in range(6):
+            live = _payload()
+            live["timestamp"] = datetime.now(timezone.utc).isoformat()
+            store.enqueue(live)
+        for _ in range(6):
+            store.enqueue(_payload())
+        delivery = make_delivery(store, max_inflight=4)
+        real_claim = store.claim
+        calls = 0
+
+        def interrupted_claim(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise sqlite3.OperationalError("synthetic second lane claim failure")
+            return real_claim(*args, **kwargs)
+
+        monkeypatch.setattr(store, "claim", interrupted_claim)
+        with pytest.raises(sqlite3.OperationalError, match="second lane claim"):
+            delivery._claim_fair("abandoned")
+        # The first lane transaction really committed before the second failed.
+        assert store.metrics()["in_flight"] == 2
+        monkeypatch.setattr(store, "claim", real_claim)
+        recovered = delivery._claim_fair("recovery")
+        assert len(recovered) == 2
+        assert store.metrics()["in_flight"] == 4
+        assert delivery._claim_fair("no-capacity") == []
+        assert store.count() == 12
+
+        # Simulate expiration, not deletion; stable IDs become eligible again.
+        with store.lock:
+            store.db.execute("UPDATE outbound SET lease_until=? WHERE lease_owner=?",
+                             (time.time() - 1, "abandoned"))
+            store.db.commit()
+        retried = delivery._claim_fair("after-expiry")
+        assert len(retried) == 2
+        assert store.metrics()["in_flight"] == 4
+        assert store.count() == 12
+    finally:
+        store.close()
