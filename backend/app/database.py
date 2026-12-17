@@ -62,7 +62,8 @@ else:
         _connect_args["application_name"] = _application_name
     engine = create_engine(DATABASE_URL, connect_args=_connect_args,
         pool_size=POOL_SIZE, max_overflow=MAX_OVERFLOW, pool_timeout=POOL_TIMEOUT_SECONDS,
-        pool_pre_ping=True, pool_recycle=1800, pool_reset_on_return="rollback")
+        pool_pre_ping=True, pool_recycle=1800, pool_reset_on_return="rollback",
+        hide_parameters=os.getenv("APP_ENV", "").lower() == "production")
 
 
 def instrument_pool(target_engine, *, pool_size: int, max_overflow: int,
