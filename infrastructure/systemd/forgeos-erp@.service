@@ -1,0 +1,41 @@
+# Install manually as /etc/systemd/system/forgeos-erp@.service.
+# %i is a short trusted per-customer instance name, not a secret or project ref.
+[Unit]
+Description=ForgeOS ERP isolated customer service (%i)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=forgeos-%i
+Group=forgeos-%i
+WorkingDirectory=/opt/forgeos/%i/app
+ExecStart=/opt/forgeos/%i/app/.venv/bin/python -m backend.scripts.supabase_service run /opt/forgeos/%i/release
+LoadCredential=profile.fov:/etc/forgeos/%i/profile.fov
+LoadCredentialEncrypted=vault-passphrase:/etc/forgeos/%i/vault-passphrase.cred
+Environment=PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
+Restart=on-failure
+RestartSec=15
+TimeoutStartSec=240
+TimeoutStopSec=35
+KillMode=mixed
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
