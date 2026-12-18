@@ -204,7 +204,7 @@ def test_phase252_mqtt_profile_handoff_reaches_real_cli_from_fresh_shell_with_sy
     synthetic_exception_message = "SYNTHETIC_HANDOFF_EXCEPTION_DO_NOT_LEAK"
     expected_host = "127.0.0.1"
     prepare_env = {
-        "PATH": os.environ.get("PATH", os.defpath),
+        **({"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}), "PATH": os.environ.get("PATH", os.defpath),
         "HOME": str(home),
         "RUNNER_TEMP": str(runner_temp),
         "ERPSON_CLOUD_TEST_ENABLED": "true",
@@ -231,7 +231,7 @@ def test_phase252_mqtt_profile_handoff_reaches_real_cli_from_fresh_shell_with_sy
         assert stat.S_IMODE(profile_file.stat().st_mode) == 0o600
 
     (hook_dir / "sitecustomize.py").write_text("""\
-import builtins, json, os, socket, subprocess
+import asyncio, builtins, json, os, socket, subprocess
 from pathlib import Path
 profile_state = {
     "protected_mqtt_profile_enabled": os.getenv("ERPSON_CLOUD_GATEWAY_MQTT_E2E_ENABLED") == "1",
@@ -288,7 +288,7 @@ def fail_gateway_import(name, globals=None, locals=None, fromlist=(), level=0):
 builtins.__import__ = fail_gateway_import
 """, encoding="utf-8")
     shell_env = {
-        "PATH": os.environ.get("PATH", os.defpath),
+        **({"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}), "PATH": os.environ.get("PATH", os.defpath),
         "HOME": str(home),
         "TMPDIR": str(tmp_path),
         "RUNNER_TEMP": str(runner_temp),

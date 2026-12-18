@@ -1473,6 +1473,7 @@ class HttpDelivery:
         # batch, while the bounded ticket window prevents claimed live leases from piling up.
         self.live_sender_workers=max(1,min(self.max_concurrency-1,int(live_sender_workers)))
         self._live_ack_window=self.live_sender_workers+1
+        self._last_live_rtt_seconds = 0.0
         self._live_ack_slots=threading.BoundedSemaphore(self._live_ack_window)
         self._live_settlement_executor=ThreadPoolExecutor(max_workers=self._live_ack_window,
             thread_name_prefix="gateway-http-live-ack")
@@ -1675,6 +1676,40 @@ class HttpDelivery:
             worker_id=worker_id,request_fingerprint=request_fingerprint,events=[{
                 "event":event,"monotonic_ns":monotonic_ns,"duration_ms":duration_ms,
                 "context":context or {}}])
+
+    def should_group_live_scan(self, poll_interval: float, machines: int) -> bool:
+        """Under slow HTTP, avoid occupying the last worker with a partial batch.
+
+        Keep the first sender available immediately. The other sender can group
+        up to two scans, bounded by oldest enqueue age even if collection stops.
+        Never hold an alarm, retry, or full batch for another scan.
+        """
+        if (self.live_sender_workers < 2 or poll_interval <= 0 or machines < 1
+                or self._last_live_rtt_seconds <= poll_interval):
+            return False
+        with self._live_ack_condition:
+            if len(self._live_ack_tickets) < self.live_sender_workers - 1:
+                return False
+        target = min(self.batch_size, 2 * machines)
+        now = time.time()
+        with self.store.lock:
+            rows = self.store.db.execute(
+                "SELECT created_at, attempts, payload FROM outbound WHERE lane='live' "
+                "AND error_blocked=0 AND retry_after<=? AND (lease_owner IS NULL OR lease_until<=?) "
+                "ORDER BY created_at,message_id LIMIT ?", (now, now, target)).fetchall()
+        if not rows or len(rows) >= target:
+            return False
+        age = now - datetime.fromisoformat(rows[0][0]).timestamp()
+        if not 0 <= age < min(2.1, poll_interval + .1):
+            return False
+        for _, attempts, raw in rows:
+            if attempts:
+                return False
+            values = json.loads(raw).get("values", {})
+            if any(value for key, value in values.items()
+                   if key in {"alarm_active", "fault"} or key.endswith("_alarm")):
+                return False
+        return True
 
     def _claim_lane_batch(self,lane:str,limit:int,owner:str):
         if lane!="live":
@@ -2068,6 +2103,8 @@ class HttpDelivery:
                          "monotonic_ns":request_started_ns,"context":response_context}])
 
             response_status=int(response.status_code)
+            if lane == "live":
+                self._last_live_rtt_seconds = elapsed / 1000 if 200 <= response_status < 300 else 0.0
             completion=make_completion(response_received=True,response_status=response_status,
                 response=response,http_elapsed_ms=elapsed)
             return dispatch(completion)
@@ -2124,7 +2161,7 @@ def create_delivery(config: dict[str, Any], store: StoreAndForward, token: str |
 
 async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
                      metrics: GatewayMetrics | None = None,
-                     stop_event=None, *, configure_client=None) -> None:
+                     stop_event=None, *, configure_client=None, poll_complete=None) -> None:
     """Poll OPC UA until quiesced, then close the client with an explicit finite timeout."""
     import asyncio
     from asyncua import Client
@@ -2162,6 +2199,9 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
                 poll_start_drift_ms = (max(0.0, (poll_started - previous_poll_started - interval) * 1000)
                                        if previous_poll_started is not None else 0.0)
                 previous_poll_started = poll_started
+                if poll_complete is not None:
+                    poll_complete.clear()
+                read_any = False
                 for machine in config["machines"]:
                     machine_read_started = time.perf_counter()
                     if stopping(): break
@@ -2171,11 +2211,15 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
                         try:
                             dv = await client.get_node(tag["node_id"]).read_data_value()
                             values[tag["name"]] = dv.Value.Value
+                            read_any = True
                             if dv.SourceTimestamp:
                                 stamp = dv.SourceTimestamp.astimezone(timezone.utc)
                                 source_ts = max(source_ts, stamp) if source_ts else stamp
                             if not dv.StatusCode.is_good(): quality = "UNCERTAIN"
                         except asyncio.CancelledError:
+                            raise
+                        except (ConnectionError, asyncio.TimeoutError):
+                            if metrics: metrics.increment("opcua_read_error")
                             raise
                         except Exception:
                             if metrics: metrics.increment("opcua_read_error")
@@ -2201,12 +2245,18 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
                         store.audit_measurement("poll_elapsed_to_sample_ms", sample["message_id"], poll_elapsed_to_sample_ms)
                         store.enqueue(sample)
                         if metrics: metrics.increment("new"); metrics.mark_read()
+                if poll_complete is not None:
+                    poll_complete.set()
+                if not read_any and not stopping():
+                    raise ConnectionError("No OPC UA tags could be read")
                 if metrics: metrics.observe("poll_ms", (time.perf_counter()-poll_started)*1000)
                 if stopping(): break
                 await sleep_or_stop(interval)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if poll_complete is not None:
+                poll_complete.set()
             if stopping(): break
             if metrics: metrics.opcua_connected = False; metrics.increment("opcua_reconnect")
             reconnect_attempt += 1
@@ -2230,6 +2280,16 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
                     client.disconnect_socket()
                     if metrics: metrics.opcua_disconnect_fallback = True
             if metrics: metrics.opcua_connected = False
+
+
+async def _coalesce_live_poll(poll_complete, interval: float) -> None:
+    """Let one fast multi-machine scan share a request without waiting on a stalled PLC."""
+    import asyncio
+    if not poll_complete.is_set():
+        try:
+            await asyncio.wait_for(poll_complete.wait(), timeout=min(.1, interval))
+        except asyncio.TimeoutError:
+            pass
 
 
 def run_http_gateway(config_path: str, *, stop_requested: Callable[[], bool] | None = None,
@@ -2344,6 +2404,8 @@ def run_http_gateway(config_path: str, *, stop_requested: Callable[[], bool] | N
             except Exception as exc:
                 logging.error("gateway_sender_failed lane=%s category=%s",lane,type(exc).__name__)
                 return 0
+        poll_complete = asyncio.Event()
+        poll_complete.set()
         async def sender(lane:str):
             worker_id=f"{delivery.worker_id}:{lane}:{uuid.uuid4().hex[:8]}"
             interval=float(config.get("live_flush_interval_seconds",.25) if lane=="live" else config.get("flush_interval_seconds",1))
@@ -2351,13 +2413,23 @@ def run_http_gateway(config_path: str, *, stop_requested: Callable[[], bool] | N
                 if stop_event.is_set() and collector_stopped.is_set():
                     if store.count()==0 or time.monotonic()>=drain_deadline["at"]:
                         return
+                if lane == "live" and not stop_event.is_set():
+                    await _coalesce_live_poll(poll_complete, interval)
+                    if await asyncio.to_thread(delivery.should_group_live_scan,
+                            float(config.get("poll_interval_seconds", 2)), len(config["machines"])):
+                        await sleep_or_stop(min(.05, interval))
+                        continue
                 sent=await send_one(lane,worker_id)
                 if stop_event.is_set():
                     # Stop after the collector is quiescent only when the real durable queue is
                     # empty or the configured bounded drain window expires. Never fake an ACK.
                     await asyncio.sleep(min(.25,interval) if sent else min(.5,max(.05,interval)))
                 else:
-                    await sleep_or_stop(min(.05,interval) if sent else interval)
+                    if sent and lane == "live":
+                        # Check for work accumulated during HTTP latency immediately.
+                        await asyncio.sleep(0)
+                    else:
+                        await sleep_or_stop(min(.05,interval) if sent else interval)
         async def heartbeat_loop():
             interval=max(5.0,float(config.get("heartbeat_interval_seconds",30)))
             while not stop_event.is_set():
@@ -2428,7 +2500,9 @@ def run_http_gateway(config_path: str, *, stop_requested: Callable[[], bool] | N
                 mqtt_sender_lifecycle, interval=float(config.get("flush_interval_seconds",.25)),
                 drain_complete=mqtt_drain_complete, on_fatal=mqtt_sender_fatal)
         drain_deadline={"at":float("inf")}
-        collector=asyncio.create_task(poll_opcua(config,store,stats,stop_event,**({"configure_client":configure_client}
+        collector=asyncio.create_task(poll_opcua(config,store,stats,stop_event,
+            poll_complete=poll_complete if transport=="http" and len(config["machines"])>1 else None,
+            **({"configure_client":configure_client}
             if configure_client is not None else {})),name="opcua-collector")
         if transport=="mqtt":
             sender_tasks.append(asyncio.create_task(mqtt_sender(),name="mqtt-sender"))

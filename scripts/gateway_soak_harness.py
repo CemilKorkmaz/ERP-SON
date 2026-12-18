@@ -47,10 +47,24 @@ def _queue_depth(path: Path) -> dict:
 
 
 def _proc_sample(pid: int | None) -> dict[str, Any]:
-    """Return bounded Linux process metrics; unavailable values remain null."""
+    """Return bounded process metrics; unavailable values remain null."""
     if not isinstance(pid, int) or pid <= 0:
         return {"available": False, "rss_bytes": None, "vms_bytes": None,
                 "thread_count": None, "fd_count": None, "cpu_time_seconds": None}
+    if os.name == "nt":
+        import psutil
+        try:
+            process = psutil.Process(pid)
+            # A Windows venv PID can refer to the launcher rather than the worker.
+            processes = [process] + process.children(recursive=True)
+            memory = [p.memory_info() for p in processes]
+            return {"available": True, "rss_bytes": sum(m.rss for m in memory),
+                    "vms_bytes": sum(m.vms for m in memory),
+                    "thread_count": sum(p.num_threads() for p in processes),
+                    "fd_count": sum(p.num_handles() for p in processes),
+                    "cpu_time_seconds": sum(sum(p.cpu_times()[:2]) for p in processes)}
+        except psutil.Error:
+            return _proc_sample(None)
     try:
         status = Path(f"/proc/{pid}/status").read_text(encoding="ascii")
         values = {}
@@ -218,6 +232,7 @@ def _resource_report(rows: list[dict], generation_ended: float, final_queue: dic
         metrics["availability"] = bool(selected) and all(x.get("available") is True for x in selected)
         metrics["sample_count"] = len(selected)
         metrics["warmup_window_seconds"] = round(warmup_end, 3)
+        metrics["fd_count"]["unit"] = "windows_handles" if os.name == "nt" else "file_descriptors"
         result[process_name] = metrics
     post_drain_row = next((row for row in reversed(rows)
         if row.get("phase") == "drain" and row.get("queue", {}).get("total") == 0

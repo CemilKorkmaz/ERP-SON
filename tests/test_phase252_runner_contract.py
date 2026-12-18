@@ -2050,7 +2050,7 @@ def test_runner_startup_dependencies_import_in_clean_process_without_database_co
         }, sort_keys=True))
     """)
     clean_env = {
-        "PATH": os.environ.get("PATH", os.defpath),
+        **({"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}), "PATH": os.environ.get("PATH", os.defpath),
         "HOME": str(home),
         "TMPDIR": str(tmp_path),
         "RUNNER_TEMP": str(tmp_path),
@@ -2089,7 +2089,7 @@ def test_real_protected_cli_sanitizes_startup_import_failure_without_workload_or
     dsn = ("postgresql+psycopg://phase252_test:" + private_db_password
         + "@127.0.0.1:5432/phase252_synthetic?sslmode=disable")
     (hook_dir / "sitecustomize.py").write_text(textwrap.dedent("""\
-        import builtins, json, os, socket, subprocess
+        import asyncio, builtins, json, os, socket, subprocess
         from pathlib import Path
         state_path = Path(os.environ["PHASE252_STARTUP_PROBE_STATE"])
         state = {"database_connection_attempts": 0, "database_engine_attempts": 0,
@@ -2136,7 +2136,7 @@ def test_real_protected_cli_sanitizes_startup_import_failure_without_workload_or
     workdir = runner_temp / "phase252-gateway-mqtt"
     tested_commit = "e1a86c1df4870461b0e0f9c162b6d7e48da52284"
     env = {
-        "PATH": os.environ.get("PATH", os.defpath),
+        **({"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}), "PATH": os.environ.get("PATH", os.defpath),
         "HOME": str(home),
         "TMPDIR": str(tmp_path),
         "RUNNER_TEMP": str(runner_temp),

@@ -131,7 +131,7 @@ def test_stopped_server_reproduces_connection_failure_and_readiness_fails_fast()
         assert start_fixture_server(ctx) == 200
         stop_fixture_server(ctx)
         with pytest.raises(httpx.ConnectError) as transport_exc:
-            httpx.get(ctx["api_url"] + "/ready", timeout=.3, trust_env=False)
+            httpx.get(ctx["api_url"] + "/ready", timeout=5, trust_env=False)
         assert type(transport_exc.value).__name__ == "ConnectError"
         with pytest.raises(ApiFixtureLifecycleError) as exc_info:
             verify_fixture_readiness(ctx)

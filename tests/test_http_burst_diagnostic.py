@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import json
 from pathlib import Path
 import subprocess
@@ -189,7 +190,7 @@ def test_safe_sqlstate_failure_stage_reporting_drops_untrusted_text():
 
 def test_cloud_environment_requires_existing_protected_write_credentials_for_diagnostic(tmp_path):
     env = {
-        "RUNNER_TEMP": str(tmp_path),
+        **({"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}), "RUNNER_TEMP": str(tmp_path),
         "ERPSON_CLOUD_TEST_ENABLED": "true",
         "ERPSON_SUPABASE_PROJECT_REF": "dycumykhciwzplyiqftz",
         "ERPSON_EXPECTED_DB_HOST": "db.example.invalid",

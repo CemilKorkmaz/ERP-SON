@@ -5,6 +5,7 @@ HTTP sender, batch construction, retry logic, SQLite leases and ACK deletions. I
 contains no PostgreSQL client; all persistence occurs through the real FastAPI HTTP endpoint.
 """
 from __future__ import annotations
+from gateway_test_process import launch_gateway
 
 import asyncio
 import json
@@ -158,7 +159,8 @@ def seed_historical_queue(sqlite_path: Path, manifest_path: Path, machine_ids: t
     return ids
 
 
-def queue_snapshot(sqlite_path: Path, historical_ids: set[str] | None = None) -> dict:
+def queue_snapshot(sqlite_path: Path, historical_ids: set[str] | None = None, *,
+                   monitor_only: bool = False) -> dict:
     """Read safe queue counts plus private audit evidence; raw IDs stay in this process."""
     if not sqlite_path.is_file():
         return {"exists": False, "total": None, "history": None, "live": None, "blocked": None,
@@ -184,9 +186,17 @@ def queue_snapshot(sqlite_path: Path, historical_ids: set[str] | None = None) ->
             in_flight_batches = int(connection.execute(
                 "SELECT count(DISTINCT lease_owner) FROM outbound WHERE lease_until>? AND lease_owner IS NOT NULL",
                 (time.time(),)).fetchone()[0])
-            audit_rows = connection.execute("""SELECT event,message_id,recorded_at,monotonic_ns,duration_ms,
-                remote_utc,batch_fingerprint,lane,context_json FROM gateway_audit ORDER BY event_id""").fetchall()
-            audit = [row[:3] for row in audit_rows]
+            # The periodic monitor needs the full ID populations but never consumes the
+            # per-stage JSON. Decode that once after shutdown, including every ACK.
+            if monitor_only:
+                audit_rows = ()
+                audit = connection.execute("""SELECT event,message_id,recorded_at
+                    FROM gateway_audit WHERE event IN ('generated','claimed','source_read',
+                    'acknowledged','duplicate_ack') ORDER BY event_id""").fetchall()
+            else:
+                audit_rows = connection.execute("""SELECT event,message_id,recorded_at,monotonic_ns,duration_ms,
+                    remote_utc,batch_fingerprint,lane,context_json FROM gateway_audit ORDER BY event_id""").fetchall()
+                audit = [row[:3] for row in audit_rows]
             timing_audit = []
             for row in audit_rows:
                 try:
@@ -486,7 +496,7 @@ async def run_gateway_backlog(*, sqlite_path: Path, manifest_path: Path, config_
     runner_resource_samples = []
     final = {}
     try:
-        process = subprocess.Popen([sys.executable, str(ROOT / "gateway/core.py"),
+        process = launch_gateway([sys.executable, str(ROOT / "gateway/core.py"),
                                     "--config", str(config_path)], cwd=ROOT, env=child_env,
                                    stdin=subprocess.DEVNULL, stdout=log_stream, stderr=subprocess.STDOUT)
         outcome = "running"
@@ -495,7 +505,7 @@ async def run_gateway_backlog(*, sqlite_path: Path, manifest_path: Path, config_
             if process.poll() is not None:
                 outcome = "gateway_exited_before_stop"
                 break
-            snapshot = queue_snapshot(sqlite_path, history_ids)
+            snapshot = await asyncio.to_thread(queue_snapshot, sqlite_path, history_ids, monitor_only=True)
             if len(runner_resource_samples) < 1024:
                 runner_resource_samples.append(_runner_resource_sample(process.pid))
             elapsed = time.monotonic() - started

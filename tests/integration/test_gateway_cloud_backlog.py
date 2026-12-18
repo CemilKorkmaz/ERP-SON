@@ -1,5 +1,6 @@
 """Phase 2.3.2 secret-free full Gateway backlog regression on disposable PostgreSQL 17."""
 from __future__ import annotations
+from gateway_test_process import launch_gateway
 
 import asyncio
 from contextlib import closing
@@ -2485,7 +2486,7 @@ uvicorn.run(main.app, host='127.0.0.1', port=int(os.environ['PHASE242_API_PORT']
     api_process = None
     try:
         with (tmp_path / "phase242_api.log").open("wb") as api_log:
-            api_process = subprocess.Popen([sys.executable, str(api_script)], cwd=ROOT,
+            api_process = launch_gateway([sys.executable, str(api_script)], cwd=ROOT,
                 env=api_env, stdin=subprocess.DEVNULL, stdout=api_log, stderr=subprocess.STDOUT)
         ctx["phase242_api_process"] = api_process
         api_url = f"http://127.0.0.1:{api_port}"
@@ -3338,7 +3339,45 @@ def _window_resource_samples(pid: int, start: float, duration: float, store_path
     return rss_values, cpu_values, inflight_values
 
 
+def _test_broker_action(action, container):
+    local = os.getenv("ERPSON_WINDOWS_TEST_BROKER")
+    if os.name != "nt" or not local:
+        subprocess.run(["docker", action, container], check=True, capture_output=True, text=True)
+        return
+    import psutil
+    root = Path(local).resolve(strict=True)
+    config = root / "broker" / "mqtt.conf"
+    executable = root / "mqtt" / "mosquitto.exe"
+    pid_file = root / "broker.pid"
+    if (Path(os.environ["MQTT_DATA_DIR"]).resolve() != root / "broker" / "data"
+            or os.environ["MQTT_HOST"] != "127.0.0.1"
+            or f"listener {int(os.environ['MQTT_PORT'])} 127.0.0.1" not in config.read_text().splitlines()):
+        raise ValueError("Expected an isolated loopback test broker")
+    if action == "stop":
+        broker = psutil.Process(int(pid_file.read_text()))
+        if Path(broker.exe()) != executable or broker.cmdline()[1:] != ["-c", str(config)]:
+            raise RuntimeError("Unexpected test broker process")
+        broker.terminate()
+        broker.wait(10)
+    elif action == "start":
+        child = subprocess.Popen([str(executable), "-c", str(config)], cwd=executable.parent,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW)
+        pid_file.write_text(str(child.pid))
+    else:
+        raise ValueError(action)
+
+
 def _proc_resource_sample(pid: int):
+    if os.name == "nt":
+        import psutil
+        try:
+            process = psutil.Process(pid)
+            workers = [process] + process.children(recursive=True)
+            return {"rss_bytes": sum(p.memory_info().rss for p in workers),
+                    "cpu_seconds": sum(sum(p.cpu_times()[:2]) for p in workers)}
+        except psutil.Error:
+            return None
     try:
         status = Path(f"/proc/{pid}/status").read_text()
         stat = Path(f"/proc/{pid}/stat").read_text().split()
@@ -3579,7 +3618,7 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         "DATABASE_URL", "ERPSON_PG_TEST_URL", "ERPSON_CI_ROLE_TEST_URL", "PGPASSWORD"))
 
     def start_gateway(path=config_path, output_log=log_path):
-        return subprocess.Popen([sys.executable, str(ROOT / "gateway/core.py"), "--config", str(path)],
+        return launch_gateway([sys.executable, str(ROOT / "gateway/core.py"), "--config", str(path)],
             cwd=ROOT, env=gateway_env, stdin=subprocess.DEVNULL,
             stdout=output_log.open("ab"), stderr=subprocess.STDOUT)
 
@@ -3787,7 +3826,7 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         # restore the broker, and restart a new Gateway process on the exact same SQLite file.
         docker_name = os.environ["ERPSON_MQTT_TEST_CONTAINER"]
         before_outage = read_source_ids()
-        subprocess.run(["docker", "stop", docker_name], check=True, capture_output=True, text=True)
+        _test_broker_action("stop", docker_name)
         outage_start = time.monotonic()
         outage_deadline = outage_start + 120.0
         proc_samples = []
@@ -3835,7 +3874,7 @@ def test_phase251_real_mqtt_postgres_transport_contract(real_api_postgres, tmp_p
         broker_data = Path(os.environ["MQTT_DATA_DIR"])
         for persistence_file in broker_data.glob("mosquitto.db*"):
             persistence_file.unlink()
-        subprocess.run(["docker", "start", docker_name], check=True, capture_output=True, text=True)
+        _test_broker_action("start", docker_name)
         assert _wait_until(lambda: consumer.connected.is_set(), 20), "consumer did not reconnect after broker restart"
         current_stage = "mqtt_offline_backlog_recovery"
         scenario_status["mqtt_broker_session_loss_reconnected"] = "passed"

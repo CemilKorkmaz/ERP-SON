@@ -29,7 +29,7 @@ def _synthetic_inputs(tmp_path: Path, *, opcua_authorization: str | None = "true
                     Path(certifi.where()).read_text(), re.S)
     assert pem
     env = {
-        "PATH": os.environ.get("PATH", ""),
+        **({"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}), "PATH": os.environ.get("PATH", ""),
         "RUNNER_TEMP": str(tmp_path),
         "ERPSON_CLOUD_TEST_ENABLED": "true",
         "ERPSON_SUPABASE_PROJECT_REF": EXPECTED_REF,
@@ -90,7 +90,7 @@ def _fresh_shell_guard(env_file: Path) -> tuple[int, dict, str]:
                "--check-startup-guard")
     # env -i semantics: preparation-step variables are absent; the workflow-created file alone
     # supplies the recovery contract, as in the later Actions step.
-    env = {"PATH": os.environ.get("PATH", ""), "ENV_FILE": str(env_file), "WORKSPACE": str(ROOT)}
+    env = {**({"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}), "PATH": os.environ.get("PATH", ""), "ENV_FILE": str(env_file), "WORKSPACE": str(ROOT)}
     result = subprocess.run(["bash", "-c", command], cwd=ROOT, env=env,
                             capture_output=True, text=True, check=False)
     parsed = json.loads(result.stdout)
@@ -127,7 +127,7 @@ def _fresh_shell_soak_guard(env_file: Path) -> tuple[int, dict, str]:
     command = ("set -euo pipefail; source \"$ENV_FILE\"; cd \"$WORKSPACE\"; "
                f"exec {shlex.quote(sys.executable)} "
                "scripts/cloud_gateway_soak_e2e.py --check-startup-guard")
-    env = {"PATH": os.environ.get("PATH", ""), "ENV_FILE": str(env_file), "WORKSPACE": str(ROOT)}
+    env = {**({"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}), "PATH": os.environ.get("PATH", ""), "ENV_FILE": str(env_file), "WORKSPACE": str(ROOT)}
     result = subprocess.run(["bash", "-c", command], cwd=ROOT, env=env,
         capture_output=True, text=True, check=False)
     return result.returncode, json.loads(result.stdout), result.stdout + result.stderr
@@ -233,7 +233,7 @@ def test_disabled_recovery_profile_and_other_profiles_keep_their_budget_contract
 
 def test_startup_guard_reports_fixed_failures_without_exposing_values(tmp_path):
     env = {
-        "PATH": os.environ.get("PATH", ""),
+        **({"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}), "PATH": os.environ.get("PATH", ""),
         "ERPSON_CLOUD_TEST_ENABLE": "0",
         "ERPSON_SUPABASE_PROJECT_REF": "wrong-synthetic-project",
         "ERPSON_CLOUD_OPCUA_E2E_ENABLED": "no",

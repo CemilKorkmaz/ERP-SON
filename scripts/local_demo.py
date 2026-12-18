@@ -100,8 +100,17 @@ def ready():
 def start():
     env = environment()
     for port in (4840, 8000, 8001, 5173):
-        with socket.socket() as sock:
-            sock.bind((HOST, port))
+        # Windows may briefly keep a just-stopped demo's port in TIME_WAIT.
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                with socket.socket() as sock:
+                    sock.bind((HOST, port))
+                break
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 10048 or time.monotonic() >= deadline:
+                    raise RuntimeError(f"Cannot bind demo port {HOST}:{port}") from exc
+                time.sleep(0.5)
     subprocess.run(["node", "-e", "process.exit(+process.versions.node.split('.')[0]<20?1:0)"],
                    check=True, env=env)
     for folder in (DATA, LOG, STATE.parent):
@@ -116,6 +125,11 @@ def start():
         config = json.loads(Path("gateway/config.example.json").read_text(encoding="utf8"))
         config.update(transport="http", endpoint=ENDPOINT, source="simulation",
                       backend_url=f"http://{HOST}:8000", sqlite_path=".demo-data/queue.sqlite3")
+        from simulator.server import ALARM_EVENTS
+        for machine in config["machines"]:
+            for event in ALARM_EVENTS:
+                tag = f"{event}_alarm"
+                machine["tags"].append({"name": tag, "node_id": f"ns=2;s={machine['machine_id']}.{tag}"})
         (DATA / "config.json").write_text(json.dumps(config), encoding="utf8")
         expected = {m["machine_id"] for m in config["machines"]}
         with sqlite3.connect(DB) as db:
