@@ -10,3 +10,4 @@ psycopg[binary]==3.2.3
 tzdata==2024.2
 alembic==1.14.0
 PyJWT[crypto]==2.10.1
+psutil==7.0.0

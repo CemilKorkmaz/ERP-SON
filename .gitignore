@@ -19,3 +19,6 @@ gateway-data/
 .env.cloud.local.*
 gateway/config.phase22-cloud.json
 .DS_Store
+
+.demo-venv/
+.demo-data/

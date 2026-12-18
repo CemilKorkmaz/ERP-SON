@@ -53,9 +53,9 @@ ile repo kökünden:
 .\start-demo.ps1
 ```
 
-macOS/Linux: `bash start-demo.sh`. Panel http://localhost:5173.
+macOS/Linux: `bash start-demo.sh`. Demo ready mesajından sonra panel http://127.0.0.1:5173 adresinde açılır.
 Sıcaklıkların değiştiğini, alarmları ve geçmiş değerleri kontrol et.
-Demo yalnız yerel ağda/izole bilgisayarda çalıştırılmalı. Durdurma:
+Demo yalnız bu bilgisayara bağlanır. Yerel veriler .demo-data altında korunur. Temiz bir kaynak klasörü kullanın. Durdurma:
 `stop-demo.ps1` veya `bash stop-demo.sh`. Ayrıntı
 [WINDOWS_SETUP.md](WINDOWS_SETUP.md) ve [MACOS_SETUP.md](MACOS_SETUP.md).
 

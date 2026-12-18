@@ -27,7 +27,7 @@ VERSION="1.0.0-pilot.1"
 SOURCE="ERP-SON-source.zip"
 INSTALLER="ForgeOS-Gateway-Setup.exe"
 ALLOWED_ENV={".env.example",".env.cloud.example"}
-FORBIDDEN_DIRS={".git","node_modules",".venv","__pycache__","gateway-data","production-data","dist","build"}
+FORBIDDEN_DIRS={".git","node_modules",".venv","__pycache__","gateway-data",".demo-data",".demo-venv",".demo-pids",".demo-logs","production-data","dist","build"}
 FORBIDDEN_SUFFIXES={".pem",".key",".crt",".pfx",".p12",".fov",".cred",".db",".sqlite",".sqlite3",".exe",".zip",".dpapi"}
 
 
