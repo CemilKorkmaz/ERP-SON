@@ -2,6 +2,10 @@ name: Windows Gateway prototype
 on:
   pull_request:
     paths:
+      - 'start-demo.*'
+      - 'stop-demo.*'
+      - 'scripts/local_demo.py'
+      - 'tests/test_local_demo_guards.py'
       - 'gateway/**'
       - 'windows/**'
       - 'scripts/windows_gateway_smoke.py'
@@ -20,6 +24,10 @@ on:
   push:
     branches: [main]
     paths:
+      - 'start-demo.*'
+      - 'stop-demo.*'
+      - 'scripts/local_demo.py'
+      - 'tests/test_local_demo_guards.py'
       - '.github/workflows/windows-gateway.yml'
       - 'scripts/package_release_candidate.py'
       - 'docs/PILOT_RELEASE_START_TR.md'
@@ -27,6 +35,47 @@ on:
 permissions:
   contents: read
 jobs:
+  local-demo:
+    strategy:
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Local demo on Windows
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:DATABASE_URL = 'invalid://never-use'
+          try {
+            .\start-demo.ps1
+            .\.demo-venv\Scripts\python.exe -m unittest discover -s tests -p test_local_demo_guards.py
+            if ($LASTEXITCODE) { throw 'Guard tests failed' }
+          } finally { .\stop-demo.ps1 }
+      - name: Local demo on Linux
+        if: runner.os == 'Linux'
+        run: |
+          trap 'bash stop-demo.sh' EXIT
+          DATABASE_URL=invalid://never-use bash start-demo.sh
+          .demo-venv/bin/python -m unittest discover -s tests -p test_local_demo_guards.py
+      - name: Verify shutdown
+        shell: bash
+        run: |
+          python - <<'PY'
+          import socket
+          for port in (8000, 8001, 4840, 5173):
+              with socket.socket() as s:
+                  s.settimeout(2)
+                  if s.connect_ex(("127.0.0.1", port)) == 0:
+                      raise SystemExit(f"Still listening on {port}")
+          PY
   build-and-smoke:
     runs-on: windows-2022
     timeout-minutes: 50

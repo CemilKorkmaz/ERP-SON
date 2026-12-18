@@ -4,10 +4,9 @@
 
 Requirements: Python 3.11+, Node.js 20+, PowerShell. From repo root:
 ```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\start-demo.ps1
 ```
-This starts local SQLite/demo processes; it is not cloud proof or a Windows Service. Stop with `./stop-demo.ps1`.
+Open http://127.0.0.1:5173 after Demo ready. The launcher uses .demo-venv, .demo-data and .demo-logs. This starts local SQLite/demo processes; it is not cloud proof or a Windows Service. Stop with `./stop-demo.ps1`.
 
 ## Local services + real Supabase test
 
