@@ -1,6 +1,8 @@
 # ForgeOS — Endüstriyel izleme ve ERP temeli
 
-Bu depo, ERP/MES/SCADA/IIoT ürününün **ilk, çalıştırılabilir dikey dilimidir**. Şu anki kapsam gerçek OPC UA simülatörü → salt-okunur gateway → kalıcı kuyruk → API/veritabanı → web canlı görünümü hattıdır. Alarmlar telemetri işaretlerinden türetilen temel görünüm düzeyindedir. Proje üretim sahasında kullanılmaya veya güvenlik sertifikalı olmaya hazır değildir.
+Bu depo, endüstriyel izleme için ForgeOS ERP'nin **pilot sürüm adayıdır**. Salt-okunur OPC UA → dayanıklı Gateway kuyruğu → FastAPI/PostgreSQL (Supabase) → web canlı görünümü hattı, müşteri izolasyonu ve Windows üretim servis kurulumu için geliştirilmiştir. Tam kapsamlı MES/ERP, PLC kontrol ürünü veya güvenlik sertifikalı üretim sistemi değildir.
+
+**[Pilot paket ve kurulum başlangıç kılavuzu](docs/PILOT_RELEASE_START_TR.md)** — aynı commit kaynak arşivi, Windows Setup.exe ve SHA-256 manifesti, başarılı Windows Actions çalışmasının pilot artifact'inde hazırlanır. Aynı main commit için backend CI ve saha kabulü ayrıca doğrulanmalıdır. Gerçek fabrika/üretim onayı henüz yoktur.
 
 ## Şu anda çalışan modüller
 
@@ -43,7 +45,7 @@ Compose PostgreSQL, demo Mosquitto, FastAPI, ingestion worker, simulator ve fron
 
 ## Demo kullanıcıları ve güvenlik sınırı
 
-Demo erişim belirteçleri README'yi kolaylaştırmak için gösterilmiştir; gerçek parola/kimlik doğrulama yerine geçmez. Bu branch'in hedef Supabase projesinde invite-only Auth ve PostgreSQL RLS/grants migration'ları uygulanmıştır; gerçek imzalı JWT/PostgREST/API akışı henüz kanıtlanmamıştır. Üretim kurulumu öncesi canlı Auth/MFA/JWT, tenant/fabrika yetki testleri, secret vault, TLS, broker ACL, rate limit, audit ve backup/restore doğrulanmalıdır. Fiziksel PLC yazma endpoint'i yoktur. Simulator kontrol endpoint'leri yalnızca test içindir; üretimde `SIM_CONTROL_ENABLED=false` ile kapatılmalıdır. PLC doğrudan internete açılmaz.
+Demo erişim belirteçleri README'yi kolaylaştırmak için gösterilmiştir; gerçek parola/kimlik doğrulama yerine geçmez. Faz 5 araçları yeni müşteri profili, RLS/grants ve doğrulanmış ilk admin için korumalı hazırlık sağlar. Mevcut test projesi korunur; gerçek müşteri login, SMTP/MFA ve saha kabulü ayrıca doğrulanır. Üretim kurulumu öncesi canlı Auth/MFA/JWT, tenant/fabrika yetki testleri, secret vault, TLS, broker ACL, rate limit, audit ve backup/restore doğrulanmalıdır. Fiziksel PLC yazma endpoint'i yoktur. Simulator kontrol endpoint'leri yalnızca test içindir; üretimde `SIM_CONTROL_ENABLED=false` ile kapatılmalıdır. PLC doğrudan internete açılmaz.
 
 ## Mimari ve dokümantasyon
 
@@ -54,4 +56,4 @@ Demo erişim belirteçleri README'yi kolaylaştırmak için gösterilmiştir; ge
 
 ## Doğrulanmamış/henüz sağlanmayanlar
 
-Bu çalışma ortamında Windows EXE, gerçek PLC/Siemens S7 haberleşmesi, gerçek fabrika ağı, e-posta/push, kapsamlı MES/ERP/finans/bakım/stok, rol yönetimi arayüzü, DB migration, yedekleme ve yük testleri doğrulanmamıştır. Detaylı durum ve saha öncesi kontrol listesi `docs/PROGRESS.md` içindedir. Test edilmeyen özellik başarılıymış gibi sunulmaz.
+Windows EXE/Setup.exe ve PostgreSQL regresyonları CI'da disposable PLC/sunucu ve veritabanı ile test edilir. Gerçek fiziksel PLC, müşteri Supabase/Auth/MFA, gerçek Windows/Linux reboot, imzalı installer, saha güvenliği ve yedek geri yükleme henüz kabul edilmiş değildir. Ayrıntılı son kontrol listesi [pilot kılavuzunda](docs/PILOT_RELEASE_START_TR.md); önceki teknik raporlar tarihsel kanıttır.
