@@ -11,10 +11,18 @@ on:
       - 'scripts/windows_scm_smoke.py'
       - 'scripts/windows_service_credential_smoke.py'
       - 'scripts/windows_installer_smoke.py'
+      - 'scripts/package_release_candidate.py'
+      - 'docs/PILOT_RELEASE_START_TR.md'
       - '.github/workflows/windows-gateway.yml'
       - 'backend/**'
       - 'simulator/**'
       - 'mqtt_*.py'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-gateway.yml'
+      - 'scripts/package_release_candidate.py'
+      - 'docs/PILOT_RELEASE_START_TR.md'
   workflow_dispatch:
 permissions:
   contents: read
@@ -131,3 +139,16 @@ jobs:
           path: dist/installer/ForgeOS-Gateway-Setup.exe
           if-no-files-found: error
           retention-days: 14
+
+      - name: Build exact-commit pilot delivery bundle
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        run: python scripts/package_release_candidate.py
+
+      - name: Upload pilot delivery bundle with source and SHA256
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ForgeOS-ERP-Pilot-${{ github.sha }}
+          path: dist/pilot-release/
+          if-no-files-found: error
+          retention-days: 30
