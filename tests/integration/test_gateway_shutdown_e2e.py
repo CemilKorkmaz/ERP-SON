@@ -1,5 +1,6 @@
 """Disposable PostgreSQL + real OPC UA simulator regressions for Gateway shutdown/recovery."""
 from __future__ import annotations
+from gateway_test_process import launch_gateway
 
 import asyncio
 import json
@@ -164,7 +165,7 @@ def _start_gateway(config_path: Path, disconnect_delay: float = 0.0) -> subproce
            "APP_ENV": "cloud_test", "PYTHONUNBUFFERED": "1",
            "GATEWAY_TOKEN": TOKEN, "GATEWAY_LOG_LEVEL": "CRITICAL",
            "ERPSON_TEST_DISCONNECT_DELAY": str(disconnect_delay)}
-    return subprocess.Popen([sys.executable, str(ROOT / "gateway/core.py"), "--config", str(config_path)],
+    return launch_gateway([sys.executable, str(ROOT / "gateway/core.py"), "--config", str(config_path)],
                             cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

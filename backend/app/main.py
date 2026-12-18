@@ -549,10 +549,22 @@ def _aware(value: datetime | None) -> datetime | None:
     if value is None: return None
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
+SIMULATION_ALARM_TITLES = {
+    "gas_pressure_alarm": "Gaz basıncı",
+    "motor_fault_alarm": "Motor arızası",
+    "high_temperature_alarm": "Yüksek sıcaklık",
+    "alarm_active": "Fırın alarmı",
+}
+
+
 def _update_alarm_lifecycle(db, payload: TelemetryIn, active_map: dict[tuple[str, str, str, str], AlarmEvent] | None = None) -> None:
     """Apply one ordered sample, optionally using a batch-prefetched active-alarm map."""
     flags = {key: bool(value) for key, value in payload.values.items()
              if key == "alarm_active" or key == "fault" or key.endswith("_alarm")}
+    titles = SIMULATION_ALARM_TITLES if payload.source == "simulation" else {}
+    # alarm_active remains the aggregate wire flag. Do not record it twice.
+    if any(flags.get(code) for code in titles if code != "alarm_active"):
+        flags["alarm_active"] = payload.values.get("machine_state") == "FAULT"
     for alarm_code, active in flags.items():
         key = (payload.tenant_id, payload.factory_id, payload.machine_id, alarm_code)
         current = active_map.get(key) if active_map is not None else db.scalar(select(AlarmEvent).where(
@@ -562,7 +574,8 @@ def _update_alarm_lifecycle(db, payload: TelemetryIn, active_map: dict[tuple[str
             current.last_seen_at = payload.timestamp
         elif active:
             current = AlarmEvent(tenant_id=payload.tenant_id, factory_id=payload.factory_id,
-                machine_id=payload.machine_id, alarm_code=alarm_code, title=alarm_code.replace("_", " ").title(),
+                machine_id=payload.machine_id, alarm_code=alarm_code,
+                title=titles.get(alarm_code, alarm_code.replace("_", " ").title()),
                 source=payload.source, severity="warning", status="active", started_at=payload.timestamp,
                 last_seen_at=payload.timestamp)
             db.add(current)

@@ -185,7 +185,8 @@ def test_private_pool_registry_tracks_only_current_allowlisted_backend_pids(tmp_
     record_pool_connection("open", 41003, "other")
     assert active_backend_pids(str(registry), "cloud_api") == {41002}
     assert '"backend_pid":41002' in registry.read_text()
-    assert registry.stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        assert registry.stat().st_mode & 0o777 == 0o600
 
 
 def test_budget_rejects_unlimited_or_unbounded_configuration():

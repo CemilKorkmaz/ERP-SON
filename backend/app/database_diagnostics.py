@@ -143,10 +143,10 @@ def failure_subtype(exc: BaseException | None, sqlstate: str | None = None) -> s
     except Exception:
         message = ""
     rules = (
-        (("connection refused", "actively refused"), "connection_refused"),
+        (("connection refused", "actively refused", "0x0000274d/10061"), "connection_refused"),
         (("connection timed out", "connection timeout", "timeout expired", "operation timed out"), "connection_timeout"),
         (("connection reset", "reset by peer"), "connection_reset"),
-        (("connection aborted",), "connection_aborted"),
+        (("connection aborted", "socket is not connected", "0x00002749/10057"), "connection_aborted"),
         (("connection already closed", "connection is closed", "closed connection", "connection not open"), "stale_connection_detected"),
         (("server closed the connection", "server terminated abnormally", "connection was closed"), "server_closed_connection"),
         (("could not translate host", "name or service not known", "temporary failure in name resolution"), "dns_resolution_failure"),

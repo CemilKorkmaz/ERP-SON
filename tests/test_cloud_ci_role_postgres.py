@@ -110,7 +110,11 @@ def _assert_provisioned_role_cap_and_api_burst(runtime_url, admin_conninfo, runt
     api_diagnostics = tmp_path / "api-startup-diagnostics.jsonl"
     api_registry = tmp_path / "api-startup-registry.jsonl"
     api_env = dict(cli_env)
+    from gateway_backlog_harness import free_port
+    from gateway_test_process import launch_gateway
+    api_port = free_port()
     api_env.update({
+        "ERPSON_API_PORT": str(api_port), "ERPSON_API_HOST": "127.0.0.1",
         "DATABASE_URL": runtime_url.render_as_string(hide_password=False),
         "ERPSON_EXPECTED_RUNTIME_ROLE": runtime_role,
         "ERPSON_DB_POOL_SIZE": "2", "ERPSON_DB_MAX_OVERFLOW": "0",
@@ -127,7 +131,7 @@ def _assert_provisioned_role_cap_and_api_burst(runtime_url, admin_conninfo, runt
         "ERPSON_CLOUD_STARTUP_PREFLIGHT": "1",
         "APP_ENV": "cloud_test",
     })
-    api_process = subprocess.Popen([sys.executable, str(Path(__file__).resolve().parents[1] /
+    api_process = launch_gateway([sys.executable, str(Path(__file__).resolve().parents[1] /
         "backend/scripts/cloud_api_preflight.py")], cwd=Path(__file__).resolve().parents[1],
         env=api_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -136,7 +140,7 @@ def _assert_provisioned_role_cap_and_api_burst(runtime_url, admin_conninfo, runt
             if api_process.poll() is not None:
                 raise AssertionError(f"integrated API startup exited early: {api_process.returncode}")
             try:
-                with urllib.request.urlopen("http://127.0.0.1:8000/ready", timeout=1) as response:
+                with urllib.request.urlopen(f"http://127.0.0.1:{api_port}/ready", timeout=1) as response:
                     assert response.status == 200
                     break
             except Exception:
@@ -584,19 +588,19 @@ def test_full_ci_cleanup_preflight_cli_benchmark_profile_and_fixture_isolation(t
             "ERPSON_FIXTURE_DATABASE_URL": fixture_config_url.render_as_string(hide_password=False),
         })
         repo = Path(__file__).resolve().parents[1]
-        setup_cli = str(repo / "setup-cloud-ci.sh")
+        setup_cli = (["bash"] if os.name == "nt" else []) + [str(repo / "setup-cloud-ci.sh")]
 
         # The actual --seed-fixture setup CLI runs the additive fixture seeder against only this PG DB.
         seed_env = dict(cli_env)
         seed_env["ERPSON_FIXTURE_DATABASE_URL"] = fixture_login_url.render_as_string(hide_password=False)
-        seeded = subprocess.run([setup_cli, "--seed-fixture"], cwd=repo, env=seed_env,
+        seeded = subprocess.run([*setup_cli, "--seed-fixture"], cwd=repo, env=seed_env,
                                 input=f"{PROJECT_REF}\n", capture_output=True, text=True, check=False)
         assert seeded.returncode == 0, seeded.stderr
         assert token not in seeded.stdout + seeded.stderr
         assert "CI fixture seed completed" in seeded.stdout
 
         # Verify the runtime CLI and actual PostgreSQL login/serial sequence.
-        verified_runtime = subprocess.run([setup_cli, "--verify-runtime"], cwd=repo, env=cli_env,
+        verified_runtime = subprocess.run([*setup_cli, "--verify-runtime"], cwd=repo, env=cli_env,
                                           capture_output=True, text=True, check=False)
         assert verified_runtime.returncode == 0, verified_runtime.stderr
         assert "passed its read-only schema/RLS/grant/sequence preflight" in verified_runtime.stdout
@@ -605,7 +609,7 @@ def test_full_ci_cleanup_preflight_cli_benchmark_profile_and_fixture_isolation(t
         # A concurrently retained runtime session consumes a real role slot; preflight must block
         # before any write when pool capacity + reserved slot + observed session exceeds four.
         with connect(psycopg_conninfo_from_url(runtime_url)):
-            blocked_runtime = subprocess.run([setup_cli, "--verify-runtime"], cwd=repo, env=cli_env,
+            blocked_runtime = subprocess.run([*setup_cli, "--verify-runtime"], cwd=repo, env=cli_env,
                 capture_output=True, text=True, check=False)
             assert blocked_runtime.returncode != 0
             blocked_report = json.loads(blocked_runtime.stderr)
@@ -617,7 +621,7 @@ def test_full_ci_cleanup_preflight_cli_benchmark_profile_and_fixture_isolation(t
             assert blocked_report["connection_budget"]["write_performed"] is False
             assert runtime_password not in blocked_runtime.stdout + blocked_runtime.stderr
 
-        cleanup_cli = subprocess.run([setup_cli, "--verify-cleanup"], cwd=repo, env=cli_env,
+        cleanup_cli = subprocess.run([*setup_cli, "--verify-cleanup"], cwd=repo, env=cli_env,
                                      capture_output=True, text=True, check=False)
         assert cleanup_cli.returncode == 0, cleanup_cli.stderr
         cleanup_report = json.loads(cleanup_cli.stdout)
@@ -634,7 +638,7 @@ def test_full_ci_cleanup_preflight_cli_benchmark_profile_and_fixture_isolation(t
         cleanup_dsn_saved = cleanup_secret_path.read_text(encoding="utf-8")
 
         def expect_cleanup_category(category: str):
-            result = subprocess.run([setup_cli, "--verify-cleanup"], cwd=repo, env=cli_env,
+            result = subprocess.run([*setup_cli, "--verify-cleanup"], cwd=repo, env=cli_env,
                                     capture_output=True, text=True, check=False)
             assert result.returncode != 0, result.stdout
             report = json.loads(result.stderr)
@@ -713,7 +717,7 @@ def test_full_ci_cleanup_preflight_cli_benchmark_profile_and_fixture_isolation(t
                           (TENANT_A, GATEWAY))
 
         # Successful read-only CLI again after restoring the isolated fixture state.
-        verified_cleanup = subprocess.run([setup_cli, "--verify-cleanup"], cwd=repo, env=cli_env,
+        verified_cleanup = subprocess.run([*setup_cli, "--verify-cleanup"], cwd=repo, env=cli_env,
                                           capture_output=True, text=True, check=False)
         assert verified_cleanup.returncode == 0, verified_cleanup.stderr
         assert json.loads(verified_cleanup.stdout)["read_only_transaction"] is True

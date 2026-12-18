@@ -1,5 +1,6 @@
 """Runner-local, test-only HTTP fault proxy and production Gateway lifecycle helpers."""
 from __future__ import annotations
+from gateway_test_process import launch_gateway
 
 import asyncio
 import json
@@ -307,7 +308,7 @@ class ProductionGatewayRun:
                "APP_ENV": "cloud_test", "PYTHONUNBUFFERED": "1", "GATEWAY_TOKEN": self.token,
                "GATEWAY_LOG_LEVEL": "INFO"}
         process_started = time.monotonic()
-        self.process = subprocess.Popen([sys.executable, str(ROOT / "gateway/core.py"),
+        self.process = launch_gateway([sys.executable, str(ROOT / "gateway/core.py"),
             "--config", str(self.config_path)], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
             stdout=stream, stderr=subprocess.STDOUT)
         # Parent can close its descriptor; the Gateway child retains the log handle.

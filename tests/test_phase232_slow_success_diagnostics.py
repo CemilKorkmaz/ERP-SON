@@ -119,7 +119,8 @@ def test_slow_success_trace_keeps_all_stages_batch_links_and_fingerprints_only(t
     assert batch_fingerprint in encoded
 
     artifact = write_slow_success_diagnostics(tmp_path / "slow.json", report)
-    assert artifact.stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        assert artifact.stat().st_mode & 0o777 == 0o600
     assert json.loads(artifact.read_text())["slow_ack_count_over_existing_gate"] == 1
 
 

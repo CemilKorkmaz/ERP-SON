@@ -80,6 +80,11 @@ def test_pool_timeout_tls_and_postgres_authentication_are_distinct():
     assert "private database role" not in json.dumps(rejected_result)
 
 
+def test_windows_socket_failure_codes():
+    assert diagnostics.failure_subtype(Exception("(0x0000274D/10061)")) == "connection_refused"
+    assert diagnostics.failure_subtype(Exception("(0x00002749/10057)")) == "connection_aborted"
+
+
 def test_postgres_connection_establishment_refusal_is_classified_without_emitting_dsn(tmp_path, monkeypatch):
     diagnostics.reset_for_tests()
     monkeypatch.setenv("ERPSON_CLOUD_DIAGNOSTICS_FILE", str(tmp_path / "failure.jsonl"))
@@ -93,7 +98,11 @@ def test_postgres_connection_establishment_refusal_is_classified_without_emittin
                 engine.connect()
         classification = diagnostics.classify_exception(raised.value)
         assert classification["error_category"] == "connection_failure"
-        assert classification["failure_subtype"] == "connection_refused"
+        # Windows can retry a closed loopback port until the libpq deadline.
+        expected = {"connection_refused"}
+        if os.name == "nt":
+            expected.update({"connection_timeout", "connection_aborted"})
+        assert classification["failure_subtype"] in expected
         assert classification["sqlstate"] is None
         assert classification["retryable"] is True
         rendered = (tmp_path / "failure.jsonl").read_text()
@@ -103,7 +112,7 @@ def test_postgres_connection_establishment_refusal_is_classified_without_emittin
             if json.loads(line).get("event") == "database_connection_failure"]
         assert len(failure_events) == 1
         assert failure_events[0]["failure_stage"] == "auth_connection_open"
-        assert failure_events[0]["failure_subtype"] == "connection_refused"
+        assert failure_events[0]["failure_subtype"] == classification["failure_subtype"]
         snapshot = diagnostics.pool_snapshot(engine.pool, 1, 0, .2, 1)
         assert snapshot["failed_connection_count"] == 1
         assert snapshot["stage_failure_counts"] == {"auth_connection_open": 1}

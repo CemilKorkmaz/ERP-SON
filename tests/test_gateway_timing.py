@@ -8,7 +8,58 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from gateway.core import HttpDelivery, StoreAndForward, create_delivery
-from gateway_backlog_harness import timing_aggregates
+from gateway_backlog_harness import queue_snapshot, timing_aggregates
+
+
+def test_backlog_monitor_matches_complete_audit_populations(tmp_path):
+    path = tmp_path / "monitor.sqlite3"
+    store = StoreAndForward(str(path), audit_enabled=True)
+    try:
+        for mid in ("a", "b", "c"):
+            item = {"message_id": mid, "timestamp": datetime.now(timezone.utc).isoformat()}
+            store.source_read(item)
+            store.enqueue(item)
+        store.claim("live", 3, "sender")
+        store.acknowledged("a", worker_id="sender")
+        store.acknowledged("b", worker_id="sender", duplicate=True)
+        full = queue_snapshot(path, {"a"})
+        sampled = queue_snapshot(path, {"a"}, monitor_only=True)
+        assert full["timing_audit"] and not sampled["timing_audit"]
+        assert full["acknowledged_ids"] == {"a", "b"}
+        for key in ("total", "blocked", "failed", "live", "history", "in_flight",
+                    "in_flight_batches", "generated_ids", "attempted_ids", "acknowledged_ids",
+                    "live_generated_ids", "live_origin_pending_ids", "live_source_ids"):
+            assert sampled[key] == full[key]
+    finally:
+        store.close()
+
+
+def test_adaptive_grouping_is_bounded_and_does_not_hold_alarms(tmp_path):
+    store = StoreAndForward(str(tmp_path / "adaptive.sqlite3"))
+    sender = HttpDelivery(store, "http://127.0.0.1", "demo", max_concurrency=3,
+                          live_sender_workers=2)
+    def sample(mid, alarm=False):
+        store.enqueue({"message_id": mid, "timestamp": datetime.now(timezone.utc).isoformat(),
+                       "values": {"alarm_active": alarm}})
+    try:
+        sample("first")
+        sender._last_live_rtt_seconds = 6
+        assert not sender.should_group_live_scan(2, 3)
+        sender._live_ack_tickets.append(("earlier", "other-worker"))
+        assert sender.should_group_live_scan(2, 3)
+        sender._last_live_rtt_seconds = .02
+        assert not sender.should_group_live_scan(2, 3)
+        sender._last_live_rtt_seconds = 4
+        sample("urgent", True)
+        assert not sender.should_group_live_scan(2, 3)
+        store.acknowledged("urgent")
+        store.db.execute("UPDATE outbound SET created_at='2020-01-01T00:00:00+00:00'")
+        store.db.commit()
+        assert not sender.should_group_live_scan(2, 3)
+    finally:
+        sender._live_ack_tickets.clear()
+        sender.close()
+        store.close()
 
 
 def test_audit_monotonic_migration_and_source_read_witness(tmp_path):
