@@ -221,6 +221,9 @@ class App:
         if self.process is not None or self.closing:
             return
         config = json.loads(self.config.read_text(encoding="utf-8"))
+        # Original pilot profiles get the same in-memory mapping as the worker.
+        checked = command(self.worker, "check-config", "--config", self.config, "--show-machines")
+        config["machines"] = json.loads(checked.stdout)["machines"]
         dialog = tk.Toplevel(self.root)
         dialog.title("Gateway yapılandırması — yerel simülasyon")
         dialog.transient(self.root)

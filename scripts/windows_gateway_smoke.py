@@ -121,6 +121,22 @@ def run(exe:Path, report:Path, gui:Path|None=None):
                     return offline_ids<=ids and offline_ids<=receipts
                 wait_for("offline IDs persisted and receipted",recovered,90)
                 evidence.update(offline_ids_persisted=len(offline_ids),receipt_ids=len(offline_ids))
+                # Verify actual simulator -> packaged worker -> API history, including closures.
+                expected = {"gas_pressure_alarm", "motor_fault_alarm", "high_temperature_alarm"}
+                def alarm_codes(state):
+                    rows = select(db, "SELECT alarm_code, status FROM alarm_events "
+                                      "WHERE machine_id='furnace-homo-01'")
+                    return sorted(code for code, status in rows if status == state)
+                events_url = f"http://127.0.0.1:{sim_port}/api/simulator/machines/furnace-homo-01/events"
+                with httpx.Client(trust_env=False) as client:
+                    for enabled, state in ((True, "active"), (False, "ended")):
+                        for code in sorted(expected):
+                            client.post(events_url, json={"event": code.removesuffix("_alarm"),
+                                                          "enabled": enabled}).raise_for_status()
+                        wait_for("distinct simulation alarms " + state,
+                                 lambda: alarm_codes(state) == sorted(expected))
+                assert not alarm_codes("active")
+                evidence["distinct_alarm_history"] = sorted(expected)
                 stop.touch(exist_ok=False)
                 assert gateway.wait(timeout=90)==0
                 status=json.loads((root/"shutdown.json").read_text(encoding="utf-8"))
