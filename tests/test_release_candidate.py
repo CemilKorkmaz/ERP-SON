@@ -1,5 +1,6 @@
 """Standard-library packaging tests, also run by the full CI pytest suite."""
 from __future__ import annotations
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,13 @@ import tempfile
 import unittest
 import zipfile
 
-from scripts import package_release_candidate as pack
+# backend/scripts is also a Python package named "scripts" on the CI import
+# path. Load the root build script explicitly, independent of collection order.
+SPEC=importlib.util.spec_from_file_location(
+    "forgeos_package_release_candidate",Path(__file__).resolve().parents[1]/"scripts"/"package_release_candidate.py")
+assert SPEC is not None and SPEC.loader is not None
+pack=importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(pack)
 
 
 def yes(*keys):
