@@ -358,6 +358,14 @@ class App:
             metrics = self.metrics if self.process is not None and now-self.metrics_at < 25 else None
             rows = self.api if now-self.api_at < 8 else None
             lines = tuple(self.lines)
+        if self.process is not None and not self.stop_requested and not self.closing:
+            status = "Gateway çalışıyor — ölçüm bekleniyor"
+            if metrics and not metrics["opcua_connected"]:
+                status = "Gateway çalışıyor — OPC UA bağlantısı yok"
+            elif metrics and metrics.get("last_successful_read_at"):
+                status = "Gateway çalışıyor — ölçüm alındı"
+            if self.state.get() != status:
+                self.state.set(status)
         self.indicators["api"].set("Erişilebilir" if rows is not None else "Erişilemiyor / bekleniyor")
         self.indicators["opc"].set(("Bağlı" if metrics["opcua_connected"] else "Bağlı değil") if metrics else "—")
         ack = acknowledged_total(metrics)
@@ -425,6 +433,7 @@ def smoke(app, report):
             rows = [app.table.item(key, "values") for key in MACHINES]
             if (app.indicators["opc"].get() == "Bağlı"
                     and app.indicators["api"].get() == "Erişilebilir"
+                    and app.state.get() == "Gateway çalışıyor — ölçüm alındı"
                     and (acknowledged_total(metrics) or 0) > 0
                     and app.indicators["ack"].get().isdigit()
                     and int(app.indicators["ack"].get()) > 0
@@ -432,7 +441,7 @@ def smoke(app, report):
                     and str(app.start_btn["state"]) == "disabled"
                     and str(app.settings_btn["state"]) == "disabled"
                     and metrics.get("poll_interval_seconds") == 1):
-                evidence.update(acknowledged=int(app.indicators["ack"].get()), machine_rows=len(rows),
+                evidence.update(measurement_status_verified=True, acknowledged=int(app.indicators["ack"].get()), machine_rows=len(rows),
                                 opcua_connected=True, api_reachable=True, duplicate_start_disabled=True,
                                 settings_disabled_while_running=True, worker_poll_interval_verified=True)
                 app.stop_btn.invoke()
