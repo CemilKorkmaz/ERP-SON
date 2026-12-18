@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
 import json
 import os
 import re
@@ -12,7 +13,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
-VERSION = "0.1.0-phase4.1.3"
+VERSION = "1.0.0-pilot.1"
 DEMO = {
   "tenant_id": "demo-tenant",
   "factory_id": "demo-factory",
@@ -151,6 +152,13 @@ DEMO = {
   ]
 }
 
+# The original Windows pilot exposed only the aggregate alarm bit.
+LEGACY_MACHINES = deepcopy(DEMO["machines"])
+for machine in DEMO["machines"]:
+    for tag in ("gas_pressure_alarm", "motor_fault_alarm", "high_temperature_alarm"):
+        machine["tags"].append({"name": tag, "node_id": f"ns=2;s={machine['machine_id']}.{tag}"})
+
+
 def output(data):
     print(json.dumps(data, ensure_ascii=True), flush=True)
 
@@ -176,6 +184,9 @@ def validate(path: Path) -> dict:
     interval = config["poll_interval_seconds"]
     if type(interval) is not int or not 1 <= interval <= 60:
         raise ValueError("Polling interval must be an integer from 1 to 60 seconds")
+    # Accept only the exact legacy map. Upgrade in memory without touching queued data.
+    if config["machines"] == LEGACY_MACHINES:
+        config["machines"] = deepcopy(DEMO["machines"])
     for key in DEMO:
         if key != "poll_interval_seconds" and config[key] != DEMO[key]:
             raise ValueError("Prototype requires the generated simulation profile")
@@ -278,6 +289,7 @@ def main():
     init=commands.add_parser("init-demo");init.add_argument("--config",required=True,type=Path)
     init.add_argument("--opcua-port",type=int,default=4840);init.add_argument("--api-port",type=int,default=8000)
     check=commands.add_parser("check-config");check.add_argument("--config",required=True,type=Path)
+    check.add_argument("--show-machines", action="store_true")
     edit=commands.add_parser("update-demo");edit.add_argument("--config",required=True,type=Path)
     edit.add_argument("--opcua-port",required=True,type=int);edit.add_argument("--api-port",required=True,type=int)
     edit.add_argument("--poll-interval",required=True,type=int)
@@ -335,8 +347,12 @@ def main():
         if args.command=="update-demo":
             update_demo(path,args.opcua_port,args.api_port,args.poll_interval);return 0
         if args.command=="check-config":
-            validate(path)
-            output({"status":"valid","mode":"simulation","transport":"http"});return 0
+            config = validate(path)
+            result = {"status": "valid", "mode": "simulation", "transport": "http"}
+            if args.show_machines:
+                result["machines"] = config["machines"]
+            output(result)
+            return 0
         stop=args.stop_file.resolve() if args.stop_file else None
         if stop and (stop.parent!=path.parent or not re.fullmatch(r"stop(?:-[0-9a-f]{32})?\.request", stop.name) or stop.exists()):
             raise ValueError("Use a new stop request file beside config")
@@ -349,8 +365,8 @@ def main():
         os.environ["NO_PROXY"]="127.0.0.1,localhost"
         from gateway.core import run_http_gateway
         with queue_lock(path.parent):
-            validate(path)
-            run_http_gateway(str(path),stop_requested=stop.exists if stop else None)
+            config = validate(path)
+            run_http_gateway(str(path), config_override=config, stop_requested=stop.exists if stop else None)
         return 0
     except Exception as exc:
         output({"status":"error","category":type(exc).__name__})
