@@ -14,7 +14,7 @@ from uuid import NAMESPACE_URL, uuid5
 ROOT=Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path: sys.path.insert(0,str(ROOT))
 REF="dycumykhciwzplyiqftz"
-REVISION="91485b87d171"
+REVISION="bc419ad67e21"
 TENANT="phase22-int-tenant-a"
 FACTORY="phase231-ci-factory-a"
 GATEWAY="phase231-ci-gateway-a"

@@ -7,7 +7,9 @@ from fastapi.testclient import TestClient
 from backend.app import main
 from backend.app.main import app, SessionLocal, Telemetry, MachineLatestValue, Hub
 from gateway.core import StoreAndForward, HttpDelivery
-from sqlalchemy import select
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+import pytest
 
 client = TestClient(app)
 HEADERS = {"X-Gateway-Token": "demo-gateway-token"}
@@ -37,11 +39,25 @@ def test_b_batch_scope_and_legacy_single_route_compatibility():
     legacy = client.post("/api/telemetry/ingest", json=item(), headers=HEADERS)
     assert legacy.status_code == 200 and legacy.json()["accepted"] is True
 
-def test_c_older_message_cannot_replace_machine_latest_snapshot():
+@pytest.fixture
+def snapshot_sessions(tmp_path, monkeypatch):
+    # Earlier tests can already have newer readings for the shared demo furnace.
+    engine = create_engine(f"sqlite:///{(tmp_path / 'snapshot.db').as_posix()}")
+    try:
+        main.Base.metadata.create_all(engine)
+        sessions = sessionmaker(bind=engine, expire_on_commit=False)
+        monkeypatch.setattr(main, "SessionLocal", sessions)
+        main.ensure_local_demo_seed()
+        yield sessions
+    finally:
+        engine.dispose()
+
+
+def test_c_older_message_cannot_replace_machine_latest_snapshot(snapshot_sessions):
     newer = item(timestamp="2026-12-01T10:00:00Z", temp=812)
     older = item(timestamp="2026-11-01T10:00:00Z", temp=500)
     assert client.post("/api/telemetry/ingest/batch", json={"messages": [newer, older]}, headers=HEADERS).status_code == 200
-    with SessionLocal() as db:
+    with snapshot_sessions() as db:
         snapshot = db.get(MachineLatestValue, ("demo-tenant", "furnace-melt-01"))
         assert snapshot.message_id == newer["message_id"]
         assert snapshot.values_json["temperature_actual"] == 812

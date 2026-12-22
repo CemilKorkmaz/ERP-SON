@@ -16,7 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 EXPECTED_REF = "dycumykhciwzplyiqftz"
-EXPECTED_REVISION = "91485b87d171"
+EXPECTED_REVISION = "bc419ad67e21"
 def write_connection_budget_report(report: dict) -> None:
     """Write only bounded numeric connection-budget fields to a protected runner-temp file."""
     import stat

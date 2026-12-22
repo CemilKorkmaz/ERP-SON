@@ -216,3 +216,62 @@ def test_real_pg_refuses_excess_grant_and_rolls_back_atomic_permissions(isolated
     with engine.begin() as conn:
         assert access._runtime_policy_state(conn)=="absent"
         assert not conn.exec_driver_sql("SELECT has_table_privilege('erp_runtime','public.telemetry','INSERT')").scalar_one()
+
+@pytest.mark.integration
+def test_profile_deactivation_revokes_existing_data_api_session(isolated_db):
+    engine, _ = isolated_db
+    with engine.begin() as conn:
+        sql = conn.exec_driver_sql
+        sql("""CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE
+               AS $$ SELECT current_setting('request.jwt.claim.sub')::uuid $$""")
+        conn.execute(text("SELECT set_config('request.jwt.claim.sub', :uid, true)"),
+                     {"uid": str(uuid4())})
+        sql("""INSERT INTO profiles(id,is_active,is_platform_admin,created_at)
+               VALUES (auth.uid()::text,true,false,now())""")
+        sql("""INSERT INTO tenants VALUES ('a','A','a',true,now()),('b','B','b',true,now())""")
+        sql("INSERT INTO roles VALUES ('viewer','a','viewer','Viewer',false)")
+        sql("""INSERT INTO tenant_memberships
+               VALUES ('a',auth.uid()::text,'viewer','active',NULL,now())""")
+        for factory in ('a1', 'a2', 'b1'):
+            params = {"tenant": factory[0], "factory": factory, "mid": str(uuid4())}
+            for statement in (
+                """INSERT INTO factories VALUES (:factory,:tenant,:factory,'UTC',true,now())""",
+                """INSERT INTO gateways(id,tenant_id,factory_id,name,created_at)
+                   VALUES (:factory,:tenant,:factory,'gateway',now())""",
+                """INSERT INTO machines(id,tenant_id,factory_id,gateway_id,name,machine_type,is_active,created_at)
+                   VALUES (:factory,:tenant,:factory,:factory,'oven','oven',true,now())""",
+                """INSERT INTO telemetry(message_id,tenant_id,factory_id,gateway_id,machine_id,
+                                         timestamp,received_at,source,quality,values_json)
+                   VALUES (:mid,:tenant,:factory,:factory,:factory,now(),now(),'simulation','GOOD','{}')""",
+            ):
+                conn.execute(text(statement), params)
+        sql("INSERT INTO factory_access VALUES ('a','a1',auth.uid()::text,'viewer')")
+
+        def check_scope(expected, self_rows=1):
+            sql("SET LOCAL ROLE authenticated")
+            for table, column in (("factories", "id"), ("machines", "factory_id"),
+                                  ("telemetry", "factory_id")):
+                assert sql(f"SELECT {column} FROM {table} ORDER BY 1").scalars().all() == expected
+            for table in ("profiles", "tenant_memberships"):
+                assert sql(f"SELECT count(*) FROM {table}").scalar_one() == self_rows
+            assert not sql("SELECT has_table_privilege('telemetry','INSERT')").scalar_one()
+            sql("RESET ROLE")
+
+        check_scope(["a1"])
+        sql("UPDATE profiles SET is_active=false")
+        check_scope([], self_rows=0)
+        sql("UPDATE profiles SET is_active=true")
+        sql("UPDATE roles SET code='tenant_admin'")
+        check_scope(["a1", "a2"])
+        sql("UPDATE tenant_memberships SET status='suspended'")
+        check_scope([])
+        sql("UPDATE tenant_memberships SET status='active'")
+        sql("UPDATE tenants SET is_active=false WHERE id='a'")
+        check_scope([])
+        sql("UPDATE tenants SET is_active=true")
+        sql("UPDATE profiles SET is_active=false")
+        check_scope([], self_rows=0)
+        sql("UPDATE profiles SET is_platform_admin=true")
+        check_scope([], self_rows=0)
+        sql("UPDATE profiles SET is_active=true")
+        check_scope(["a1", "a2", "b1"])

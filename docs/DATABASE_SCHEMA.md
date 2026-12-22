@@ -9,7 +9,8 @@ SQLAlchemy models are in `backend/app/models.py`; Alembic revisions under `backe
 - `fbaabff3dbfd` — initial core schema; includes `uq_tags_tenant_id` required for the existing composite `tag_mappings` foreign key.
 - `769f6b8ac412` — PostgreSQL-specific RLS and Supabase Data API grants.
 - `91485b87d171` — tenant/factory integrity, foreign keys/indexes, telemetry receipt payload hash.
-- Remote `alembic_version`: `91485b87d171`.
+- `bc419ad67e21` - active profile required for authenticated reads (pending deployment).
+- Last observed remote `alembic_version`: `91485b87d171`.
 
 The initial revision was modified after it had already been pushed. Before deploying this branch to any other environment, inspect its current migration history and schema instead of assuming the initial revision has never run. The latest integrity migration intentionally fails closed on mismatched relationships and is forward-only; do not run an unreviewed downgrade.
 
