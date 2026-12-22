@@ -484,7 +484,7 @@ def test_full_ci_cleanup_preflight_cli_benchmark_profile_and_fixture_isolation(t
         Base.metadata.create_all(schema_engine)
         with schema_engine.begin() as schema:
             schema.exec_driver_sql("CREATE TABLE public.alembic_version (version_num varchar(32) NOT NULL)")
-            schema.exec_driver_sql("INSERT INTO public.alembic_version VALUES ('91485b87d171')")
+            schema.exec_driver_sql("INSERT INTO public.alembic_version VALUES ('bc419ad67e21')")
             schema.exec_driver_sql("""
                 INSERT INTO public.tenants (id,name,slug,is_active,created_at)
                 VALUES ('phase22-int-tenant-a','Synthetic tenant A','phase22-int-tenant-a',TRUE,now())

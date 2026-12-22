@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 EXPECTED_REF = "dycumykhciwzplyiqftz"
-EXPECTED_REVISION = "91485b87d171"
+EXPECTED_REVISION = "bc419ad67e21"
 
 MACHINES_A = [
     ("furnace-melt-01", "Eritme Fırını 01", "aluminum_melting_furnace"),
