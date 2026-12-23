@@ -22,7 +22,7 @@ def test_fastapi_runtime_dsn_reaches_only_the_authorized_supabase_project():
     report = json.loads(result.stdout)
     assert report["ok"] is True
     assert report["project_ref"] == "dycumykhciwzplyiqftz"
-    assert report["alembic_revision"] == "bc419ad67e21"
+    assert report["alembic_revision"] == "ca7d55e136b2"
     assert report["runtime_role"] == "erp_runtime"
     assert report["runtime_is_superuser"] is False
     assert report["runtime_bypasses_rls"] is False

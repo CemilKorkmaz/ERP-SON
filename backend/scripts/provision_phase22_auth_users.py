@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 REF = "dycumykhciwzplyiqftz"
-ISSUED_REVISION = "bc419ad67e21"
+ISSUED_REVISION = "ca7d55e136b2"
 USERS = (
     ("phase22-platform-admin@erp-son.example.com", "PHASE22_PLATFORM_ADMIN_PASSWORD", "Phase 2.2 Test Platform Administrator", "platform_admin"),
     ("phase22-tenant-a-admin@erp-son.example.com", "PHASE22_TENANT_A_ADMIN_PASSWORD", "Phase 2.2 Test Tenant A Administrator", "tenant_a_admin"),

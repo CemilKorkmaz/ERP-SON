@@ -258,6 +258,13 @@ def test_profile_deactivation_revokes_existing_data_api_session(isolated_db):
             sql("RESET ROLE")
 
         check_scope(["a1"])
+        # The telemetry predicate must not invoke the security definer once
+        # per reading. Check PostgreSQL's plan, not a wall-clock threshold.
+        sql("SET LOCAL ROLE authenticated")
+        plan = sql("EXPLAIN (FORMAT JSON) SELECT factory_id FROM telemetry").scalar_one()
+        assert "erp_can_access_factory" not in plan[0]["Plan"].get("Filter", "")
+        assert "factories" in json.dumps(plan)
+        sql("RESET ROLE")
         sql("UPDATE profiles SET is_active=false")
         check_scope([], self_rows=0)
         sql("UPDATE profiles SET is_active=true")

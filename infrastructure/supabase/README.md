@@ -8,6 +8,7 @@ Current sequence:
 2. `20261205_erp_phase2_rls_and_api_grants.sql` — revision `769f6b8ac412`.
 3. `20261206_erp_phase2_1_integrity.sql` — revision `91485b87d171`.
 4. `20261222_active_profile_rls.sql` - revision `bc419ad67e21`, active profiles required.
+5. `20261223_telemetry_factory_scope.sql` - revision `ca7d55e136b2`, set-based telemetry scope.
 
 Generate for review in offline mode (no database connection required):
 
@@ -19,7 +20,9 @@ DATABASE_URL=postgresql+psycopg://user:placeholder@localhost/db \
 DATABASE_URL=postgresql+psycopg://user:placeholder@localhost/db \
   .venv/bin/alembic upgrade 769f6b8ac412:91485b87d171 --sql > /tmp/phase2_1_integrity.sql
 DATABASE_URL=postgresql+psycopg://user:placeholder@localhost/db \
-  .venv/bin/alembic upgrade 91485b87d171:head --sql > /tmp/active_profile_rls.sql
+  .venv/bin/alembic upgrade 91485b87d171:bc419ad67e21 --sql > /tmp/active_profile_rls.sql
+DATABASE_URL=postgresql+psycopg://user:placeholder@localhost/db \
+  .venv/bin/alembic upgrade bc419ad67e21:head --sql > /tmp/telemetry_factory_scope.sql
 ```
 
 The committed snapshots omit the outer `BEGIN`/`COMMIT` wrappers because the Supabase migration runner owns the transaction. The Phase 2.1 migration performs a data preflight and aborts on inconsistent tenant/factory references; it does not delete or repair rows. Old receipt hashes are marked unverified (all-zero sentinel) and cannot be ACKed as exact duplicate payloads. The migration is forward-only.
