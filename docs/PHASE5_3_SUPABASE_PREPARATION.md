@@ -41,7 +41,7 @@ Gizli istemlere ek olarak PREPARE <ref> yazılması gerekir. Yalnızca boş
 public şema kabul edilir (public ilişkileri, özel routine/type veya kısmi
 ERP varlığı reddedilir; extension-owned rutinler ve tipler istisnadır).
 İşlemler tek PostgreSQL transaction içinde mevcut Alembic zinciriyle
-(fbaabff3dbfd → 769f6b8ac412 → 91485b87d171 -> bc419ad67e21) yürütülür.
+(fbaabff3dbfd → 769f6b8ac412 → 91485b87d171 -> bc419ad67e21 -> ca7d55e136b2) yürütülür.
 29 ERP tablosu + Alembic metadata tablosu, RLS, 12 SELECT politikası ve
 3 ERP RLS yardımcı fonksiyonu kurulup yapısal olarak doğrulanır.
 Aynı veritabanında bu araçla eşzamanlı ikinci kurulum advisory lock ile

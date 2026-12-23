@@ -9,7 +9,7 @@ import httpx
 import psycopg
 from sqlalchemy.engine import make_url
 
-EXPECTED_REVISION = "bc419ad67e21"
+EXPECTED_REVISION = "ca7d55e136b2"
 TABLES = frozenset("""tenants profiles permissions roles role_permissions tenant_memberships
 factories factory_access production_lines gateways plc_devices machines tags tag_mappings
 telemetry telemetry_ingestion_receipts machine_latest_values machine_status_history alarm_rules

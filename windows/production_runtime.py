@@ -78,7 +78,10 @@ def run_production(path, token, stop_file, queue_lock):
                 raise ValueError("Profile material changed")
             await configure_secure_client(client, config)
 
+        # Keep FIFO and the existing retry schedule. Amortize cloud round trips
+        # when many live samples become eligible together after an outage.
         runtime = {**config, "source": "opcua", "transport": "http",
+                   "batch_size": 250,
                    "sqlite_path": str(folder / "gateway.sqlite3"),
                    "shutdown_status_path": str(folder / "shutdown.json")}
         os.environ["GATEWAY_LOG_LEVEL"] = "INFO"
