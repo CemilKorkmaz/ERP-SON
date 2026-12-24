@@ -27,6 +27,9 @@ def test_production_recovery_batches_keep_fifo_and_one_sender(tmp_path, monkeypa
         try:
             assert secure_http_context.verify_mode == ssl.CERT_REQUIRED
             assert delivery.live_sender_workers == 1
+            assert delivery.client.timeout.read == 9.8
+            assert config_override["live_flush_interval_seconds"] <= .05
+            assert delivery.client.timeout.read + config_override["live_flush_interval_seconds"] < 10
             assert delivery.batch_size <= 500
             for index in range(251):
                 store.enqueue(dict(message_id=f"m{index:03d}",

@@ -15,7 +15,7 @@ import contextvars
 import logging
 import threading
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import UUID
@@ -23,7 +23,7 @@ from uuid import UUID
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import select, text, tuple_, event, func
+from sqlalchemy import select, text, tuple_, event, func, bindparam
 from sqlalchemy.exc import IntegrityError, TimeoutError as SQLAlchemyTimeoutError
 
 from .database import (Base, SessionLocal, engine, POOL_SIZE, MAX_OVERFLOW,
@@ -406,7 +406,8 @@ try:
 except json.JSONDecodeError as exc:
     raise RuntimeError("AUTHORIZED_GATEWAYS must be a JSON object") from exc
 
-async def authorize_gateway_identity(tenant_id: str, factory_id: str, gateway_id: str, token: str | None) -> bool:
+async def authorize_gateway_identity(tenant_id: str, factory_id: str, gateway_id: str, token: str | None,
+                                     *, on_authorized=None) -> bool:
     if not token:
         db_diagnostics.emit_event("gateway_authorization", {"failure_stage": "gateway_authorization", "outcome": "missing_token"})
         return False
@@ -484,6 +485,11 @@ async def authorize_gateway_identity(tenant_id: str, factory_id: str, gateway_id
                     "invalid_credentials" if not credential_matches else "gateway_out_of_scope")
             db_diagnostics.emit_event("gateway_authorization", {"failure_stage": "gateway_authorization", "outcome": outcome})
 
+            # Keep the checked-out transaction on the same worker thread. Never
+            # cache a credential decision or ACK before persistence commits.
+            if authorized and on_authorized is not None:
+                on_authorized(db)
+                return True
             rollback_started = time.perf_counter()
             try:
                 with db_diagnostics.stage("auth_transaction_rollback"):
@@ -557,10 +563,14 @@ SIMULATION_ALARM_TITLES = {
 }
 
 
+def _alarm_field(key: str) -> bool:
+    return key in {"alarm_active", "fault"} or key.endswith("_alarm")
+
+
 def _update_alarm_lifecycle(db, payload: TelemetryIn, active_map: dict[tuple[str, str, str, str], AlarmEvent] | None = None) -> None:
     """Apply one ordered sample, optionally using a batch-prefetched active-alarm map."""
     flags = {key: bool(value) for key, value in payload.values.items()
-             if key == "alarm_active" or key == "fault" or key.endswith("_alarm")}
+             if _alarm_field(key)}
     titles = SIMULATION_ALARM_TITLES if payload.source == "simulation" else {}
     # alarm_active remains the aggregate wire flag. Do not record it twice.
     if any(flags.get(code) for code in titles if code != "alarm_active"):
@@ -595,7 +605,7 @@ async def persist(payload: TelemetryIn) -> bool:
     return await asyncio.to_thread(persist_sync, payload)
 
 
-def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
+def persist_batch_sync(payloads: list[TelemetryIn], *, session=None) -> list[dict[str, Any]]:
     """Bulk-validate and persist one gateway batch with bounded SQL calls and conditional snapshot upserts."""
     results: list[dict[str, Any] | None] = [None] * len(payloads)
     hashes: list[str] = [""] * len(payloads)
@@ -635,7 +645,7 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
         sql_stats["transaction_started"] = True
     stage = "pool_checkout"
     try:
-        with SessionLocal() as db:
+        with (SessionLocal() if session is None else nullcontext(session)) as db:
             pool_started = time.perf_counter()
             db.connection()  # Force checkout here so pool wait is timed separately from SQL work.
             sql_stats = _ingest_sql_stats.get()
@@ -645,19 +655,20 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
             # Batch API scope is one principal. One joined lookup replaces per-message Tenant/Factory/Gateway gets.
             first = payloads[candidate_indexes[0]]
             stage = "scope_validation"
-            scope = db.execute(select(Tenant, Factory, Gateway)
-                .join(Factory, Factory.tenant_id == Tenant.id)
-                .join(Gateway, (Gateway.tenant_id == Tenant.id) & (Gateway.factory_id == Factory.id))
-                .where(Tenant.id == first.tenant_id, Factory.id == first.factory_id, Gateway.id == first.gateway_id)).first()
-            scope_ok = bool(scope and scope[0].is_active and scope[1].is_active and scope[2].revoked_at is None
-                            and all((p.tenant_id, p.factory_id, p.gateway_id) == (first.tenant_id, first.factory_id, first.gateway_id)
-                                    for p in payloads))
             machine_ids = {payloads[i].machine_id for i in candidate_indexes}
-            stage = "machine_lookup"
-            machine_rows = db.scalars(select(Machine).where(Machine.id.in_(machine_ids),
-                Machine.tenant_id == first.tenant_id, Machine.factory_id == first.factory_id,
-                Machine.gateway_id == first.gateway_id, Machine.is_active.is_(True))).all() if scope_ok else []
-            machines = {row.id: row for row in machine_rows}
+            # One scoped query; a machine must match every component of the principal.
+            machines = set(db.scalars(select(Machine.id)
+                .join(Tenant, Tenant.id == Machine.tenant_id)
+                .join(Factory, (Factory.tenant_id == Tenant.id) & (Factory.id == Machine.factory_id))
+                .join(Gateway, (Gateway.tenant_id == Tenant.id) & (Gateway.factory_id == Factory.id)
+                      & (Gateway.id == Machine.gateway_id))
+                .where(Tenant.id == first.tenant_id, Tenant.is_active.is_(True),
+                       Factory.id == first.factory_id, Factory.is_active.is_(True),
+                       Gateway.id == first.gateway_id, Gateway.revoked_at.is_(None),
+                       Machine.id.in_(machine_ids), Machine.is_active.is_(True))).all())
+            scope_ok = bool(machines) and all(
+                (p.tenant_id, p.factory_id, p.gateway_id) ==
+                (first.tenant_id, first.factory_id, first.gateway_id) for p in payloads)
             message_ids = {str(payloads[i].message_id) for i in candidate_indexes}
             if db.bind.dialect.name == "postgresql" and scope_ok:
                 # Serialize retries of the same ID before receipt lookup so concurrent
@@ -736,20 +747,27 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
                     receipt_bulk.append({"message_id": mid, "tenant_id": p.tenant_id, "factory_id": p.factory_id,
                         "gateway_id": p.gateway_id, "payload_hash": hashes[i], "accepted_at": datetime.now(timezone.utc),
                         "disposition": "inserted"})
-                stage = "telemetry_insert"
-                db.execute(Telemetry.__table__.insert(), telemetry_rows)
-                stage = "receipt_insert"
-                db.execute(TelemetryIngestionReceipt.__table__.insert(), receipt_bulk)
+                needs_lifecycle = any(_alarm_field(key) for i in new_indexes for key in payloads[i].values)
+                combine = db.bind.dialect.name == "postgresql" and not needs_lifecycle and len(new_indexes) <= 64
+                if not combine:
+                    stage = "telemetry_insert"
+                    db.execute(Telemetry.__table__.insert(), telemetry_rows)
+                    stage = "receipt_insert"
+                    db.execute(TelemetryIngestionReceipt.__table__.insert(), receipt_bulk)
 
                 # Do machine-scoped locking only after the telemetry INSERT (and any trigger) has
                 # completed. Existing snapshot rows are locked in key order here; when no row
                 # exists, the ordered timestamp-guarded ON CONFLICT below is the safe first-row path.
                 stage = "snapshot_lock"
                 snapshot_lock_started = time.perf_counter()
+                # PostgreSQL's timestamp-guarded UPSERT locks the row itself. Only
+                # lifecycle processing needs the previous timestamp. A false alarm
+                # flag still matters: it can close a previous alarm.
+                need_previous = not combine
                 snapshots = db.scalars(select(MachineLatestValue).where(
                     tuple_(MachineLatestValue.tenant_id, MachineLatestValue.machine_id).in_(machine_keys)
                 ).order_by(MachineLatestValue.tenant_id, MachineLatestValue.machine_id)
-                    .with_for_update()).all()
+                    .with_for_update()).all() if need_previous else []
                 if sql_stats is not None:
                     sql_stats["snapshot_lock_wait_ms"] = (time.perf_counter() - snapshot_lock_started) * 1000
                 snapshot_by_key = {(row.tenant_id, row.machine_id): row for row in snapshots}
@@ -795,6 +813,19 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
                                   ("factory_id", "gateway_id", "timestamp", "message_id", "quality", "source", "values_json")},
                             where=excluded.timestamp > table.c.timestamp
                         ).returning(table.c.tenant_id, table.c.machine_id)
+                        if combine:
+                            # PostgreSQL executes both DML CTEs even when a stale
+                            # timestamp makes the snapshot UPSERT a no-op.
+                            def bulk_cte(model, rows, name):
+                                table = model.__table__
+                                # Generated multi-VALUES placeholders otherwise collide
+                                # across INSERTs that share column names.
+                                params = [{key: bindparam(None, val, type_=table.c[key].type)
+                                           for key, val in row.items()} for row in rows]
+                                return table.insert().values(params).cte(name)
+                            statement = statement.add_cte(
+                                bulk_cte(Telemetry, telemetry_rows, "insert_samples"),
+                                bulk_cte(TelemetryIngestionReceipt, receipt_bulk, "insert_receipts"))
                         applied_keys = {(row[0], row[1]) for row in db.execute(statement).all()}
                     else:
                         for row in snapshot_bulk:
@@ -806,7 +837,7 @@ def persist_batch_sync(payloads: list[TelemetryIn]) -> list[dict[str, Any]]:
                                 for field, value in row.items(): setattr(current, field, value)
                                 applied_keys.add(key)
 
-                if applied_keys:
+                if applied_keys and needs_lifecycle:
                     active_rows = db.scalars(select(AlarmEvent).where(
                         tuple_(AlarmEvent.tenant_id, AlarmEvent.machine_id).in_(sorted(applied_keys)),
                         AlarmEvent.status == "active")).all()
@@ -1223,15 +1254,28 @@ async def ingest_batch(payload: TelemetryBatch, request: Request,
     persistence_ms = 0.0
     try:
         auth_started = time.perf_counter()
-        authorized = await authorize_gateway(first, x_gateway_token)
-        sql_stats["authentication_ms"] = round((time.perf_counter() - auth_started) * 1000, 3)
+        outcomes = None
+        def persist_authorized(db):
+            nonlocal outcomes, persistence_ms, stage
+            sql_stats["authentication_ms"] = round((time.perf_counter() - auth_started) * 1000, 3)
+            sql_stats["sql_phase"] = "ingestion"
+            stage = "batch_persistence"
+            started = time.perf_counter()
+            outcomes = (persist_batch_sync(payload.messages) if db is None else
+                        persist_batch_sync(payload.messages, session=db))
+            persistence_ms = (time.perf_counter() - started) * 1000
+
+        if APP_ENV == "production" and engine.dialect.name == "postgresql":
+            authorized = await authorize_gateway_identity(first.tenant_id, first.factory_id,
+                first.gateway_id, x_gateway_token, on_authorized=persist_authorized)
+        else:
+            authorized = await authorize_gateway(first, x_gateway_token)
+        if outcomes is None:
+            sql_stats["authentication_ms"] = round((time.perf_counter() - auth_started) * 1000, 3)
         if not authorized:
             raise HTTPException(401, "Gateway kimlik doğrulaması başarısız")
-        sql_stats["sql_phase"] = "ingestion"
-        stage = "batch_persistence"
-        persistence_started = time.perf_counter()
-        outcomes = await asyncio.to_thread(persist_batch_sync, payload.messages)
-        persistence_ms = (time.perf_counter() - persistence_started) * 1000
+        if outcomes is None:
+            await asyncio.to_thread(persist_authorized, None)
         for outcome in outcomes:
             if not outcome.get("accepted"):
                 if outcome.get("status") == "retry":

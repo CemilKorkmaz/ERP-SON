@@ -78,10 +78,14 @@ def run_production(path, token, stop_file, queue_lock):
                 raise ValueError("Profile material changed")
             await configure_secure_client(client, config)
 
+        # Allow a pending commit to finish through a brief network stall, inside
+        # the 10 s live acceptance budget. The default 8 s read timeout otherwise
+        # discards the in-flight reply and starts a second transaction.
         # Keep FIFO and the existing retry schedule. Amortize cloud round trips
         # when many live samples become eligible together after an outage.
         runtime = {**config, "source": "opcua", "transport": "http",
-                   "batch_size": 250,
+                   "batch_size": 250, "live_flush_interval_seconds": .05,
+                   "http_read_timeout_seconds": 9.8,
                    "sqlite_path": str(folder / "gateway.sqlite3"),
                    "shutdown_status_path": str(folder / "shutdown.json")}
         os.environ["GATEWAY_LOG_LEVEL"] = "INFO"
