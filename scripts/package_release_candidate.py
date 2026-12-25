@@ -23,7 +23,7 @@ REPORTS=("windows-smoke-report.json","windows-commissioning-report.json",
          "windows-gateway-auth-report.json","windows-production-runtime-report.json","windows-scm-report.json")
 ROOT=Path(__file__).resolve().parents[1]
 GUIDE="docs/PILOT_RELEASE_START_TR.md"
-VERSION="1.0.0-pilot.1"
+VERSION="1.0.0-pilot.5"
 SOURCE="ERP-SON-source.zip"
 INSTALLER="ForgeOS-Gateway-Setup.exe"
 ALLOWED_ENV={".env.example",".env.cloud.example"}

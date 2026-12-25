@@ -132,11 +132,17 @@ def supervise(worker, config, stopping, pulse=lambda:None):
     if host_lock.is_symlink() or host_lock.resolve().parent!=folder.resolve():
         raise ValueError("Invalid host lock directory")
     with acquire_host_lock(host_lock), worker_job() as attach:
+        from windows.service_updates import ServiceUpdates
+        updater = ServiceUpdates.open(worker,config)
         attempt=0
         process=None
         marker=None
         try:
             while not stopping():
+                if updater:
+                    worker=updater.current()
+                    updater.reset()
+                switch=False
                 marker=folder/("stop-"+uuid.uuid4().hex+".request")
                 attempt+=1
                 started=time.monotonic()
@@ -144,11 +150,17 @@ def supervise(worker, config, stopping, pulse=lambda:None):
                 try:
                     process=subprocess.Popen([str(worker),"run-production","--config",str(config),
                         "--stop-file",str(marker),"--stored-token"],
-                        cwd=config.parent,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                        cwd=config.parent,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE if updater else subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
                     attach(process)
+                    if updater:
+                        updater.observe(process.stdout)
                     write_status(folder,state="worker_process_running",attempt=attempt,worker_pid=process.pid)
                     while process.poll() is None:
+                        if updater and not stopping() and not switch:
+                            switch=updater.tick(time.monotonic()-started)
+                            if switch:
+                                marker.touch(exist_ok=True)
                         if stopping():
                             marker.touch(exist_ok=True)
                             pulse()
@@ -165,6 +177,8 @@ def supervise(worker, config, stopping, pulse=lambda:None):
                 if stopping():
                     write_status(folder,state="stopped",attempt=attempt,worker_exit_code=code)
                     return 0 if code==0 else 1
+                if updater and updater.transition(switch,code):
+                    continue
                 duration=time.monotonic()-started
                 if duration>=300:
                     attempt=1

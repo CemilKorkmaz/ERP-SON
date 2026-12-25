@@ -1256,13 +1256,38 @@ async def gateway_heartbeat(payload: GatewayHeartbeatIn, x_gateway_token: str | 
     observed_at = await asyncio.to_thread(save)
     return {"accepted": True, "observed_at": observed_at}
 
+class UpdateReport(GatewayVerifyIn):
+    code: str = Field(pattern=r"^(OK|U0[1-8])$")
+    sequence: int = Field(strict=True, ge=0, le=2147483647)
+
+
+@app.post("/api/gateway/update-report")
+async def update_report(payload: UpdateReport, x_gateway_token: str | None = Header(default=None)):
+    if not x_gateway_token or not await authorize_gateway_identity(
+            payload.tenant_id,payload.factory_id,payload.gateway_id,x_gateway_token):
+        raise HTTPException(401, "Gateway kimlik doğrulaması başarısız")
+    def save():
+        with SessionLocal() as db:
+            db.add(GatewayHealth(tenant_id=payload.tenant_id,gateway_id=payload.gateway_id,
+                online=False,pending_count=0,details_json={"update_code":payload.code,"sequence":payload.sequence}))
+            db.commit()
+    await asyncio.to_thread(save)
+    return {"accepted":True}
+
+
 @app.get("/api/gateway/health")
 def gateway_health(user: UserContext = Depends(current_user)) -> list[dict[str, Any]]:
     """Latest authorized heartbeat per gateway; stale heartbeat is not reported online."""
     with SessionLocal() as db:
         rows = db.scalars(select(GatewayHealth).order_by(GatewayHealth.observed_at.desc()).limit(1000)).all()
+        reports = {}
         latest: dict[str, GatewayHealth] = {}
         for row in rows:
+            if (row.details_json or {}).get("update_code"):
+                history = reports.setdefault((row.tenant_id,row.gateway_id),[])
+                if len(history)<5:
+                    history.append({**row.details_json,"at":_utc_iso(row.observed_at)})
+                continue
             if row.gateway_id not in latest:
                 gateway = db.get(Gateway, row.gateway_id)
                 if gateway and user.can_access_factory(row.tenant_id, gateway.factory_id): latest[row.gateway_id] = row
@@ -1272,7 +1297,7 @@ def gateway_health(user: UserContext = Depends(current_user)) -> list[dict[str, 
             age = max(0, int((now - observed).total_seconds()))
             output.append({"gateway_id": row.gateway_id, "tenant_id": row.tenant_id, "observed_at": _utc_iso(row.observed_at),
                 "age_seconds": age, "online": bool(row.online and age < 90), "pending_count": row.pending_count,
-                "details": row.details_json or {}})
+                "updates":reports.get((row.tenant_id,row.gateway_id),[]),"details": row.details_json or {}})
         return output
 
 @app.post("/api/telemetry/ingest/batch")

@@ -54,14 +54,14 @@ def fetch(name, limit, dest):
             dest.write(block)
 
 
-def verify(raw):
+def verify(raw, channel="local"):
     m = json.loads(raw)
     seq, digest = m["sequence"], m["sha256"]
     if type(seq) is not int or not 0 <= seq < 2**31 or not re.fullmatch(
             r"[0-9a-f]{64}" if seq else "", digest):
         raise ValueError("Manifest")
     Ed25519PublicKey.from_public_bytes(bytes.fromhex(PUBLIC)).verify(
-        bytes.fromhex(m["signature"]), f"forgeos-local-win64-v1:{seq}:{digest}".encode())
+        bytes.fromhex(m["signature"]), f"forgeos-{channel}-win64-v1:{seq}:{digest}".encode())
     return seq, digest
 
 
@@ -87,9 +87,16 @@ def unpack(package, folder, digest):
 
 
 class Updates:
+    channel = "local"
+    manifest = "latest.json"
+    prefix = ""
+
+    def preflight(self):
+        return [["self-test"],["check-config","--config",self.profile]]
+
     def __init__(self, root, profile):
         self.root, self.profile = root, profile
-        self.home = profile.parent/"updates"
+        self.home = root/"updates" if self.channel=="service" else profile.parent/"updates"
         self.home.mkdir(exist_ok=True)
         self.file = self.home/"state.json"
         self.state = json.loads(self.file.read_text()) if self.file.exists() else dict(active=0, highest=0)
@@ -127,9 +134,9 @@ class Updates:
         code, seq = "U01", 0
         try:
             buf = io.BytesIO()
-            fetch("latest.json",4096,buf)
+            fetch(self.manifest,4096,buf)
             code = "U02"
-            seq, digest = verify(buf.getvalue())
+            seq, digest = verify(buf.getvalue(),self.channel)
             if seq <= self.state["highest"]:
                 return
             with tempfile.TemporaryDirectory(dir=self.home) as temp:
@@ -138,11 +145,11 @@ class Updates:
                 folder.mkdir()
                 code = "U01"
                 with package.open("wb") as f:
-                    fetch(f"{seq}.zip",96*1024**2,f)
+                    fetch(f"{self.prefix}{seq}.zip",96*1024**2,f)
                 code = "U03"
                 unpack(package, folder, digest)
                 code = "U04"
-                for args in (["self-test"],["check-config","--config",self.profile]):
+                for args in self.preflight():
                     subprocess.run([folder/EXE,*args],cwd=folder,creationflags=subprocess.CREATE_NO_WINDOW,
                         check=True, timeout=45,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                 code = "U08"
@@ -160,7 +167,7 @@ class Updates:
             backup = self.home/f"backup-{seq}-{time.time_ns()}"
             backup.mkdir()
             shutil.copy2(self.profile,backup/self.profile.name)
-            db = self.profile.with_name("gateway.sqlite3")
+            db = self.home.parent/"gateway.sqlite3"
             if db.exists():
                 with closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as src, closing(
                         sqlite3.connect(backup/db.name)) as dst:
@@ -181,7 +188,7 @@ class Updates:
         else:
             seq = old.pop("trial")
         backup = self.home/self.state["backup"]/self.profile.name
-        if backup.read_bytes()!=self.profile.read_bytes():
+        if self.channel=="local" and backup.read_bytes()!=self.profile.read_bytes():
             shutil.copy2(backup,self.profile)
         atomic(self.file,old)
         self.state = old

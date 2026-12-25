@@ -13,7 +13,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
-VERSION = "1.0.0-pilot.1"
+VERSION = "1.0.0-pilot.5"
 DEMO = {
   "tenant_id": "demo-tenant",
   "factory_id": "demo-factory",
