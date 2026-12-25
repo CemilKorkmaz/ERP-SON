@@ -89,7 +89,7 @@ jobs:
       - name: Build Windows onedir EXE
         shell: pwsh
         run: |
-          python -m PyInstaller --noconfirm --clean --onedir --name ForgeOS-Gateway --paths . --collect-submodules asyncua --collect-data asyncua --collect-data certifi --collect-data tzdata windows/gateway_launcher.py
+          python -m PyInstaller --noconfirm --clean --onedir --name ForgeOS-Gateway --paths . --collect-all snap7 --collect-all pymodbus --collect-submodules asyncua --collect-data asyncua --collect-data certifi --collect-data tzdata windows/gateway_launcher.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path 'dist/ForgeOS-Gateway/ForgeOS-Gateway.exe')) { throw 'Missing EXE' }
       - name: Build windowed GUI

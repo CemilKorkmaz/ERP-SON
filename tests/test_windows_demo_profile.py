@@ -41,3 +41,23 @@ def test_windows_version_matches_release_bundle():
     assert launcher.VERSION == version
     installer = (root / "windows/installer/ForgeOS-Gateway.iss").read_text(encoding="utf-8")
     assert f'#define ProductVersion "{version}"' in installer.splitlines()
+
+
+@pytest.mark.parametrize("protocol", ["modbus_tcp", "s7"])
+def test_windows_field_profile(tmp_path, protocol):
+    path = tmp_path / "config.json"
+    port = launcher.PORTS[protocol]
+    launcher.init_demo(path, port, 18000, protocol)
+    cfg = launcher.validate(path)
+    assert cfg["input_protocol"] == protocol
+    assert cfg["endpoint"] == f"tcp://127.0.0.1:{port}"
+    with pytest.raises(FileExistsError):
+        launcher.init_demo(path, port, 18000, protocol)
+    for endpoint in ("tcp://192.0.2.1:15020", "tcp://127.0.0.1:102"):
+        path.write_text(json.dumps(dict(cfg, endpoint=endpoint)))
+        with pytest.raises(ValueError):
+            launcher.validate(path)
+    cfg["machines"][0]["tags"][0]["read_only"] = False
+    path.write_text(json.dumps(cfg))
+    with pytest.raises(ValueError):
+        launcher.validate(path)

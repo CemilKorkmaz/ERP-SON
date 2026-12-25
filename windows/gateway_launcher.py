@@ -162,11 +162,42 @@ for machine in DEMO["machines"]:
 def output(data):
     print(json.dumps(data, ensure_ascii=True), flush=True)
 
-def init_demo(path: Path, opcua_port: int, api_port: int) -> None:
+PORTS = {"opcua": 4840, "modbus_tcp": 15020, "s7": 11102}
+
+
+def pilot_profile(protocol):
+    if protocol == "opcua":
+        return DEMO
+    if protocol not in PORTS:
+        raise ValueError("Unknown protocol")
+    profile = deepcopy(DEMO)
+    profile["input_protocol"] = protocol
+    stride = 2 if protocol == "s7" else 1
+    for i, machine in enumerate(profile["machines"]):
+        base = i * 10 * stride
+        tags = []
+        for j, name in enumerate(("temperature_actual", "temperature_target", "gas_total_nm3", "energy_total_kwh")):
+            tags.append(dict(name=name, type="float32", address=base+2*j*stride, read_only=True, db=1))
+        for bit, name in enumerate(("burner_active", "alarm_active", "gas_pressure_alarm",
+                                    "motor_fault_alarm", "high_temperature_alarm")):
+            tags.append(dict(name=name, type="bool", address=base+8*stride, bit=bit, read_only=True, db=1))
+        machine["tags"] = tags
+    return profile
+
+
+def pilot_endpoint(protocol, port):
+    if protocol == "opcua":
+        return f"opc.tcp://127.0.0.1:{port}/freeopcua/server/"
+    if port < 1024:
+        raise ValueError("Use a simulation port")
+    return f"tcp://127.0.0.1:{port}"
+
+
+def init_demo(path: Path, opcua_port: int, api_port: int, protocol="opcua") -> None:
     if not all(1 <= p <= 65535 for p in (opcua_port, api_port)):
         raise ValueError("Invalid port")
     path.parent.mkdir(parents=True, exist_ok=True)
-    config = {**DEMO, "endpoint": f"opc.tcp://127.0.0.1:{opcua_port}/freeopcua/server/",
+    config = {**pilot_profile(protocol), "endpoint": pilot_endpoint(protocol, opcua_port),
               "backend_url": f"http://127.0.0.1:{api_port}",
               "sqlite_path": str(path.parent / "gateway.sqlite3"),
               "shutdown_status_path": str(path.parent / "shutdown.json")}
@@ -178,7 +209,9 @@ def validate(path: Path) -> dict:
     config = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(config, dict):
         raise ValueError("Invalid configuration")
-    allowed = set(DEMO) | {"endpoint","backend_url","sqlite_path","shutdown_status_path"}
+    protocol = config.get("input_protocol", "opcua")
+    profile = pilot_profile(protocol)
+    allowed = set(profile) | {"endpoint","backend_url","sqlite_path","shutdown_status_path"}
     if set(config) != allowed:
         raise ValueError("Only generated demo configuration is supported")
     interval = config["poll_interval_seconds"]
@@ -187,10 +220,14 @@ def validate(path: Path) -> dict:
     # Accept only the exact legacy map. Upgrade in memory without touching queued data.
     if config["machines"] == LEGACY_MACHINES:
         config["machines"] = deepcopy(DEMO["machines"])
-    for key in DEMO:
-        if key != "poll_interval_seconds" and config[key] != DEMO[key]:
+    for key in profile:
+        if key != "poll_interval_seconds" and config[key] != profile[key]:
             raise ValueError("Prototype requires the generated simulation profile")
-    for key,scheme,expected_path in (("endpoint","opc.tcp","/freeopcua/server/"),("backend_url","http","")):
+    if protocol != "opcua":
+        from gateway.field_reader import validate as validate_field
+        validate_field(config)
+    source = ("endpoint","opc.tcp","/freeopcua/server/") if protocol=="opcua" else ("endpoint","tcp","")
+    for key,scheme,expected_path in (source,("backend_url","http","")):
         address=urlsplit(config[key])
         if (address.scheme!=scheme or address.hostname!="127.0.0.1" or
             not address.port or address.username is not None or address.password is not None or
@@ -225,7 +262,7 @@ def update_demo(path: Path, opcua_port: int, api_port: int, interval: int) -> No
         raise ValueError("Invalid polling interval")
     with queue_lock(path.parent):
         config = validate(path)
-        endpoint = f"opc.tcp://127.0.0.1:{opcua_port}/freeopcua/server/"
+        endpoint = pilot_endpoint(config.get("input_protocol","opcua"), opcua_port)
         backend = f"http://127.0.0.1:{api_port}"
         if endpoint != config["endpoint"] or backend != config["backend_url"]:
             # Never reroute persisted measurements to a different endpoint.
@@ -287,7 +324,8 @@ def main():
     production.add_argument("--stop-file",required=True,type=Path)
     production.add_argument("--stored-token",action="store_true")
     init=commands.add_parser("init-demo");init.add_argument("--config",required=True,type=Path)
-    init.add_argument("--opcua-port",type=int,default=4840);init.add_argument("--api-port",type=int,default=8000)
+    init.add_argument("--protocol", choices=tuple(PORTS), default="opcua")
+    init.add_argument("--opcua-port","--input-port",type=int);init.add_argument("--api-port",type=int,default=8000)
     check=commands.add_parser("check-config");check.add_argument("--config",required=True,type=Path)
     check.add_argument("--show-machines", action="store_true")
     edit=commands.add_parser("update-demo");edit.add_argument("--config",required=True,type=Path)
@@ -343,7 +381,7 @@ def main():
             from windows.commissioning import preflight
             output(preflight(path));return 0
         if args.command=="init-demo":
-            init_demo(path,args.opcua_port,args.api_port);return 0
+            init_demo(path,PORTS[args.protocol] if args.opcua_port is None else args.opcua_port,args.api_port,args.protocol);return 0
         if args.command=="update-demo":
             update_demo(path,args.opcua_port,args.api_port,args.poll_interval);return 0
         if args.command=="check-config":
