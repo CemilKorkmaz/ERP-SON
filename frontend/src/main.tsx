@@ -1,3 +1,4 @@
+import {Monitor} from './Monitor';
 import {Management,OperationNav} from './Management';
 import React,{useEffect,useMemo,useRef,useState} from 'react';
 import{createRoot}from'react-dom/client';
@@ -189,8 +190,9 @@ useEffect(()=>{
   return()=>cancelAnimationFrame(frame)
  }
 },[page]);
-if(managementEnabled&&['home','facilities','access','mes','stock','purchases','sales','quality','staff','reports','maintenance','finance'].includes(page)){
- return <Management token={token} page={page} machines={machines} alarms={alarms} available={alarmsAvailable}
+const monitoring=['overview','machines','events','gateways'].includes(page);
+if(managementEnabled&&(monitoring||['home','facilities','access','mes','stock','purchases','sales','quality','staff','reports','maintenance','finance'].includes(page))){
+ return <Management monitor={monitoring?tenant=><Monitor key={tenant} tenant={tenant} token={token} machines={machines} alarms={alarms} available={alarmsAvailable} fresh={fresh} page={page} history={history} health={gatewayHealth} online={online} stream={streamOnline} label={machineLabel} factory={x=>factoryNames[factoryKey(x)]||x.factory_id} selected={selectedTrendMachine} select={id=>{setFactoryScope('');selectTrendMachine(id)}} reload={()=>{void load();void loadGatewayHealth();void loadAlarms();void loadHistory(trendMachineRef.current)}}/>:undefined} token={token} page={page} machines={machines} alarms={alarms} available={alarmsAvailable}
   online={online} stream={streamOnline} fresh={fresh} exit={onSignOut}
   open={(factory,machine)=>{
     const first=machines.find(m=>m.factory_id===factory);

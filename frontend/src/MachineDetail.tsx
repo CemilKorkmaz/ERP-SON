@@ -1,3 +1,4 @@
+import {Period,buckets,usePeriod} from './Period'
 import { useEffect, useMemo, useState } from 'react';
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { ArrowLeft, RotateCw } from 'lucide-react';
@@ -36,6 +37,7 @@ export function MachineDetail({machine,token,name,factoryName,fresh,onBack}:{mac
   return()=>{active=false;controller.abort()};
  },[machine.machine_id,machine.tenant_id,machine.factory_id,token,start,window.end]);
  const samples=useMemo(()=>telemetry.rows.filter(r=>r.quality==='GOOD'&&isNumber(r.values?.temperature_actual)).map(r=>r.values.temperature_actual as number),[telemetry.rows]);
+ const [period,setPeriod]=usePeriod();
  const chart=useMemo(()=>{
   const rows=[...telemetry.rows].sort((a,b)=>Date.parse(a.timestamp)-Date.parse(b.timestamp));
   const result:{time:number;actual:number|null;target:number|null}[]=[];
@@ -43,8 +45,8 @@ export function MachineDetail({machine,token,name,factoryName,fresh,onBack}:{mac
    const time=Date.parse(r.timestamp);const last=result[result.length-1];
    if(last&&time-last.time>15000)result.push({time:last.time+1,actual:null,target:null});
    result.push({time,actual:r.quality==='GOOD'&&isNumber(r.values?.temperature_actual)?r.values.temperature_actual:null,target:r.quality==='GOOD'&&isNumber(r.values?.temperature_target)?r.values.temperature_target:null});
-  }return result;
- },[telemetry.rows]);
+  }return buckets(result,period);
+ },[telemetry.rows,period]);
  const currentGood=machine.quality==='GOOD'&&Number.isFinite(Date.parse(machine.timestamp));
  const refresh=(minutes:number)=>{setTelemetry({status:'loading',rows:[]});setAlarms({status:'loading',rows:[]});setWindow({minutes,end:Date.now()})};
  return <div className="detail-view">
@@ -68,6 +70,7 @@ export function MachineDetail({machine,token,name,factoryName,fresh,onBack}:{mac
      <div><span>Geçerli / dönen</span><strong>{samples.length} / {telemetry.rows.length}</strong></div>
     </div>
     {telemetry.rows.length>=5000&&<p className="detail-warning">Kayıt sınırına ulaşıldı; aralığın daha eski ölçümleri eksik olabilir.</p>}
+    <Period value={period} set={setPeriod}/>
     {!samples.length?<p>Bu aralıkta geçerli sıcaklık ölçümü bulunamadı.</p>:<div className="detail-chart"><ResponsiveContainer width="100%" height="100%"><AreaChart data={chart}><CartesianGrid stroke="#30424e" strokeDasharray="3 5"/><XAxis dataKey="time" type="number" domain={[start,window.end]} tickFormatter={v=>new Date(v).toLocaleTimeString('tr-TR',{timeZone:'Europe/Istanbul',hour:'2-digit',minute:'2-digit'})} tick={{fill:'#9daab4',fontSize:11}}/><YAxis tick={{fill:'#9daab4',fontSize:11}} domain={['dataMin - 20','dataMax + 20']}/><Tooltip labelFormatter={v=>dateLabel(Number(v))} contentStyle={{background:'#17232d',border:'1px solid #30424e'}}/><Area dataKey="actual" name="Ölçülen °C" stroke="#21c7a4" fill="#21c7a433" connectNulls={false} isAnimationActive={false}/><Area dataKey="target" name="Hedef °C" stroke="#edaa55" fill="none" strokeDasharray="5 5" connectNulls={false} isAnimationActive={false}/></AreaChart></ResponsiveContainer></div>}
    </>}
   </section>

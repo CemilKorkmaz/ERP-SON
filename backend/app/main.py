@@ -182,14 +182,21 @@ def _pilot_display():
 _pilot = _pilot_display()
 
 
+# This retired synthetic unit belongs to the second factory of the pilot tenant.
+_RETIRED_DEMO = "35490944-d755-4f84-a40c-4c5e337a870d"
+
+
 def _display_query(query, model):
     if not _pilot:
         return query
     tenant, factory, ids = _pilot
-    return query.where((model.tenant_id != tenant) | (model.factory_id != factory) | model.machine_id.in_(ids))
+    return query.where((model.tenant_id != tenant) | ((model.machine_id.is_(None) | (model.machine_id != _RETIRED_DEMO)) &
+        ((model.factory_id != factory) | model.machine_id.in_(ids))))
 
 
 def _display_sample(row):
+    if _pilot and row.get("tenant_id") == _pilot[0] and row.get("machine_id") == _RETIRED_DEMO:
+        return False
     return (not _pilot or row.get("tenant_id") != _pilot[0] or row.get("factory_id") != _pilot[1]
             or row.get("machine_id") in _pilot[2])
 

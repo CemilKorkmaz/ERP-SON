@@ -55,6 +55,7 @@ type Directory = {
 }
 type Props = {
   token: string
+  monitor?: (tenant: string) => React.ReactNode
   page: string
   machines: Unit[]
   alarms: any[]
@@ -216,21 +217,30 @@ export function Management(p: Props) {
   )
   const fresh = units.filter(p.fresh)
   const module = extra.find(([key]) => key === p.page)
-  const title = module
-    ? module[1]
-    : p.page === 'purchases'
-      ? 'Satın alma ve tedarikçiler'
-      : p.page === 'stock'
-        ? 'Stok ve depo'
-        : p.page === 'mes'
-          ? 'Üretim yönetimi'
-          : p.page === 'facilities'
-            ? 'Fabrikalar'
-            : p.page === 'access'
-              ? data?.admin
-                ? 'Kullanıcılar ve yetkiler'
-                : 'Erişim bilgilerim'
-              : 'Yönetim paneli'
+  const title = p.monitor
+    ? (
+        {
+          overview: 'Operasyon',
+          machines: 'Fırınlar',
+          events: 'Alarmlar',
+          gateways: 'Gateway',
+        } as Record<string, string>
+      )[p.page]
+    : module
+      ? module[1]
+      : p.page === 'purchases'
+        ? 'Satın alma ve tedarikçiler'
+        : p.page === 'stock'
+          ? 'Stok ve depo'
+          : p.page === 'mes'
+            ? 'Üretim yönetimi'
+            : p.page === 'facilities'
+              ? 'Fabrikalar'
+              : p.page === 'access'
+                ? data?.admin
+                  ? 'Kullanıcılar ve yetkiler'
+                  : 'Erişim bilgilerim'
+                : 'Yönetim paneli'
   const link = (id: string, label: string, Icon: typeof Factory) => (
     <a
       key={id}
@@ -307,6 +317,8 @@ export function Management(p: Props) {
             </div>
           ) : !data ? (
             <div role="status">Yetkiler kontrol ediliyor…</div>
+          ) : p.monitor ? (
+            p.monitor(tenant)
           ) : p.page === 'mes' ||
             p.page === 'stock' ||
             module ||
@@ -585,6 +597,10 @@ function PersonRow({
   const [saved, save] = useState(!!m.draft),
     [result, msg] = useState(''),
     [busy, wait] = useState(false)
+  const [baseline, remember] = useState(plan)
+  const changed =
+    plan.role !== baseline.role ||
+    [...plan.factories].sort().join() !== [...baseline.factories].sort().join()
   function change(d: Plan) {
     edit(d)
     msg('')
@@ -606,6 +622,7 @@ function PersonRow({
         }),
       })
       if (!res.ok) throw Error()
+      remember(plan)
       save(true)
       msg('Taslak kaydedildi. Geçerli erişim değişmedi.')
     } catch {
@@ -644,7 +661,7 @@ function PersonRow({
           <summary>
             {saved ? 'Yetki taslağını düzenle' : 'Yetki taslağı oluştur'}
           </summary>
-          <form onSubmit={submit}>
+          <form className="access-plan" onSubmit={submit}>
             <p>
               Taslak yalnızca sizin için kaydedilir. Bu pilotta rol ve erişim
               değişiklikleri uygulanmaz.
@@ -663,11 +680,13 @@ function PersonRow({
                   ))}
                 </select>
               </label>
-              <div>Önerilen fabrika erişimi</div>
+              <div className="scope-title">
+                Fabrika erişimi <b>{plan.factories.length} seçili</b>
+              </div>
               {data.factories
                 .filter((f) => f.active)
                 .map((f) => (
-                  <label key={f.id}>
+                  <label key={f.id} className="site-option">
                     <input
                       type="checkbox"
                       checked={plan.factories.includes(f.id)}
@@ -683,7 +702,30 @@ function PersonRow({
                     {f.name}
                   </label>
                 ))}
-              <button>{busy ? 'Kaydediliyor…' : 'Taslağı kaydet'}</button>
+              <div className="proposal">
+                <small>ÖNERİLEN ERİŞİM</small>
+                <strong>
+                  {role(m.role)} → {role(plan.role)}
+                </strong>
+                <span>
+                  {data.factories
+                    .filter((f) => plan.factories.includes(f.id))
+                    .map((f) => f.name)
+                    .join(' · ') || 'Fabrika seçilmedi'}
+                </span>
+              </div>
+              <div className="draft-actions">
+                <button
+                  type="button"
+                  disabled={!changed}
+                  onClick={() => change(baseline)}
+                >
+                  Geri al
+                </button>
+                <button disabled={!changed && saved}>
+                  {busy ? 'Kaydediliyor…' : 'Taslağı kaydet'}
+                </button>
+              </div>
             </fieldset>
             <span role="status">{result}</span>
           </form>
