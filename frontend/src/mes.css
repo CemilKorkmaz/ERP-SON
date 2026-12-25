@@ -239,7 +239,7 @@
 @media (max-width: 850px) {
   .mg-bottom,
   .mg .mg-bottom {
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
   }
   .mg .mg-bottom a,
   .op-bottom a {
@@ -291,4 +291,8 @@ body:has(.mg) {min-width:0}
 .mes-pair{grid-template-columns:minmax(0,1fr)}
 .mg .mes-toolbar{font-size:12px}
 .mg .mes-tabs button{font-size:12px}
+}
+@media(max-width:550px) {
+ .stock .mes-tabs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+ .mg .mg-bottom a,.mg-bottom.op-bottom a {font-size:clamp(9px,2.5vw,12px);letter-spacing:-.25px}
 }

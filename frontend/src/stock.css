@@ -1,0 +1,48 @@
+.st-actions,
+.stock .mes-nums {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.stock .mes-tabs {
+  margin-bottom: 16px;
+}
+.stock .mes-grid button {
+  flex-direction: column;
+  align-items: flex-start;
+}
+.stock .mes-grid button svg,
+.stock a {
+  color: #55debc;
+}
+.stock .mes-nums b {
+  font-size: clamp(16px, 1.4vw, 21px);
+}
+.stock .mes-nums > div {
+  border: 1px solid #2a3b48;
+}
+.stock .mes-nums > div:last-child b {
+  color: #ffbd80;
+}
+.stock a {
+  display: inline-block;
+  padding: 12px 0;
+}
+@media (max-width: 850px) {
+  .st-actions,
+  .stock .mes-nums {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .mg .mg-bottom,
+  .mg-bottom.op-bottom {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+  .mg .mg-bottom a,
+  .mg-bottom.op-bottom a {
+    font-size: clamp(9px, 2.5vw, 12px);
+    letter-spacing: -0.25px;
+  }
+  .stock .mes-nums div {
+    padding: 9px;
+  }
+}

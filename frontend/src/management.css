@@ -406,7 +406,7 @@
     background: #101c26;
     border-top: 1px solid var(--edge);
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(6, 1fr);
     padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
   }
   .mg .mg-bottom a {

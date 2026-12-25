@@ -83,6 +83,7 @@ const nav = [
   ['home', 'Ana panel', LayoutGrid],
   ['overview', 'Operasyon', Activity],
   ['mes', 'Üretim', ClipboardList],
+  ['stock', 'Stok', Warehouse],
   ['facilities', 'Fabrikalar', Building2],
   ['access', 'Yetkiler', ShieldCheck],
 ] as const
@@ -170,15 +171,17 @@ export function Management(p: Props) {
   )
   const fresh = units.filter(p.fresh)
   const title =
-    p.page === 'mes'
-      ? 'Üretim yönetimi'
-      : p.page === 'facilities'
-        ? 'Fabrikalar'
-        : p.page === 'access'
-          ? data?.admin
-            ? 'Kullanıcılar ve yetkiler'
-            : 'Erişim bilgilerim'
-          : 'Yönetim paneli'
+    p.page === 'stock'
+      ? 'Stok ve depo'
+      : p.page === 'mes'
+        ? 'Üretim yönetimi'
+        : p.page === 'facilities'
+          ? 'Fabrikalar'
+          : p.page === 'access'
+            ? data?.admin
+              ? 'Kullanıcılar ve yetkiler'
+              : 'Erişim bilgilerim'
+            : 'Yönetim paneli'
   const link = (id: string, label: string, Icon: typeof Factory) => (
     <a
       key={id}
@@ -255,8 +258,9 @@ export function Management(p: Props) {
             </div>
           ) : !data ? (
             <div role="status">Yetkiler kontrol ediliyor…</div>
-          ) : p.page === 'mes' ? (
+          ) : p.page === 'mes' || p.page === 'stock' ? (
             <Mes
+              stock={p.page === 'stock'}
               key={tenant}
               tenant={tenant}
               token={p.token}
@@ -404,6 +408,12 @@ export function Management(p: Props) {
                       'İş emirleri, vardiyalar ve fire',
                       ClipboardList,
                     ],
+                    [
+                      'stock',
+                      'Stok ve depo',
+                      'Hammadde, mamul ve maliyet',
+                      Warehouse,
+                    ],
                     ['overview', 'Operasyon', 'Grafikler ve geçmiş', Activity],
                     ['events', 'Alarmlar', 'Son olaylar', Bell],
                     ['gateways', 'Gateway', 'Bağlantı ve kuyruk', Radio],
@@ -432,7 +442,7 @@ export function Management(p: Props) {
                 {(
                   [
                     ['Bakım', Wrench],
-                    ['Stok', Warehouse],
+
                     ['Raporlama', ChartNoAxesCombined],
                   ] as const
                 ).map(([name, I]) => (

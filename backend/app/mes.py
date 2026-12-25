@@ -34,6 +34,8 @@ class Plan(Strict):
 
 
 class Entry(Strict):
+    depot: str = Field(default="Hammadde",min_length=1,max_length=60)
+    destination: str = Field(default="Mamul",min_length=1,max_length=60)
     shift: str = Field(min_length=1, max_length=40)
     material: str = Field(min_length=1, max_length=80)
     lot: str = Field(min_length=1, max_length=60)
@@ -153,12 +155,17 @@ def record(tenant: str, factory: str, cmd: Command, user: UserContext = Depends(
         machines = {mid for mid in db.scalars(select(Machine.id).where(Machine.tenant_id==tenant,
                     Machine.factory_id==factory, Machine.is_active.is_(True)))
                     if _display_sample(dict(tenant_id=tenant, factory_id=factory, machine_id=mid))}
-        machine, event = transition(cmd, ledger(db, tenant, factory), machines)
+        orders = ledger(db, tenant, factory)
+        machine, event = transition(cmd, orders, machines)
         try:
             db.execute(text("""insert into mes_pilot.orders
                 (tenant_id,factory_id,machine_id,number,revision,request_id,actor,body)
                 values (:t,:f,:m,:n,:rev,:id,:actor,cast(:body as jsonb))"""),
                 {**params, "m":machine, "body":json.dumps(event)})
+            if cmd.entry:
+                from .stock import append, balances, production
+                movement = production(*balances(db, tenant, factory), cmd, orders[cmd.number])
+                append(db, params, movement)
             db.commit()
         except IntegrityError:
             db.rollback()

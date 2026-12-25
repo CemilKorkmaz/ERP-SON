@@ -47,8 +47,11 @@ from .management import router
 
 from .mes import router as mes_router
 
+from .stock import router as stock_router
+
 app.include_router(router)
 app.include_router(mes_router)
+app.include_router(stock_router)
 
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=[urlsplit(origin).hostname])
 allowed = {"/api/gateway/verify", "/api/gateway/heartbeat", "/api/telemetry/ingest/batch"}
@@ -67,7 +70,7 @@ async def pilot_surface(request: Request, call_next):
         permitted = True
     if request.method == "POST" and re.fullmatch(r"/api/management/[a-zA-Z0-9-]{1,36}/draft", path):
         permitted = True
-    if request.method in ("GET", "POST") and re.fullmatch(r"/api/mes/[a-zA-Z0-9-]{1,36}/[a-zA-Z0-9-]{1,36}", path):
+    if request.method in ("GET", "POST") and re.fullmatch(r"/api/(?:mes|stock)/[a-zA-Z0-9-]{1,36}/[a-zA-Z0-9-]{1,36}", path):
         permitted = True
     if not permitted:
         return Response(status_code=404)

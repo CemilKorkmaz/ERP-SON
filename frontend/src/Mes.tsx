@@ -1,3 +1,4 @@
+import Stock, { PickMaterial } from './Stock'
 import React, { useState, useEffect, useRef } from 'react'
 import {
   Plus,
@@ -45,6 +46,7 @@ type Order = {
   history: { at: string; action: string }[]
 }
 type Props = {
+  stock?: boolean
   token: string
   tenant: string
   units: Unit[]
@@ -109,15 +111,23 @@ const totals = (rows: Entry[]) => {
   )
 }
 export default function Mes(p: Props) {
-  const [selected, select] = useState('')
+  const [selected, select] = useState(
+    () => sessionStorage.getItem('mes-factory-' + p.tenant) || '',
+  )
   const choices = p.factories.filter((f) => f.active)
-  const factory = selected || choices[0]?.id
+  const factory = choices.find((f) => f.id === selected)?.id || choices[0]?.id
   if (!factory) return <p>Aktif fabrika erişiminiz bulunmuyor.</p>
   return (
     <div className="mes">
       <label className="mes-factory">
         Fabrika
-        <select value={factory} onChange={(e) => select(e.target.value)}>
+        <select
+          value={factory}
+          onChange={(e) => {
+            select(e.target.value)
+            sessionStorage.setItem('mes-factory-' + p.tenant, e.target.value)
+          }}
+        >
           {choices.map((f) => (
             <option key={f.id} value={f.id}>
               {f.name}
@@ -125,20 +135,29 @@ export default function Mes(p: Props) {
           ))}
         </select>
       </label>
-      <Workspace
-        key={factory}
-        {...p}
-        factory={factory}
-        units={p.units
-          .filter((m) => m.factory_id === factory)
-          .sort((a, b) =>
-            (a.machine_name || a.machine_id).localeCompare(
-              b.machine_name || b.machine_id,
-              'tr',
-              { numeric: true },
-            ),
-          )}
-      />
+      {p.stock ? (
+        <Stock
+          key={factory}
+          factory={factory}
+          tenant={p.tenant}
+          token={p.token}
+        />
+      ) : (
+        <Workspace
+          key={factory}
+          {...p}
+          factory={factory}
+          units={p.units
+            .filter((m) => m.factory_id === factory)
+            .sort((a, b) =>
+              (a.machine_name || a.machine_id).localeCompare(
+                b.machine_name || b.machine_id,
+                'tr',
+                { numeric: true },
+              ),
+            )}
+        />
+      )}
     </div>
   )
 }
@@ -422,7 +441,10 @@ function Workspace({
       <div className="mes-filters">
         <label>
           Fırın
-          <select value={machine} onChange={(e) => select(e.target.value)}>
+          <select
+            value={machine}
+            onChange={(e) => select(e.target.value)}
+          >
             <option value="">Tüm fırınlar</option>
             {units.map((m) => (
               <option key={m.machine_id} value={m.machine_id}>
@@ -696,8 +718,7 @@ function Workspace({
             ) : action === 'entry' ? (
               <>
                 {field('Gerçekleşen vardiya', 'shift', order?.shift)}
-                {field('Hammadde', 'material')}
-                {field('Parti / lot numarası', 'lot')}
+                <PickMaterial tenant={tenant} factory={factory} token={token} />
                 {field('Tüketilen hammadde (kg)', 'input', '', 'number')}
                 <div className="mes-pair">
                   {field('Net ürün (kg)', 'good', '', 'number')}
@@ -711,8 +732,8 @@ function Workspace({
                   false,
                 )}
                 <p>
-                  Her parti için net ürün ve fire toplamı hammadde miktarına
-                  eşit olmalı.
+                  Kaydettiğinizde stok hareketleri otomatik işlenir. Net ürün ve
+                  fire toplamı hammadde miktarına eşit olmalı.
                 </p>
               </>
             ) : (
