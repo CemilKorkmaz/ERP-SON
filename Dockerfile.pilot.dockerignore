@@ -15,3 +15,6 @@
 !frontend/src/*.css
 !mqtt_protocol.py
 !mqtt_runtime.py
+!gateway-feed/
+!gateway-feed/latest.json
+!gateway-feed/*.zip
