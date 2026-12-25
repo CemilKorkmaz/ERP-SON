@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 import psutil
 
 from windows.gateway_launcher import validate
+from windows.pilot_updates import Updates
 from windows.gateway_service import worker_job
 from simulator.server import FactorySimulator
 
@@ -38,7 +39,7 @@ def occupied():
                for p in psutil.process_iter(["name"]))
 
 
-def receiver(db):
+def receiver(db, seen):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -63,6 +64,13 @@ def receiver(db):
                         results.append(dict(message_id=mid, accepted=True))
             elif self.path != "/api/gateway/heartbeat":
                 return self.send_error(404)
+            if results:
+                with seen[0]:
+                    for row in data["messages"]:
+                        if row.get("quality")=="GOOD":
+                            ids = seen[1].setdefault(row["machine_id"],set())
+                            if len(ids)<3:
+                                ids.add(row["message_id"])
             body = json.dumps(dict(accepted=True, results=results)).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
@@ -71,7 +79,7 @@ def receiver(db):
     return Handler
 
 
-async def run(cfg, path, exe, attach):
+async def run(cfg, path, exe, attach, updates, seen, trial, pause):
     protocol = cfg.get("input_protocol", "opcua")
     port = urlsplit(cfg["endpoint"]).port
     host = "127.0.0.1"
@@ -94,7 +102,7 @@ async def run(cfg, path, exe, attach):
     process = None
     stop = path.with_name("stop-" + uuid.uuid4().hex + ".request")
     try:
-        while not path.with_name("pause.flag").exists():
+        while not pause.exists():
             if protocol == "opcua":
                 await sim.step(1)
             else:
@@ -115,14 +123,29 @@ async def run(cfg, path, exe, attach):
                 except Exception:
                     process.terminate()
                     raise
+                started = time.monotonic()
                 logging.info("Gateway PID %d %s", process.pid, protocol)
             if process.poll() is not None:
                 raise RuntimeError("Gateway exited")
+            if trial or updates.state.get("probation"):
+                with seen[0]:
+                    healthy = all(len(seen[1].get(m["machine_id"], ())) >= 3 for m in cfg["machines"])
+                if healthy and time.monotonic()-started >= 12:
+                    if trial:
+                        return True
+                    updates.commit()
+                elif time.monotonic()-started > max(60,4*cfg["poll_interval_seconds"]):
+                    raise TimeoutError("Telemetry health")
+            else:
+                updates.poll()
+                if updates.ready and not updates.thread.is_alive():
+                    return "switch"
             await asyncio.sleep(1)
     finally:
         if process and process.poll() is None:
             stop.touch()
-            await asyncio.to_thread(process.wait, 30)
+            if await asyncio.to_thread(process.wait, 30) != 0:
+                raise RuntimeError("Gateway stop failed")
         if protocol == "opcua":
             await sim.stop()
         elif protocol == "s7":
@@ -146,18 +169,43 @@ def main():
     cfg = validate(path)
     if cfg.get("input_protocol", "opcua") != protocol or cfg["backend_url"] != "http://127.0.0.1:18000":
         raise ValueError("Local pilot profile required")
-    while not occupied() and not path.with_name("pause.flag").exists():
+    updates = Updates(root,path)
+    pause = path.with_name("pause.flag")
+    while not occupied() and not pause.exists():
+        trial = updates.state.get("trial")
+        seq = trial or updates.state["active"]
         try:
-            with HTTPServer(("127.0.0.1", 18000), receiver(path.with_name("measurements.sqlite3"))) as api:
+            seen = (threading.Lock(), {})
+            current = path
+            if trial:
+                current = updates.home/updates.state["backup"]/"probe"/"config.json"
+                current.parent.mkdir()
+            with HTTPServer(("127.0.0.1", 0 if trial else 18000),
+                            receiver(current.with_name("measurements.sqlite3"),seen)) as api:
+                if trial:
+                    probe = dict(cfg, backend_url=f"http://127.0.0.1:{api.server_port}",
+                                 sqlite_path=str(current.with_name("gateway.sqlite3")),
+                                 shutdown_status_path=str(current.with_name("shutdown.json")))
+                    current.write_text(json.dumps(probe))
+                validated = validate(current)
                 threading.Thread(target=api.serve_forever, daemon=True).start()
                 try:
                     with worker_job() as attach:
-                        asyncio.run(run(cfg, path, root / "ForgeOS-Gateway.exe", attach))
+                        result = asyncio.run(run(validated,current,updates.exe(seq),attach,updates,seen,trial,pause))
                 finally:
                     api.shutdown()
+            if result == "switch":
+                updates.begin()
+            elif trial and result is True:
+                updates.promote()
+            elif trial:
+                updates.fail()
         except Exception:
             logging.exception("Pilot startup failed")
-            time.sleep(30)
+            if updates.state.get("trial") or updates.state.get("probation"):
+                updates.fail()
+            else:
+                time.sleep(30)
 
 
 if __name__ == "__main__":

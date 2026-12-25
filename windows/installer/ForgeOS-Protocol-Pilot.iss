@@ -1,7 +1,7 @@
 ﻿[Setup]
 AppId=ForgeOS.Protocol.Pilot
 AppName=ForgeOS Gateway Protokol Pilotu
-AppVersion=1.0.0-pilot.3
+AppVersion=1.0.0-pilot.4
 DefaultDirName={localappdata}\Programs\ForgeOS Protocol Pilot
 DisableDirPage=yes
 DisableProgramGroupPage=yes
@@ -23,6 +23,7 @@ Source: "..\..\dist\ForgeOS-Pilot\*"; DestDir: "{app}\Pilot"; Flags: recursesubd
 Source: "..\..\dist\ForgeOS-Gateway\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 
 [Icons]
+Name: "{userprograms}\ForgeOS Güncelleme Raporu"; Filename: "{sys}\notepad.exe"; Parameters: """{app}\Gateway-Updates.txt"""; Check: not WizardSilent
 Name: "{userprograms}\ForgeOS Protokol Pilotu"; Filename: "{app}\Pilot\ForgeOS-Pilot.exe"; Parameters: "{code:Protocol}"; Check: not WizardSilent
 Name: "{userstartup}\ForgeOS Yerel Pilot"; Filename: "{app}\Pilot\ForgeOS-Pilot.exe"; Parameters: "{code:Protocol}"; Tasks: autopilot; Check: not WizardSilent
 
@@ -67,6 +68,8 @@ var
   Code: Integer;
 begin
   if Step <> ssPostInstall then Exit;
+  if not FileExists(ExpandConstant('{app}\Gateway-Updates.txt')) then
+    SaveStringToFile(ExpandConstant('{app}\Gateway-Updates.txt'), 'ForgeOS Gateway - Update log' + #13#10, False);
   if not WizardSilent and not WizardIsTaskSelected('autopilot') then
     DeleteFile(ExpandConstant('{userstartup}\ForgeOS Yerel Pilot.lnk'));
   Profile := ExpandConstant('{app}\profiles\') + Protocol('') + '\config.json';
