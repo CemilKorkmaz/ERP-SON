@@ -118,7 +118,7 @@ def inventory(tenant:str,factory:str,user:UserContext=Depends(current_user)):
         history = []
         for at,body in db.execute(text("""select recorded_at,body from mes_pilot.stock
            where tenant_id=:t and factory_id=:f
-           and (not (body ? 'ops') or body->>'action'='shipment') and body->>'action' not in ('supplier','order','close')
+           and (not (body ? 'ops') or body->>'action'='shipment') and body->>'action' not in ('finance','supplier','order','close')
            order by recorded_at desc limit 200"""),{"t":tenant,"f":factory}):
             ops = body.pop("ops", None)
             summary = body.pop("summary", None)

@@ -83,6 +83,12 @@ const statuses: Record<string, string> = {
   suspended: 'Askıda',
 }
 const extra = [
+  [
+    'finance',
+    'Finans',
+    ChartNoAxesCombined,
+    'Bordro, muhasebe, e-fatura ve vergi',
+  ],
   ['sales', 'Satış ve müşteriler', Truck, 'Müşteri, fiyat ve sevkiyat'],
   ['quality', 'Kalite kontrol', BadgeCheck, 'Parti onayı, bekletme ve ret'],
   ['staff', 'Personel ve vardiya', UsersRound, 'Ekip, görev ve çalışma planı'],
@@ -106,7 +112,14 @@ const nav = [
 ] as const
 const mobile = nav.filter(
   ([k]) =>
-    !['quality', 'staff', 'maintenance', 'facilities', 'access'].includes(k),
+    ![
+      'finance',
+      'quality',
+      'staff',
+      'maintenance',
+      'facilities',
+      'access',
+    ].includes(k),
 )
 const compact: Record<string, string> = {
   sales: 'Satış',

@@ -110,6 +110,11 @@ def state(rows):
     data = {k: {} for k in ("customer", "employee", "shift", "maintenance", "latest")}
     data.update(quality=[], shipment=[], expense=[], production=[])
     for at, ident, body in rows:
+        if body["action"]=="finance":
+            r=body["finance"]
+            data["expense"].append(dict(id=str(ident),day=r["month"]+"-01",amount=r["cost"],
+                category="İşçilik",note="Aylık toplam işveren maliyeti",document="BORDRO-"+r["month"],payroll=True))
+            continue
         if body["action"] == "production":
             data["production"].append(dict(day=at.astimezone(TR).date().isoformat(),
                 batch=body["batch"], shift=body["shift"], scrap=body["scrap"], loss=body["loss"],
@@ -135,7 +140,7 @@ def state(rows):
 
 def read(db, tenant, factory):
     return state(db.execute(text("""select recorded_at,request_id,body from mes_pilot.stock
-        where tenant_id=:t and factory_id=:f and (body ? 'ops' or body->>'action'='production')
+        where tenant_id=:t and factory_id=:f and (body ? 'ops' or body->'finance' ? 'employee' or body->>'action'='production')
         order by recorded_at,request_id"""),dict(t=tenant,f=factory)))
 
 
@@ -223,6 +228,8 @@ def overview(tenant:str, factory:str, start:date, end:date, user:UserContext=Dep
                 q = latest.get((material,lot),{})
                 items.append(dict(material=material,lot=lot,depot=depot,kg=str(kg),
                                   verdict=q.get("verdict","pending"),revision=q.get("revision",0)))
+        if not (user.platform_admin or "tenant_admin" in user.tenant_roles.get(tenant,())):
+            d["expense"]=[e for e in d["expense"] if not e.get("payroll")]
         totals = report(d,start.isoformat(),end.isoformat())
         for k in ("customer","employee","shift","maintenance"):
             d[k] = list(d[k].values())

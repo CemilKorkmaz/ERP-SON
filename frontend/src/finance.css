@@ -1,0 +1,64 @@
+.fin .mg-box {
+  margin: 16px 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.fin .fin-line {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 0;
+  border-bottom: 1px solid #748fa433;
+}
+.fin .fin-entry {
+  margin: 15px 0;
+}
+.fin .fin-line b,
+.fin-paper small {
+  color: #64eac3;
+}
+.fin p {
+  line-height: 1.6;
+}
+.fin select,
+.fin input,
+.fin label,
+.fin form {
+  max-width: 100%;
+  min-width: 0;
+}
+.fin .mes-tabs button {
+  justify-content: center;
+}
+.fin [role='alert'] {
+  color: #ffbb90;
+}
+.fin-paper button {
+  margin-top: 16px;
+}
+@media print {
+  body:has(.print-fin) * {
+    visibility: hidden;
+  }
+  body:has(.print-fin) .print-fin,
+  body:has(.print-fin) .print-fin * {
+    visibility: visible;
+    color: black !important;
+    background: white !important;
+  }
+  body:has(.print-fin) .print-fin {
+    position: absolute;
+    inset: 0;
+    z-index: 1000;
+    padding: 24px;
+  }
+  body:has(.print-fin) .print-fin button {
+    display: none;
+  }
+  body:has(.print-fin) .mg,
+  body:has(.print-fin) main {
+    position: static;
+    overflow: visible;
+  }
+}

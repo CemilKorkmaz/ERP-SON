@@ -189,7 +189,7 @@ useEffect(()=>{
   return()=>cancelAnimationFrame(frame)
  }
 },[page]);
-if(managementEnabled&&['home','facilities','access','mes','stock','purchases','sales','quality','staff','reports','maintenance'].includes(page)){
+if(managementEnabled&&['home','facilities','access','mes','stock','purchases','sales','quality','staff','reports','maintenance','finance'].includes(page)){
  return <Management token={token} page={page} machines={machines} alarms={alarms} available={alarmsAvailable}
   online={online} stream={streamOnline} fresh={fresh} exit={onSignOut}
   open={(factory,machine)=>{

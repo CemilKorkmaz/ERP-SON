@@ -1,3 +1,4 @@
+import Finance from './Finance'
 import Operations from './Operations'
 import Purchasing from './Purchasing'
 import Stock, { PickMaterial } from './Stock'
@@ -139,7 +140,14 @@ export default function Mes(p: Props) {
           ))}
         </select>
       </label>
-      {p.module ? (
+      {p.module === 'finance' ? (
+        <Finance
+          key={factory}
+          tenant={p.tenant}
+          factory={factory}
+          token={p.token}
+        />
+      ) : p.module ? (
         <Operations
           key={factory + '-' + p.module}
           page={p.module}
