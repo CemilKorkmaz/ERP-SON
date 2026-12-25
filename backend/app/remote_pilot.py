@@ -11,7 +11,8 @@ from sqlalchemy.engine import make_url
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 panel = Path("/srv/panel")
-origin = os.environ["ERPSON_PUBLIC_ORIGIN"]
+origin = os.environ.get("ERPSON_PUBLIC_ORIGIN") or os.environ["RENDER_EXTERNAL_URL"]
+os.environ["ERPSON_PUBLIC_ORIGIN"] = origin
 project = os.environ["SUPABASE_URL"]
 if not re.fullmatch(r"https://[a-z0-9.-]+", origin):
     raise RuntimeError("Set the exact public HTTPS origin without a trailing slash")
@@ -20,11 +21,21 @@ if not re.fullmatch(r"https://[a-z0-9]{20}\.supabase\.co", project):
 if project != Path("/srv/panel-origin").read_text().strip():
     raise RuntimeError("Panel and server project mismatch")
 db = make_url(os.environ["DATABASE_URL"])
-if (db.drivername != "postgresql+psycopg" or db.username != "erp_runtime"
-        or db.database != "postgres" or db.host != "db." + urlsplit(project).hostname
+ref = urlsplit(project).hostname.split(".")[0]
+direct = db.username == "erp_runtime" and db.host == "db." + urlsplit(project).hostname
+session = (db.username == "erp_runtime." + ref and db.port == 5432
+           and db.host == "aws-1-eu-west-1.pooler.supabase.com")
+if (db.drivername != "postgresql+psycopg" or not (direct or session)
+        or db.database != "postgres"
         or db.query.get("sslmode") != "verify-full"
         or set(db.query) - {"sslmode", "sslrootcert", "application_name"}):
-    raise RuntimeError("Expected direct, certificate-verified test database and restricted role")
+    raise RuntimeError("Expected restricted, certificate-verified test database and restricted role")
+if session:
+    import tempfile
+    with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".crt") as ca:
+        ca.write(os.environ["SUPABASE_CA_PEM"])
+    db = db.update_query_dict({"sslrootcert": ca.name})
+    os.environ["DATABASE_URL"] = db.render_as_string(hide_password=False)
 if os.getenv("SUPABASE_JWT_ISSUER", project + "/auth/v1") != project + "/auth/v1":
     raise RuntimeError("Unexpected JWT issuer")
 if os.getenv("SUPABASE_JWT_AUDIENCE", "authenticated") != "authenticated":
@@ -36,7 +47,7 @@ from .main import app
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=[urlsplit(origin).hostname])
 allowed = {"/api/gateway/verify", "/api/gateway/heartbeat", "/api/telemetry/ingest/batch"}
 reads = {"/api/gateway/health", "/api/tenants", "/api/factories", "/api/machines",
-         "/api/telemetry/history", "/api/alarms", "/live"}
+         "/api/telemetry/history", "/api/alarms", "/live", "/ready"}
 
 
 @app.middleware("http")
