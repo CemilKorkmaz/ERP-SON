@@ -1,15 +1,13 @@
-import FactoryBoard from './FactoryBoard'
-import { PanelLeft } from 'lucide-react'
-import { Mark, Appearance } from './Design'
-import { Ellipsis, X } from 'lucide-react'
 import Mes from './Mes'
 import React, { useEffect, useState } from 'react'
 import {
   Activity,
+  ArrowUpRight,
   Bell,
   Building2,
   ChevronRight,
   Factory,
+  Flame,
   LayoutGrid,
   LogOut,
   Radio,
@@ -135,6 +133,8 @@ const compact: Record<string, string> = {
   facilities: 'Tesis',
   access: 'Yetki',
 }
+const clock = (s: string) =>
+  new Date(s).toLocaleTimeString('tr-TR', { timeZone: 'Europe/Istanbul' })
 const role = (code: string) => labels[code] || code
 export function OperationNav() {
   return (
@@ -155,9 +155,9 @@ export function OperationNav() {
 function Brand() {
   return (
     <div className="mg-brand">
-      <Mark />
+      <Factory size={23} />
       <strong>
-        Forge<span>OS</span>
+        FORGE<span>OS</span>
       </strong>
       <small>ERP</small>
     </div>
@@ -165,8 +165,6 @@ function Brand() {
 }
 
 export function Management(p: Props) {
-  const drawer = React.useRef<HTMLDialogElement>(null)
-  const [compactMenu, collapse] = useState(false)
   const [companies, setCompanies] = useState<{ id: string; name: string }[]>([])
   const [tenant, select] = useState('')
   const [data, set] = useState<Directory>()
@@ -217,6 +215,7 @@ export function Management(p: Props) {
   const alerts = p.alarms.filter(
     (a) => a.tenant_id === tenant && a.status === 'active',
   )
+  const fresh = units.filter(p.fresh)
   const module = extra.find(([key]) => key === p.page)
   const title = p.monitor
     ? (
@@ -253,34 +252,11 @@ export function Management(p: Props) {
     </a>
   )
   return (
-    <section className="mg" data-compact={compactMenu}>
+    <section className="mg">
       <aside>
         <Brand />
-        <div className="profile-strip">
-          <b>
-            {(me?.name || data?.company || 'FO')
-              .slice(0, 2)
-              .toLocaleUpperCase('tr')}
-          </b>
-          <div>
-            <strong>{me?.name || data?.company || 'ForgeOS'}</strong>
-            <p>{me ? role(me.role) : 'Test ortamı'}</p>
-          </div>
-        </div>
-        <a className="primary-link" href="#mes">
-          <ClipboardList size={16} />
-          İş emirleri
-        </a>
-        <small>ANA MENÜ</small>
-        <nav>
-          {nav.map(([k, l, I]) => (
-            <React.Fragment key={k}>
-              {k === 'purchases' && <small>İŞLETME</small>}
-              {k === 'facilities' && <small>YÖNETİM</small>}
-              {link(k, l, I)}
-            </React.Fragment>
-          ))}
-        </nav>
+        <small>ÇALIŞMA ALANI</small>
+        <nav>{nav.map(([k, l, I]) => link(k, l, I))}</nav>
         <small>İZLEME</small>
         <nav>
           {link('events', 'Alarmlar', Bell)}
@@ -295,15 +271,6 @@ export function Management(p: Props) {
       <main>
         <header>
           <Brand />
-          <button
-            className="sidebar-toggle"
-            aria-label="Kenar menüsü"
-            aria-expanded={!compactMenu}
-            onClick={() => collapse(!compactMenu)}
-          >
-            <PanelLeft size={18} />
-          </button>
-          <strong className="page-crumb">{title}</strong>
           <div className="mg-company">
             <Building2 size={18} />
             {companies.length > 1 ? (
@@ -326,11 +293,6 @@ export function Management(p: Props) {
             )}
           </div>
           <span className="mg-role">{me ? role(me.role) : ''}</span>
-          <a className="header-alarm" aria-label="Alarmlar" href="#events">
-            <Bell size={19} />
-            {p.available && alerts.length > 0 && <i />}
-          </a>
-          <Appearance />
           <button onClick={p.exit} aria-label="Çıkış yap" title="Çıkış yap">
             <LogOut size={19} />
           </button>
@@ -338,20 +300,8 @@ export function Management(p: Props) {
         <div className="mg-wrap">
           <div className="mg-heading">
             <div>
-              <small>
-                <span className="env-dot" /> Test ortamı ·{' '}
-                {new Date().toLocaleDateString('tr-TR', {
-                  day: 'numeric',
-                  month: 'long',
-                  weekday: 'long',
-                  timeZone: 'Europe/Istanbul',
-                })}
-              </small>
-              <h1>
-                {p.page === 'home'
-                  ? 'Merhaba, ' + (me?.name || data?.company || 'ForgeOS')
-                  : title}
-              </h1>
+              <small>FORGEOS ERP &nbsp; / &nbsp; TEST ORTAMI</small>
+              <h1>{title}</h1>
             </div>
             <button
               aria-label="Yönetim bilgilerini yenile"
@@ -416,14 +366,102 @@ export function Management(p: Props) {
             </div>
           ) : (
             <>
-              <FactoryBoard
-                key={tenant}
-                tenant={tenant}
-                factories={data.factories}
-                units={units}
-                alerts={alerts}
-                {...p}
-              />
+              <div className="mg-stats">
+                {(
+                  [
+                    [
+                      'Fabrikalar',
+                      data.factories.length,
+                      'facilities',
+                      Building2,
+                    ],
+                    [
+                      'Güncel fırın',
+                      fresh.length + ' / ' + units.length,
+                      'machines',
+                      Flame,
+                    ],
+                    [
+                      'Aktif alarm',
+                      p.available ? alerts.length : '—',
+                      'events',
+                      Bell,
+                    ],
+                    [
+                      data.admin ? 'Kullanıcılar' : 'Yetkilerim',
+                      data.admin
+                        ? data.people.length
+                        : me
+                          ? role(me.role)
+                          : '—',
+                      'access',
+                      UsersRound,
+                    ],
+                  ] as const
+                ).map(([label, value, target, I]) => (
+                  <a key={target} href={'#' + target}>
+                    <I size={20} />
+                    <span>{label}</span>
+                    <b>{value}</b>
+                  </a>
+                ))}
+              </div>
+              <div className="mg-title">
+                <h2>Fırın sıcaklıkları</h2>
+                <span className={p.stream ? 'mg-green' : ''}>
+                  ●{' '}
+                  {p.stream
+                    ? 'Canlı bağlantı'
+                    : p.online
+                      ? 'Periyodik okuma'
+                      : 'Bağlantı yok'}
+                </span>
+              </div>
+              <div className="mg-grid">
+                {units.map((m) => {
+                  const good = p.fresh(m),
+                    v = m.values?.temperature_actual
+                  return (
+                    <button
+                      key={m.machine_id}
+                      className={'mg-box mg-unit ' + (good ? 'good' : '')}
+                      onClick={() => p.open(m.factory_id, m.machine_id)}
+                    >
+                      <div>
+                        <Flame size={20} />
+                        <strong>{m.machine_name || m.machine_id}</strong>
+                        <ArrowUpRight size={18} />
+                      </div>
+                      <p>
+                        {
+                          data.factories.find((f) => f.id === m.factory_id)
+                            ?.name
+                        }
+                      </p>
+                      <div className="mg-temp">
+                        {typeof v === 'number' && m.quality === 'GOOD'
+                          ? v.toLocaleString('tr-TR', {
+                              minimumFractionDigits: 1,
+                              maximumFractionDigits: 1,
+                            })
+                          : '—'}
+                        <span> °C</span>
+                      </div>
+                      <div className="mg-time">
+                        <span>
+                          {good
+                            ? '● Güncel'
+                            : m.quality === 'GOOD'
+                              ? 'Eski ölçüm'
+                              : 'Geçersiz ölçüm'}
+                        </span>
+                        <time>{clock(m.timestamp)}</time>
+                      </div>
+                    </button>
+                  )
+                })}
+              </div>
+              {!units.length && <p>Görüntülenebilir ölçüm yok.</p>}
               <div className="mg-title">
                 <h2>Modüller</h2>
               </div>
@@ -478,49 +516,8 @@ export function Management(p: Props) {
         </div>
       </main>
       <nav className="mg-bottom">
-        {mobile
-          .filter(([k]) => ['home', 'overview', 'mes', 'stock'].includes(k))
-          .map(([k, , I]) => link(k, compact[k], I))}
-        <button
-          type="button"
-          onClick={() => drawer.current?.showModal()}
-          aria-haspopup="dialog"
-          aria-current={
-            !['home', 'overview', 'mes', 'stock'].includes(p.page)
-              ? 'page'
-              : undefined
-          }
-        >
-          <Ellipsis size={19} />
-          Diğer
-        </button>
+        {mobile.map(([k, , I]) => link(k, compact[k], I))}
       </nav>
-      <dialog
-        ref={drawer}
-        className="app-drawer"
-        aria-label="Tüm modüller"
-        onClick={(e) => {
-          if (e.target === drawer.current) drawer.current.close()
-        }}
-      >
-        <div>
-          <div className="mg-title">
-            <h2>Modüller</h2>
-            <button aria-label="Kapat" onClick={() => drawer.current?.close()}>
-              <X size={20} />
-            </button>
-          </div>
-          <nav
-            onClick={(e) => {
-              if ((e.target as Element).closest('a')) drawer.current?.close()
-            }}
-          >
-            {nav.map(([k, l, I]) => link(k, l, I))}
-            {link('events', 'Alarmlar', Bell)}
-            {link('gateways', 'Gateway', Radio)}
-          </nav>
-        </div>
-      </dialog>
     </section>
   )
 }
