@@ -323,6 +323,23 @@ class StoreAndForward:
             self.db.commit()
             return cursor.rowcount
 
+    def expedite_recovered_http(self, limit: int) -> int:
+        """Release one bounded FIFO slice after a real, complete HTTPS ACK."""
+        now = time.time()
+        with self.lock, self.db:
+            # Never steal a lease, reset attempt counters or bypass a permanent
+            # rejection, rate limit, or a credential error.
+            cursor = self.db.execute("""
+                UPDATE outbound SET retry_after = 0 WHERE message_id IN (
+                    SELECT message_id FROM outbound
+                    WHERE error_blocked = 0 AND lease_owner IS NULL
+                      AND retry_after > ? AND last_attempt_at <= ?
+                      AND last_error IN ('timeout','ConnectError','ReadError','WriteError',
+                        'RemoteProtocolError','http_500','http_502','http_503','http_504')
+                    ORDER BY created_at, message_id LIMIT ?
+                )""", (now, now - 2, max(1, min(limit, 250))))
+            return cursor.rowcount
+
     def prepare_shutdown_drain(self) -> None:
         """Make retryable, unleased records eligible for the bounded final delivery window."""
         with self.lock:
@@ -599,7 +616,7 @@ class StoreAndForward:
                     logging.warning("gateway_audit_write_failed event=sqlite_ack_commit_complete")
             return cursor.rowcount==1
 
-    def failed(self, message_id: str, error: str, permanent: bool = False, worker_id: str | None = None, **_legacy) -> None:
+    def failed(self, message_id: str, error: str, permanent: bool = False, worker_id: str | None = None, *, live_transport: bool = False, **_legacy) -> None:
         """Retry transient failures forever with capped backoff; permanent rejects remain in SQLite and are manually reprocessable."""
         with self.lock:
             row=self.db.execute("SELECT payload,created_at,attempts,lease_owner FROM outbound WHERE message_id=?",(message_id,)).fetchone()
@@ -614,6 +631,11 @@ class StoreAndForward:
             else:
                 jittered=.5*(2**min(attempts,9))*(.8+(uuid.uuid4().int%4000)/10000)
                 delay=min(300.0,jittered)
+                if live_transport and attempts == 1 and error in {
+                        "ConnectError", "ReadError", "WriteError", "RemoteProtocolError", "timeout"}:
+                    # One short retry for a broken live TLS stream. HTTP status
+                    # errors, history and persistent failures retain backoff.
+                    delay = .15 * jittered
                 retry_started_ns=time.monotonic_ns()
                 retry_started_epoch=time.time()
                 self.db.execute("UPDATE outbound SET attempts=?,last_error=?,retry_after=?,last_attempt_at=?,lease_owner=NULL,lease_until=NULL WHERE message_id=?",
@@ -1485,6 +1507,9 @@ class HttpDelivery:
         keepalive=max(1,min(pool_size,int(keepalive_connections or pool_size)))
         limits=httpx.Limits(max_connections=pool_size,max_keepalive_connections=keepalive)
         self.secure_http = secure_http_context is not None
+        self._recovery_lock = threading.Lock()
+        self._next_recovery = 0.0
+        self._retry_pending = False
         secure_options = ({"verify": secure_http_context, "trust_env": False, "follow_redirects": False}
                           if self.secure_http else {})
         self.client=httpx.Client(timeout=httpx.Timeout(connect=connect_timeout,read=read_timeout or timeout,
@@ -1851,6 +1876,10 @@ class HttpDelivery:
         lane=completion["lane"]
         ticket=completion.get("ticket")
         failure_type=completion.get("failure_type")
+        if self.secure_http and (failure_type is not None or
+                                completion.get("response_status") in (500, 502, 503, 504)):
+            with self._recovery_lock:
+                self._retry_pending = True
         if failure_type is not None:
             category=str(completion.get("failure_category") or failure_type)
             if failure_type=="timeout":
@@ -1858,7 +1887,8 @@ class HttpDelivery:
                 self.metrics.increment("timeout")
                 self.metrics.increment("retry",len(batch))
                 for message_id,_payload in batch:
-                    self.store.failed(message_id,"timeout",worker_id=owner)
+                    self.store.failed(message_id,"timeout",worker_id=owner,
+                                      live_transport=self.secure_http and lane == "live")
                 logging.warning("gateway_batch_retry lane=%s category=timeout batch_size=%d",lane,len(batch))
                 return 0
             if failure_type=="http_status":
@@ -1871,7 +1901,8 @@ class HttpDelivery:
                 return 0
             self.metrics.increment("http_error")
             for message_id,_payload in batch:
-                self.store.failed(message_id,category,worker_id=owner)
+                self.store.failed(message_id,category,worker_id=owner,
+                                  live_transport=self.secure_http and lane == "live")
             self.metrics.increment("retry",len(batch))
             logging.error("gateway_batch_retry lane=%s category=%s",lane,category)
             return 0
@@ -1966,6 +1997,21 @@ class HttpDelivery:
                 self.store.failed(message_id,category,worker_id=owner)
                 self.metrics.increment("retry")
         self.metrics.increment("ack",acked)
+        if self.secure_http and acked and acked == len(batch):
+            # A positive per-message acknowledgement is stronger evidence than
+            # a successful TCP handshake. Throttle recovery during flapping.
+            with self._recovery_lock:
+                now = time.monotonic()
+                if self._retry_pending and now >= self._next_recovery:
+                    self._next_recovery = now + 2
+                    try:
+                        released = self.store.expedite_recovered_http(self.batch_size)
+                        if released:
+                            logging.info("http_recovery_ready count=%d", released)
+                        if not released and self.store.count() == 0:
+                            self._retry_pending = False
+                    except sqlite3.Error as exc:
+                        logging.warning("http_recovery_deferred category=%s", type(exc).__name__)
         backend_processing_ms=response.headers.get("X-Backend-Processing-Ms")
         if backend_processing_ms:
             self.metrics.observe("backend_ms",float(backend_processing_ms))

@@ -1,0 +1,17 @@
+**
+!backend/
+!backend/app/
+!backend/app/*.py
+!backend/requirements.txt
+!frontend/
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/index.html
+!frontend/tsconfig*.json
+!frontend/vite.config.ts
+!frontend/src/
+!frontend/src/*.tsx
+!frontend/src/*.ts
+!frontend/src/*.css
+!mqtt_protocol.py
+!mqtt_runtime.py

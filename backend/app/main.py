@@ -192,8 +192,9 @@ class Hub:
             try: await self.worker
             except asyncio.CancelledError: pass
             self.worker = None
-    async def connect(self, ws: WebSocket, user: UserContext) -> None:
-        await ws.accept()
+    async def connect(self, ws: WebSocket, user: UserContext, *, accepted: bool = False) -> None:
+        if not accepted:
+            await ws.accept()
         if len(self.clients) >= 200:
             await ws.close(code=1013, reason="WebSocket client limit reached")
             return
@@ -460,6 +461,20 @@ async def authorize_gateway_identity(tenant_id: str, factory_id: str, gateway_id
             query_started = time.perf_counter()
             try:
                 with db_diagnostics.stage("auth_query"):
+                    if on_authorized is not None and db.bind.dialect.name == "postgresql":
+                        # Apply only in this ingestion transaction. A lost client
+                        # must not leave a transaction holding message locks.
+                        # Respect any tighter limits already set by the DBA.
+                        db.execute(text("""
+                            SELECT set_config(caps.key, caps.cap_ms::text || 'ms', true)
+                            FROM (VALUES ('lock_timeout', 1200),
+                                         ('idle_in_transaction_session_timeout', 5000),
+                                         ('statement_timeout', 6000)) AS caps(key, cap_ms)
+                            JOIN pg_catalog.pg_settings AS setting ON setting.name = caps.key
+                            WHERE CASE WHEN setting.unit = 'ms'
+                                  THEN setting.setting::bigint = 0 OR setting.setting::bigint > caps.cap_ms
+                                  ELSE false END
+                        """)).all()
                     scope = db.execute(select(Gateway, Tenant, Factory)
                         .join(Tenant, Tenant.id == Gateway.tenant_id)
                         .join(Factory, (Factory.id == Gateway.factory_id) & (Factory.tenant_id == Tenant.id))
@@ -1302,7 +1317,8 @@ async def ingest_batch(payload: TelemetryBatch, request: Request,
             if not isinstance(sqlstate, str) or not re.fullmatch(r"[0-9A-Z]{5}", sqlstate):
                 sqlstate = None
             retryable = retry_outcome.get("retryable") if isinstance(retry_outcome.get("retryable"), bool) else None
-            status_code = 503 if category in {"connection_failure", "pool_timeout", "postgres_connection_limit",
+            status_code = 503 if category in {"lock_timeout", "statement_timeout",
+                "connection_failure", "pool_timeout", "postgres_connection_limit",
                 "database_authentication_failure", "database_operational_error"} else 500
             raise HTTPException(status_code=status_code, detail={"message": "Telemetry ingestion failed",
                 "error_category": category, "failure_stage": failure_stage, "sqlstate": sqlstate,
@@ -1613,10 +1629,33 @@ def acknowledge_alarm(alarm_id: str, note: str | None = None, user: UserContext 
 
 @app.websocket("/api/ws/telemetry")
 async def telemetry_ws(ws: WebSocket, token: str = Query(default="")) -> None:
-    try: user=await websocket_user(ws,token)
-    except HTTPException:
-        await ws.close(code=1008); return
-    await hub.connect(ws,user)
+    # Query credentials are only supported by legacy local demo clients.
+    local = APP_ENV in {"local", "test", "demo"}
+    allowed_origin = os.getenv("ERPSON_PUBLIC_ORIGIN", "").rstrip("/")
+    origin = ws.headers.get("origin")
+    if (not local and ws.query_params) or (allowed_origin and origin != allowed_origin):
+        await ws.close(code=1008)
+        return
+    framed = not token
     try:
-        while True: await ws.receive_text()
-    except WebSocketDisconnect: hub.disconnect(ws)
+        if framed:
+            await ws.accept()
+            frame = await asyncio.wait_for(ws.receive(), timeout=5)
+            token = frame.get("text", "")
+            if not token or len(token) > 8192:
+                await ws.close(code=1008)
+                return
+        user = await websocket_user(ws, token)
+        await hub.connect(ws, user, accepted=framed)
+        if ws not in hub.clients:
+            return
+        if framed:
+            await ws.send_json({"type": "authenticated"})
+        while True:
+            await ws.receive_text()
+    except (HTTPException, asyncio.TimeoutError):
+        await ws.close(code=1008)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        hub.disconnect(ws)

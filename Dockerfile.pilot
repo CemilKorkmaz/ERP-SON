@@ -1,0 +1,23 @@
+FROM node:22-alpine AS ui
+WORKDIR /ui
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/src ./src
+COPY frontend/index.html frontend/tsconfig*.json frontend/vite.config.ts ./
+ARG VITE_SUPABASE_URL
+ARG VITE_SUPABASE_PUBLISHABLE_KEY
+ENV VITE_APP_ENV=cloud VITE_SIM_CONTROL_ENABLED=false
+RUN case "$VITE_SUPABASE_PUBLISHABLE_KEY" in sb_publishable_?*) ;; *) exit 1 ;; esac &&     test -n "$VITE_SUPABASE_URL" && printf '%s' "$VITE_SUPABASE_URL" > /panel-origin && npm run build
+
+FROM python:3.11-slim
+WORKDIR /srv
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 APP_ENV=production
+COPY backend/requirements.txt ./requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
+COPY backend/app ./app
+COPY mqtt_protocol.py mqtt_runtime.py ./
+COPY --from=ui /ui/dist ./panel
+COPY --from=ui /panel-origin ./panel-origin
+USER 10001:10001
+EXPOSE 8000
+CMD ["sh","-c","exec uvicorn app.remote_pilot:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --no-access-log --ws-max-size 8192 --limit-concurrency 100"]

@@ -46,10 +46,11 @@ if _is_sqlite:
 else:
     # These match SQLAlchemy QueuePool's established defaults; they are explicit and finite,
     # not a connection-limit increase or an unlimited pool. Operators may tune within bounds.
-    POOL_SIZE = _bounded_int("ERPSON_DB_POOL_SIZE", 5, 1, 64)
-    MAX_OVERFLOW = _bounded_int("ERPSON_DB_MAX_OVERFLOW", 10, 0, 64)
-    POOL_TIMEOUT_SECONDS = _bounded_float("ERPSON_DB_POOL_TIMEOUT_SECONDS", 30.0, 0.1, 120.0)
-    CONNECT_TIMEOUT_SECONDS = _bounded_int("ERPSON_DB_CONNECT_TIMEOUT_SECONDS", 10, 1, 60)
+    production = os.getenv("APP_ENV", "").lower() == "production"
+    POOL_SIZE = _bounded_int("ERPSON_DB_POOL_SIZE", 3 if production else 5, 1, 64)
+    MAX_OVERFLOW = _bounded_int("ERPSON_DB_MAX_OVERFLOW", 0 if production else 10, 0, 64)
+    POOL_TIMEOUT_SECONDS = _bounded_float("ERPSON_DB_POOL_TIMEOUT_SECONDS", 2.0 if production else 30.0, 0.1, 120.0)
+    CONNECT_TIMEOUT_SECONDS = _bounded_int("ERPSON_DB_CONNECT_TIMEOUT_SECONDS", 3 if production else 10, 1, 60)
     _connect_args["connect_timeout"] = CONNECT_TIMEOUT_SECONDS
     # Stable, per-run labels let read-only preflight distinguish a live API pool slot
     # from independent clients and retained sessions without exposing connection data.
@@ -62,7 +63,7 @@ else:
         _connect_args["application_name"] = _application_name
     engine = create_engine(DATABASE_URL, connect_args=_connect_args,
         pool_size=POOL_SIZE, max_overflow=MAX_OVERFLOW, pool_timeout=POOL_TIMEOUT_SECONDS,
-        pool_pre_ping=True, pool_recycle=1800, pool_reset_on_return="rollback",
+        pool_use_lifo=production, pool_pre_ping=True, pool_recycle=1800, pool_reset_on_return="rollback",
         hide_parameters=os.getenv("APP_ENV", "").lower() == "production")
 
 

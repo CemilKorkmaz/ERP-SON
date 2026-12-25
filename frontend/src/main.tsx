@@ -122,12 +122,14 @@ useEffect(()=>{
   if(disposed)return;
   try{
    const p=location.protocol==='https:'?'wss':'ws';
-   const socket=new WebSocket(`${p}://${location.host}/api/ws/telemetry?token=${encodeURIComponent(token)}`);ws=socket;
+   if(cloudAuthEnabled && p!=='wss'){setStreamOnline(false);return}
+   const socket=new WebSocket(`${p}://${location.host}/api/ws/telemetry`);ws=socket;
    socket.onmessage=e=>{if(disposed||ws!==socket)return;try{const event=JSON.parse(e.data);
+    if(event.type==='authenticated'){retry=1000;setStreamOnline(true);refresh();return}
     if(event.type==='telemetry')handleTelemetryBatch([event.data]);
     else if(event.type==='telemetry_batch'&&Array.isArray(event.data))handleTelemetryBatch(event.data)
    }catch{}};
-   socket.onopen=()=>{if(disposed||ws!==socket)return;retry=1000;setStreamOnline(true);refresh()};
+   socket.onopen=()=>{if(disposed||ws!==socket){socket.close();return}socket.send(token)};
    socket.onclose=()=>{if(disposed||ws!==socket)return;setStreamOnline(false);reconnect()};
    socket.onerror=()=>{if(!disposed&&ws===socket)socket.close()};
   }catch{setStreamOnline(false);reconnect()}
