@@ -288,6 +288,13 @@ export function Monitor(p: Props) {
                       Engelli {h?.details?.blocked_pending ?? '—'} · En eski
                       kayıt {h?.details?.oldest_pending_age_seconds ?? '—'} sn
                     </p>
+                    <h3>Servis güncellemeleri</h3>
+                    {!h?.updates?.length && <p>Henüz güncelleme bildirimi yok.</p>}
+                    {h?.updates?.map((r:{update_code:string,sequence:number,at:string}) => (
+                      <p key={r.at}><strong style={{color:r.update_code==='OK'?'#45d9b1':'#ffad77'}}>{r.update_code}</strong> · Paket {r.sequence} · {({
+                        OK:'Ölçüm aktarımı doğrulandı',U01:'İndirme başarısız',U02:'İmza geçersiz',U03:'Paket bozuk',U04:'Ön kontrol başarısız',U05:'Yedekleme hatası',U06:'Sürüm başarısız, önceki sürüm seçildi',U07:'Geçiş yarıda kaldı',U08:'Hazırlık hatası'
+                      } as Record<string,string>)[r.update_code]} · {new Date(r.at).toLocaleString('tr-TR')}</p>
+                    ))}
                     {group.map((x) => (
                       <p key={x.machine_id}>
                         {p.label(x)} · {state(x)} · {time(x.timestamp)}

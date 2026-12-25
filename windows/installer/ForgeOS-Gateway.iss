@@ -1,6 +1,6 @@
 ﻿; ForgeOS Gateway machine-wide installer. Build only from tested portable package.
 #define ProductName "ForgeOS Gateway"
-#define ProductVersion "1.0.0-pilot.1"
+#define ProductVersion "1.0.0-pilot.5"
 
 [Setup]
 AppId={{AE4ED252-E39E-4CD2-892C-6F96E17BB420}

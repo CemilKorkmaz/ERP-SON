@@ -60,7 +60,7 @@ from .finance import router as finance_router
 app.include_router(finance_router)
 
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=[urlsplit(origin).hostname])
-allowed = {"/api/gateway/verify", "/api/gateway/heartbeat", "/api/telemetry/ingest/batch"}
+allowed = {"/api/gateway/update-report", "/api/gateway/verify", "/api/gateway/heartbeat", "/api/telemetry/ingest/batch"}
 reads = {"/api/gateway/health", "/api/tenants", "/api/factories", "/api/machines",
          "/api/telemetry/history", "/api/alarms", "/live", "/ready"}
 

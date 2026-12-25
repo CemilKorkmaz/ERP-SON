@@ -13,7 +13,7 @@ salt = b"ForgeOS-pilot-updates-v1"
 pin = Path(__file__).with_name("release_pin.py")
 
 
-def main(seq, output):
+def main(seq, output, service=False):
     output.mkdir(exist_ok=True)
     if seq == 0 and not keyfile.exists() and not pin.exists():
         keyfile.parent.mkdir(parents=True, exist_ok=True)
@@ -28,17 +28,18 @@ def main(seq, output):
     digest = ""
     if seq:
         root = Path("dist/ForgeOS-Gateway")
-        package = output/f"{seq}.zip"
+        package = output/f"service-{seq}.zip" if service else output/f"{seq}.zip"
         with zipfile.ZipFile(package,"x",zipfile.ZIP_DEFLATED) as z:
             z.write(root/"ForgeOS-Gateway.exe","ForgeOS-Gateway.exe")
             for p in sorted((root/"_internal").rglob("*")):
                 if p.is_file():
                     z.write(p,p.relative_to(root))
         digest = hashlib.sha256(package.read_bytes()).hexdigest()
-    payload = f"forgeos-local-win64-v1:{seq}:{digest}".encode()
+    channel = "service" if service else "local"
+    payload = f"forgeos-{channel}-win64-v1:{seq}:{digest}".encode()
     data = dict(sequence=seq,sha256=digest,signature=key.sign(payload).hex())
-    (output/"latest.json").write_text(json.dumps(data))
+    (output/("service.json" if service else "latest.json")).write_text(json.dumps(data))
 
 
 if __name__ == "__main__":
-    main(int(sys.argv[1]), Path(sys.argv[2]))
+    main(int(sys.argv[1]), Path(sys.argv[2]), "--service" in sys.argv)
