@@ -373,7 +373,7 @@ export function Monitor(p: Props) {
                   </div>
                   <p>
                     <strong>Ölçülen</strong> ·{' '}
-                    <span style={{ color: '#edaa55' }}>Hedef</span> · °C ·{' '}
+                    <span style={{ color: 'var(--warm)' }}>Hedef</span> · °C ·{' '}
                     {state(unit)}
                   </p>
                   <Period value={period} set={set} />
@@ -409,8 +409,8 @@ export function Monitor(p: Props) {
                           <Area
                             dataKey="actual"
                             name="Ölçülen °C"
-                            fill="#24cda52b"
-                            stroke="#46e2bb"
+                            fill="#1579ec22"
+                            stroke="var(--accent)"
                             strokeWidth={2}
                             isAnimationActive={false}
                             connectNulls={false}
@@ -419,7 +419,7 @@ export function Monitor(p: Props) {
                             dataKey="target"
                             name="Hedef °C"
                             fill="none"
-                            stroke="#edaa55"
+                            stroke="var(--warm)"
                             strokeDasharray="5 5"
                             isAnimationActive={false}
                             connectNulls={false}

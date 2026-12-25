@@ -1,0 +1,741 @@
+:root {
+  color-scheme: light;
+  --canvas: light-dark(#f4f5f8, #101114);
+  --sheet: light-dark(#fff, #1e2025);
+  --soft: light-dark(#ebedf2, #2a2c33);
+  --ink: light-dark(#191a20, #f6f6f9);
+  --muted: light-dark(#606571, #b1b5c1);
+  --stroke: light-dark(#16192518, #fff2);
+  --accent: light-dark(#045fc8, #65afff);
+  --tint: light-dark(#e5f1ff, #19395d);
+  --live: light-dark(#09724b, #63e8ad);
+  --warm: light-dark(#ab4b00, #ffb263);
+  --hot: light-dark(#ed6411, #ff973c);
+  --danger: light-dark(#ae2031, #ff9399);
+  --track: light-dark(#ffebd9, #493320);
+  --chrome: light-dark(#f9faffdc, #181a20de);
+  --float: 0 2px 5px #14284406, 0 9px 26px #19263906;
+  --system:
+    -apple-system, BlinkMacSystemFont, 'Segoe UI Variable', system-ui,
+    sans-serif;
+}
+:root[data-appearance='dark'] {
+  color-scheme: dark;
+}
+:root[data-appearance='system'] {
+  color-scheme: light dark;
+}
+body:has(.mg, .login-page),
+.auth-loading {
+  background: var(--canvas);
+  color: var(--ink);
+}
+body .mg,
+body .login-page {
+  --edge: var(--stroke);
+  --dim: var(--muted);
+  --jade: var(--accent);
+  font: 400 0.94rem/1.48 var(--system);
+  font-optical-sizing: auto;
+  color: var(--ink);
+  background: var(--canvas);
+  -webkit-font-smoothing: antialiased;
+}
+.mg :is(h1, h2, h3),
+.login-card h1 {
+  font-family: var(--system);
+  font-weight: 670;
+  text-wrap: balance;
+  line-height: 1.15;
+  letter-spacing: -0.03em;
+}
+.mg h1 {
+  font-size: clamp(1.7rem, 3vw, 2.35rem);
+  margin-top: 5px;
+}
+.mg h2 {
+  font-size: 1.24rem;
+}
+.mg small,
+.mg .mg-heading small {
+  font: 550 0.76rem/1.4 var(--system);
+  letter-spacing: 0.01em;
+}
+.env-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  background: var(--accent);
+  border-radius: 50%;
+  margin: 0 4px 1px 0;
+}
+.mg :is(button, a, summary),
+.login-page button {
+  transition:
+    transform 230ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    background-color 0.15s,
+    color 0.15s,
+    box-shadow 0.18s;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  cursor: pointer;
+}
+.mg :is(button, a, summary):active:not(:disabled),
+.login-page button:active {
+  transform: scale(0.975);
+  transition-duration: 0s;
+}
+.mg :is(button, input, select),
+.mg .mes :is(input, select),
+.login-card .login-input {
+  background: var(--sheet);
+  color: var(--ink);
+  color-scheme: inherit;
+  border: 1px solid var(--stroke);
+  border-radius: 13px;
+  min-height: 44px;
+  accent-color: var(--accent);
+}
+.mg :is(input, select):not([type='checkbox']) {
+  padding: 10px 13px;
+}
+.mg button:not(:disabled):hover,
+.mg a:hover {
+  background: var(--soft);
+  border-color: var(--stroke);
+}
+.mg button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+.mg :is(button, a, input, select, summary):focus-visible,
+.login-card :focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+}
+.mg :is(button, select),
+.login-card button {
+  font-family: var(--system);
+  font-weight: 560;
+}
+.mg :is(aside, header, .mg-bottom) {
+  background: var(--chrome);
+  backdrop-filter: saturate(160%) blur(22px);
+  -webkit-backdrop-filter: saturate(160%) blur(22px);
+}
+.mg aside {
+  padding: 22px 13px;
+  z-index: 5;
+}
+.mg aside > small,
+.mg aside nav > small {
+  display: block;
+  font-size: 0.65rem;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  margin: 21px 12px 7px;
+}
+.mg aside nav a,
+.mg .app-drawer nav a {
+  padding: 9px 11px;
+  color: var(--ink);
+  font-size: 0.875rem;
+  font-weight: 520;
+  line-height: 1.25;
+  min-height: 40px;
+  margin: 2px 0;
+  letter-spacing: -0.012em;
+}
+.mg aside nav svg,
+.mg .app-drawer nav svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.mg aside nav a[aria-current],
+.mg .app-drawer nav a[aria-current] {
+  background: var(--tint);
+  color: var(--accent);
+  font-weight: 660;
+}
+.mg .mg-brand,
+.login-card .login-brand {
+  font: 720 1.2rem var(--system);
+  letter-spacing: -0.06em;
+  color: var(--ink);
+}
+.mg .forge-mark,
+.login-card .forge-mark {
+  color: #1675ed;
+  filter: drop-shadow(0 3px 5px #126bea28);
+  flex: none;
+}
+.mg-brand small {
+  letter-spacing: 0.04em;
+}
+.mg header {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  border: 0;
+  box-shadow: 0 1px var(--stroke);
+  gap: 12px;
+}
+.mg header button,
+.mg .mg-heading button,
+.appearance,
+.mg .app-drawer .mg-title button {
+  background: var(--sheet);
+  border-radius: 50%;
+  color: var(--ink);
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  padding: 0;
+  border: 1px solid var(--stroke);
+}
+.mg .mg-role,
+.mg .mg-user > span,
+.mg .mes-badge {
+  font-weight: 600;
+  background: var(--tint);
+  color: var(--accent);
+}
+.mg .mg-box,
+.mg .mg-stats a,
+.mg .mg-modules a,
+.mg .mes-nums > div,
+.mg .mon-cards .mg-box,
+.mg .detail-view .panel,
+.mg dialog {
+  background: var(--sheet);
+  color: var(--ink);
+  border: 1px solid var(--stroke);
+  box-shadow: var(--float);
+  border-radius: 21px;
+}
+.mg .mg-stats a {
+  gap: 9px;
+  font-size: 0.88rem;
+  color: var(--muted);
+  font-weight: 550;
+}
+.mg .mg-stats b,
+.mg .mes-nums b {
+  color: var(--ink);
+  font-size: 1.65rem;
+  font-weight: 650;
+  letter-spacing: -0.04em;
+  font-variant-numeric: tabular-nums;
+}
+.mg .mes-nums b {
+  font-size: 1.17rem;
+}
+.mg .mg-modules svg:first-child,
+.mg .mg-stats svg {
+  --tile: #1176ed;
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--tile), white 23%),
+    var(--tile)
+  );
+  width: 38px;
+  height: 38px;
+  padding: 8px;
+  border-radius: 12px;
+  color: white;
+  flex-shrink: 0;
+}
+.mg .mg-stats a:nth-child(2) svg,
+.mg .mg-modules a:nth-child(5n + 1) svg {
+  --tile: #f26208;
+}
+.mg .mg-stats a:nth-child(3) svg,
+.mg .mg-modules a:nth-child(5n + 2) svg {
+  --tile: #7350db;
+}
+.mg .mg-stats a:nth-child(4) svg,
+.mg .mg-modules a:nth-child(5n + 3) svg {
+  --tile: #07906e;
+}
+.mg .mg-modules a:nth-child(5n + 4) svg {
+  --tile: #e33860;
+}
+.mg .mg-stats a[href='#events'][data-alert='true'] svg {
+  --tile: #d21d35;
+}
+.mg .mg-modules a {
+  padding: 16px 18px;
+  gap: 13px;
+}
+.mg .mg-modules strong {
+  letter-spacing: -0.02em;
+  font-weight: 620;
+}
+.mg .mg-unit {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  min-width: 0;
+}
+.mg .mg-unit p {
+  margin: 4px 0 0;
+}
+.mg .mg-unit strong {
+  font-size: 1.02rem;
+  letter-spacing: -0.025em;
+}
+.mg .mg-unit .mg-temp {
+  font-size: clamp(1.75rem, 2.45vw, 2.5rem);
+  margin: 20px 0 1px;
+  letter-spacing: -0.05em;
+  gap: 4px;
+  line-height: 1.23;
+  width: 72%;
+}
+.mg .mg-temp span {
+  font-size: 1rem;
+  color: var(--muted);
+  letter-spacing: -0.02em;
+}
+.mg .mg-unit .heat-ring {
+  display: grid;
+  position: absolute;
+  top: 50%;
+  right: 6%;
+  transform: translateY(-50%);
+  width: min(24%, 75px);
+  aspect-ratio: 1;
+  color: var(--hot);
+  place-items: center;
+}
+.mg .heat-ring svg {
+  grid-area: 1/1;
+  margin: 0;
+  color: inherit;
+}
+.mg .heat-ring svg:first-child {
+  width: 100%;
+  height: 100%;
+}
+.mg .heat-ring svg:last-child {
+  width: 35%;
+  height: 35%;
+  fill: var(--track);
+  margin: auto;
+  color: inherit;
+}
+.mg .mg-unit:not(.good) .heat-ring {
+  color: var(--muted);
+  --track: var(--soft);
+}
+.heat-target {
+  color: var(--muted);
+  font-size: 0.84rem;
+  letter-spacing: 0;
+  font-weight: 500;
+  margin-bottom: 16px;
+}
+.mg .mg-time {
+  border-color: var(--stroke);
+  font-size: 0.8rem;
+  font-weight: 520;
+}
+.mg .mg-time span,
+.mg .mes-badge.paused,
+.mg .detail-warning,
+.mg .stock .mes-nums > div:last-child b {
+  color: var(--warm);
+}
+.mg .mg-unit.good .mg-time span,
+.mg .mg-title .mg-green,
+.mg .mes-ok,
+.mg .mes-heat strong {
+  color: var(--live);
+}
+.mg .mg-box small,
+.mg .monitor p,
+.mg .mes-toolbar,
+.mg .mes-nums span,
+.mg .mes label,
+.mg .detail-view :is(p, dt, small, .scope-kicker),
+.mg .detail-view .panel span {
+  color: var(--muted);
+}
+.mg .detail-view :is(h2, h3, dd, strong, b),
+.mg .mon-cards strong,
+.mg .mes-nums div:nth-child(2) b,
+.mg .mes-nums div:nth-child(3) b,
+.mg .buy .mes-nums > div:last-child b,
+.mg .fin .fin-line b {
+  color: var(--ink);
+}
+.mg .monitor .mon-cards [data-selected='true'] {
+  background: var(--sheet);
+  box-shadow: 0 0 0 2px var(--accent);
+}
+.mg .mes summary,
+.mg .stock a,
+.mg .stock .mes-grid button svg,
+.mg .ops .mes-grid strong,
+.mg .scope-title b,
+.mg .monitor .mon-chart p strong,
+.mg .proposal small {
+  color: var(--accent);
+}
+.mg .mes-tabs,
+.mg .mon-nav {
+  background: var(--soft);
+  padding: 4px;
+  gap: 4px;
+  border-radius: 16px;
+}
+.mg .mes-tabs button,
+.mg .mon-nav a {
+  background: transparent;
+  color: var(--muted);
+  border: 0;
+  font-weight: 580;
+}
+.mg .mes-tabs button[aria-pressed='true'],
+.mg .mon-nav a[aria-current],
+.mg .period button[aria-pressed='true'],
+.mg .monitor button[aria-pressed='true'] {
+  background: var(--sheet);
+  color: var(--accent);
+  box-shadow: 0 2px 6px #0719361a;
+  border-radius: 12px;
+}
+.mg .period button[aria-pressed='true'],
+.mg .monitor button[aria-pressed='true'] {
+  background: var(--tint);
+  border-color: var(--accent);
+}
+.mg .mg-person summary,
+.mg .access-plan .site-option:has(:checked),
+.mg .proposal {
+  background: var(--tint);
+  color: var(--accent);
+  border-color: var(--stroke);
+}
+.mg .access-plan .site-option,
+.mg .draft-actions button:first-child,
+.mg .mes-badge.finished,
+.mg .mes-badge.cancelled {
+  background: var(--soft);
+  color: var(--ink);
+  border-color: var(--stroke);
+}
+.mg input[type='checkbox'] {
+  min-height: 0;
+  accent-color: var(--accent);
+}
+.mg .mes .mes-go,
+.mg .draft-actions button:last-child,
+.mg .mes .mes-go:hover:not(:disabled),
+.login-page .login-submit {
+  background: #0865d5;
+  color: white;
+  border: none;
+  font-weight: 620;
+  padding-inline: 19px;
+  border-radius: 50px;
+}
+.mg .mes .mes-go:hover:not(:disabled),
+.login-page .login-submit:hover {
+  background: #0557bf;
+}
+.mg .mes .mes-line,
+.mg .mes-actions button,
+.mg .mes details p {
+  border-color: var(--stroke);
+}
+.mg .mes-badge.paused {
+  background: var(--track);
+}
+.mg .mes-badge.running,
+.login-page .login-message {
+  background: color-mix(in srgb, var(--live) 12%, var(--sheet));
+  color: var(--live);
+}
+.mg .mes [role='alert'],
+.login-page .login-error {
+  background: color-mix(in srgb, var(--danger) 10%, var(--sheet));
+  color: var(--danger);
+}
+.mg dialog {
+  padding: 24px;
+  max-height: 90dvh;
+  box-shadow: 0 24px 80px #0003;
+}
+.mg dialog::backdrop {
+  background: #0b112d50;
+  backdrop-filter: blur(6px);
+}
+.mg .app-drawer {
+  margin: auto auto 0;
+  padding: 0;
+  width: min(100%, 560px);
+  max-width: 100%;
+  border-radius: 28px 28px 0 0;
+}
+.app-drawer > div {
+  padding: 16px 18px calc(24px + env(safe-area-inset-bottom));
+}
+.app-drawer .mg-title {
+  margin: 0 0 14px;
+}
+.app-drawer nav {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+}
+.mg .app-drawer nav a {
+  min-height: 48px;
+  background: var(--soft);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+body .login-page {
+  background:
+    radial-gradient(ellipse at 5% 0%, #629eff30, transparent 55%),
+    radial-gradient(ellipse at 95% 100%, #9779ff25, transparent 55%),
+    var(--canvas);
+  padding: 18px;
+  min-height: 100dvh;
+}
+.login-page .login-card {
+  width: min(100%, 438px);
+  min-width: 0;
+  border-radius: 30px;
+  background: var(--chrome);
+  border: 1px solid var(--stroke);
+  padding: clamp(22px, 5vw, 38px);
+  box-shadow: 0 30px 80px #14234812;
+  backdrop-filter: blur(24px);
+}
+.login-brand .appearance {
+  margin-left: auto;
+}
+.login-card .login-brand b span,
+.login-card .login-kicker,
+.login-page .login-links button,
+.login-page .login-security svg {
+  color: var(--accent);
+}
+.login-page .login-kicker {
+  font-weight: 640;
+  font-size: 0.68rem;
+}
+.login-page .login-card h1 {
+  font: 680 1.85rem/1.12 var(--system);
+  letter-spacing: -0.045em;
+  margin: 12px 0;
+}
+.login-page .login-card > p,
+.login-page .login-links button,
+.login-card form label,
+.login-card [role] {
+  font-size: 0.88rem;
+  color: var(--muted);
+}
+.login-page .login-links button {
+  color: var(--accent);
+  min-height: 44px;
+}
+.login-card .login-input,
+.login-card .login-submit {
+  height: 50px;
+  font-size: 1rem;
+  margin-top: 6px;
+}
+.login-card .login-input input {
+  font: 1rem var(--system);
+  color: var(--ink);
+  min-width: 0;
+}
+.login-page .login-security,
+.login-page .login-foot {
+  color: var(--muted);
+  font-size: 0.77rem;
+  border-color: var(--stroke);
+}
+@media (hover: hover) {
+  .mg .mg-modules a:hover,
+  .mg .mg-stats a:hover,
+  .mg .mg-unit:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 8px 22px #12305315;
+    background: var(--sheet);
+  }
+}
+@media (max-width: 850px) {
+  .mg header {
+    gap: 6px;
+    padding: 0 14px;
+  }
+  .mg .mg-company {
+    font-size: 0.8rem;
+    line-height: 1.2;
+    max-width: 40%;
+    overflow-wrap: anywhere;
+  }
+  .mg header .mg-brand {
+    letter-spacing: -0.05em;
+    font-size: 1rem;
+  }
+  body .mg .mg-bottom {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    align-items: stretch;
+    bottom: calc(10px + env(safe-area-inset-bottom));
+    left: 10px;
+    right: 10px;
+    max-width: 530px;
+    margin: auto;
+    padding: 5px;
+    box-shadow: 0 6px 26px #18284520;
+    border: 1px solid var(--stroke);
+    border-radius: 26px;
+  }
+  body .mg .mg-bottom :is(a, button) {
+    font: 560 0.68rem var(--system);
+    color: var(--muted);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    border: 0;
+    background: none;
+    border-radius: 20px;
+    letter-spacing: 0;
+    padding: 8px 0;
+    margin: 0;
+  }
+  body .mg .mg-bottom [aria-current] {
+    background: var(--tint);
+    color: var(--accent);
+  }
+  .mg .mg-stats svg {
+    width: 28px;
+    height: 28px;
+    padding: 6px;
+    border-radius: 9px;
+  }
+  .mg .mg-stats b {
+    font-size: 1.26rem;
+  }
+  .mg .mg-stats a {
+    padding: 13px;
+    gap: 6px;
+    font-size: 0.79rem;
+  }
+  .mg .mg-modules a {
+    padding: 14px;
+  }
+  .mg .mg-heading small {
+    font-size: 0.71rem;
+  }
+  .mg .mg-wrap {
+    padding-bottom: calc(120px + env(safe-area-inset-bottom));
+  }
+  .mg .mes :is(select, input) {
+    font-size: 1rem;
+  }
+  .mg .mg-title {
+    margin-top: 22px;
+  }
+  .mg .mg-title h2 {
+    font-size: 1rem;
+  }
+  .mg .mg-unit .mg-temp {
+    margin: 10px 0 0;
+  }
+  .mg .mg-time {
+    padding-top: 8px;
+  }
+  .heat-target {
+    margin-bottom: 10px;
+  }
+  .mg .mes dialog {
+    margin: auto auto 0;
+    width: 100%;
+    max-width: 100%;
+    padding: 20px 17px calc(24px + env(safe-area-inset-bottom));
+    border-radius: 25px 25px 0 0;
+  }
+}
+@media (max-width: 390px) {
+  .mg .app-drawer nav {
+    grid-template-columns: 1fr;
+  }
+  .mg .mg-wrap {
+    padding-inline: 12px;
+  }
+  .mg .mg-stats a {
+    padding: 11px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .mg dialog[open] {
+    animation: appear 0.24s cubic-bezier(0.2, 0.85, 0.25, 1);
+  }
+  @keyframes appear {
+    from {
+      opacity: 0;
+      transform: translateY(12px) scale(0.99);
+    }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mg *,
+  .login-page * {
+    transition: none !important;
+    animation: none !important;
+    scroll-behavior: auto !important;
+  }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  :root {
+    --chrome: var(--sheet);
+    --stroke: var(--muted);
+  }
+  .mg :is(header, .mg-bottom, aside),
+  .mg dialog::backdrop,
+  .login-page .login-card {
+    backdrop-filter: none;
+  }
+}
+.mg .mg-stats a:nth-child(n) svg {
+  color: white;
+}
+.mg .mg-stats a[data-alert='true'] b {
+  color: var(--danger);
+}
+.mg .recharts-cartesian-grid line {
+  stroke: var(--stroke);
+}
+.mg .recharts-cartesian-axis-tick-value {
+  fill: var(--muted);
+}
+.mg .recharts-default-tooltip {
+  background: var(--sheet) !important;
+  border-color: var(--stroke) !important;
+  color: var(--ink);
+  border-radius: 14px;
+  box-shadow: var(--float);
+}
+.mg .mes [role='alert'],
+.login-card .login-error[role] {
+  color: var(--danger);
+}
+.mg .mg-unit:not(.good) .mg-temp {
+  color: var(--muted);
+}
+@media (max-width: 850px) {
+  body .mg .mg-bottom :is(a, button)[aria-current='page'] {
+    color: var(--accent);
+    background: var(--tint);
+  }
+}

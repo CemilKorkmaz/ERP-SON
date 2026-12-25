@@ -8,6 +8,7 @@ import'./style.css';
 import { supabase, cloudAuthEnabled, simulationControlsEnabled } from './supabase';
 import { LoginScreen } from './LoginScreen';
 import { MachineDetail } from './MachineDetail';
+import './appearance.css';
 type Machine={machine_name?:string;machine_id:string;message_id?:string;factory_id:string;gateway_id?:string;tenant_id?:string;timestamp:string;source:string;quality:string;values:Record<string,unknown>};
 const names:Record<string,string>={'furnace-melt-01':'Eritme Fırını 01','furnace-hold-01':'Bekletme Fırını 01','furnace-homo-01':'Homojenizasyon Fırını 01'};
 const init:Machine[]=[{machine_id:'furnace-melt-01',factory_id:'demo-factory',timestamp:'',source:'simulation',quality:'UNCERTAIN',values:{}},{machine_id:'furnace-hold-01',factory_id:'demo-factory',timestamp:'',source:'simulation',quality:'UNCERTAIN',values:{}},{machine_id:'furnace-homo-01',factory_id:'demo-factory',timestamp:'',source:'simulation',quality:'UNCERTAIN',values:{}}];

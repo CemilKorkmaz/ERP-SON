@@ -1,3 +1,5 @@
+import { Mark, Appearance, Ring } from './Design'
+import { Ellipsis, X } from 'lucide-react'
 import Mes from './Mes'
 import React, { useEffect, useState } from 'react'
 import {
@@ -155,9 +157,9 @@ export function OperationNav() {
 function Brand() {
   return (
     <div className="mg-brand">
-      <Factory size={23} />
+      <Mark />
       <strong>
-        FORGE<span>OS</span>
+        Forge<span>OS</span>
       </strong>
       <small>ERP</small>
     </div>
@@ -165,6 +167,7 @@ function Brand() {
 }
 
 export function Management(p: Props) {
+  const drawer = React.useRef<HTMLDialogElement>(null)
   const [companies, setCompanies] = useState<{ id: string; name: string }[]>([])
   const [tenant, select] = useState('')
   const [data, set] = useState<Directory>()
@@ -256,7 +259,15 @@ export function Management(p: Props) {
       <aside>
         <Brand />
         <small>ÇALIŞMA ALANI</small>
-        <nav>{nav.map(([k, l, I]) => link(k, l, I))}</nav>
+        <nav>
+          {nav.map(([k, l, I]) => (
+            <React.Fragment key={k}>
+              {k === 'purchases' && <small>İŞLETME</small>}
+              {k === 'facilities' && <small>YÖNETİM</small>}
+              {link(k, l, I)}
+            </React.Fragment>
+          ))}
+        </nav>
         <small>İZLEME</small>
         <nav>
           {link('events', 'Alarmlar', Bell)}
@@ -293,6 +304,7 @@ export function Management(p: Props) {
             )}
           </div>
           <span className="mg-role">{me ? role(me.role) : ''}</span>
+          <Appearance />
           <button onClick={p.exit} aria-label="Çıkış yap" title="Çıkış yap">
             <LogOut size={19} />
           </button>
@@ -300,7 +312,15 @@ export function Management(p: Props) {
         <div className="mg-wrap">
           <div className="mg-heading">
             <div>
-              <small>FORGEOS ERP &nbsp; / &nbsp; TEST ORTAMI</small>
+              <small>
+                <span className="env-dot" /> Test ortamı ·{' '}
+                {new Date().toLocaleDateString('tr-TR', {
+                  day: 'numeric',
+                  month: 'long',
+                  weekday: 'long',
+                  timeZone: 'Europe/Istanbul',
+                })}
+              </small>
               <h1>{title}</h1>
             </div>
             <button
@@ -399,7 +419,13 @@ export function Management(p: Props) {
                     ],
                   ] as const
                 ).map(([label, value, target, I]) => (
-                  <a key={target} href={'#' + target}>
+                  <a
+                    key={target}
+                    data-alert={
+                      target === 'events' && p.available && alerts.length > 0
+                    }
+                    href={'#' + target}
+                  >
                     <I size={20} />
                     <span>{label}</span>
                     <b>{value}</b>
@@ -428,7 +454,6 @@ export function Management(p: Props) {
                       onClick={() => p.open(m.factory_id, m.machine_id)}
                     >
                       <div>
-                        <Flame size={20} />
                         <strong>{m.machine_name || m.machine_id}</strong>
                         <ArrowUpRight size={18} />
                       </div>
@@ -438,6 +463,11 @@ export function Management(p: Props) {
                             ?.name
                         }
                       </p>
+                      <Ring
+                        good={good}
+                        value={v}
+                        target={m.values.temperature_target}
+                      />
                       <div className="mg-temp">
                         {typeof v === 'number' && m.quality === 'GOOD'
                           ? v.toLocaleString('tr-TR', {
@@ -446,6 +476,14 @@ export function Management(p: Props) {
                             })
                           : '—'}
                         <span> °C</span>
+                      </div>
+                      <div className="heat-target">
+                        Hedef{' '}
+                        {good && typeof m.values.temperature_target === 'number'
+                          ? m.values.temperature_target.toLocaleString(
+                              'tr-TR',
+                            ) + ' °C'
+                          : '—'}
                       </div>
                       <div className="mg-time">
                         <span>
@@ -516,8 +554,49 @@ export function Management(p: Props) {
         </div>
       </main>
       <nav className="mg-bottom">
-        {mobile.map(([k, , I]) => link(k, compact[k], I))}
+        {mobile
+          .filter(([k]) => ['home', 'overview', 'mes', 'stock'].includes(k))
+          .map(([k, , I]) => link(k, compact[k], I))}
+        <button
+          type="button"
+          onClick={() => drawer.current?.showModal()}
+          aria-haspopup="dialog"
+          aria-current={
+            !['home', 'overview', 'mes', 'stock'].includes(p.page)
+              ? 'page'
+              : undefined
+          }
+        >
+          <Ellipsis size={19} />
+          Diğer
+        </button>
       </nav>
+      <dialog
+        ref={drawer}
+        className="app-drawer"
+        aria-label="Tüm modüller"
+        onClick={(e) => {
+          if (e.target === drawer.current) drawer.current.close()
+        }}
+      >
+        <div>
+          <div className="mg-title">
+            <h2>Modüller</h2>
+            <button aria-label="Kapat" onClick={() => drawer.current?.close()}>
+              <X size={20} />
+            </button>
+          </div>
+          <nav
+            onClick={(e) => {
+              if ((e.target as Element).closest('a')) drawer.current?.close()
+            }}
+          >
+            {nav.map(([k, l, I]) => link(k, l, I))}
+            {link('events', 'Alarmlar', Bell)}
+            {link('gateways', 'Gateway', Radio)}
+          </nav>
+        </div>
+      </dialog>
     </section>
   )
 }
