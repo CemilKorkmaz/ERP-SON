@@ -1,0 +1,42 @@
+.mg aside {
+  overflow-y: auto;
+}
+.ops .mes-nums b {
+  overflow-wrap: anywhere;
+}
+.ops .mg-box,
+.ops p,
+.ops label,
+.ops select {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.ops .mes-row {
+  flex-wrap: wrap;
+}
+.ops .mes-tabs {
+  margin: 14px 0;
+}
+.ops .mes-tabs button {
+  justify-content: center;
+  min-width: 0;
+}
+.ops .mes-grid h2 {
+  margin: 12px 0;
+}
+.ops .mes-grid strong {
+  color: #65ebc5;
+}
+.ops dialog select {
+  width: 100%;
+}
+.ops .mes-grid p {
+  line-height: 1.6;
+}
+@media (max-width: 450px) {
+  .mg .ops .mes-tabs button {
+    padding: 9px 4px;
+    font-size: 12px;
+  }
+}

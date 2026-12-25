@@ -17,6 +17,8 @@ import {
   UsersRound,
   Warehouse,
   ShoppingCart,
+  Truck,
+  BadgeCheck,
   Wrench,
   ChartNoAxesCombined,
   ClipboardList,
@@ -80,16 +82,35 @@ const statuses: Record<string, string> = {
   inactive: 'Pasif',
   suspended: 'Askıda',
 }
+const extra = [
+  ['sales', 'Satış ve müşteriler', Truck, 'Müşteri, fiyat ve sevkiyat'],
+  ['quality', 'Kalite kontrol', BadgeCheck, 'Parti onayı, bekletme ve ret'],
+  ['staff', 'Personel ve vardiya', UsersRound, 'Ekip, görev ve çalışma planı'],
+  [
+    'reports',
+    'Maliyet ve raporlar',
+    ChartNoAxesCombined,
+    'Satış, gider, üretim ve fire',
+  ],
+  ['maintenance', 'Bakım', Wrench, 'Ekipman ve iş takibi'],
+] as const
 const nav = [
   ['home', 'Ana panel', LayoutGrid],
   ['overview', 'Operasyon', Activity],
   ['mes', 'Üretim', ClipboardList],
   ['stock', 'Stok', Warehouse],
   ['purchases', 'Satın alma', ShoppingCart],
+  ...extra,
   ['facilities', 'Fabrikalar', Building2],
   ['access', 'Yetkiler', ShieldCheck],
 ] as const
+const mobile = nav.filter(
+  ([k]) =>
+    !['quality', 'staff', 'maintenance', 'facilities', 'access'].includes(k),
+)
 const compact: Record<string, string> = {
+  sales: 'Satış',
+  reports: 'Rapor',
   home: 'Ana',
   overview: 'İzleme',
   mes: 'Üretim',
@@ -104,7 +125,7 @@ const role = (code: string) => labels[code] || code
 export function OperationNav() {
   return (
     <nav className="mg-bottom op-bottom">
-      {nav.map(([k, l, I]) => (
+      {mobile.map(([k, , I]) => (
         <a
           key={k}
           href={'#' + k}
@@ -181,8 +202,10 @@ export function Management(p: Props) {
     (a) => a.tenant_id === tenant && a.status === 'active',
   )
   const fresh = units.filter(p.fresh)
-  const title =
-    p.page === 'purchases'
+  const module = extra.find(([key]) => key === p.page)
+  const title = module
+    ? module[1]
+    : p.page === 'purchases'
       ? 'Satın alma ve tedarikçiler'
       : p.page === 'stock'
         ? 'Stok ve depo'
@@ -273,9 +296,11 @@ export function Management(p: Props) {
             <div role="status">Yetkiler kontrol ediliyor…</div>
           ) : p.page === 'mes' ||
             p.page === 'stock' ||
+            module ||
             p.page === 'purchases' ? (
             <Mes
               stock={p.page === 'stock'}
+              module={module?.[0]}
               purchasing={p.page === 'purchases'}
               key={tenant}
               tenant={tenant}
@@ -436,6 +461,10 @@ export function Management(p: Props) {
                       'Tedarikçiler, teslimat ve fiyatlar',
                       ShoppingCart,
                     ],
+                    ...extra.map(
+                      ([id, label, I, desc]) => [id, label, desc, I] as const,
+                    ),
+                    ['facilities', 'Fabrikalar', 'Tesis listesi', Building2],
                     ['overview', 'Operasyon', 'Grafikler ve geçmiş', Activity],
                     ['events', 'Alarmlar', 'Son olaylar', Bell],
                     ['gateways', 'Gateway', 'Bağlantı ve kuyruk', Radio],
@@ -457,29 +486,12 @@ export function Management(p: Props) {
                   </a>
                 ))}
               </div>
-              <div className="mg-title">
-                <h2>Planlanan modüller</h2>
-              </div>
-              <div className="mg-future">
-                {(
-                  [
-                    ['Bakım', Wrench],
-
-                    ['Raporlama', ChartNoAxesCombined],
-                  ] as const
-                ).map(([name, I]) => (
-                  <span key={name}>
-                    <I size={17} />
-                    {name}
-                  </span>
-                ))}
-              </div>
             </>
           )}
         </div>
       </main>
       <nav className="mg-bottom">
-        {nav.map(([k, l, I]) => link(k, compact[k], I))}
+        {mobile.map(([k, , I]) => link(k, compact[k], I))}
       </nav>
     </section>
   )

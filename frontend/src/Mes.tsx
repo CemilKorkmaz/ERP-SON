@@ -1,3 +1,4 @@
+import Operations from './Operations'
 import Purchasing from './Purchasing'
 import Stock, { PickMaterial } from './Stock'
 import React, { useState, useEffect, useRef } from 'react'
@@ -48,6 +49,7 @@ type Order = {
 }
 type Props = {
   stock?: boolean
+  module?: string
   purchasing?: boolean
   token: string
   tenant: string
@@ -137,7 +139,15 @@ export default function Mes(p: Props) {
           ))}
         </select>
       </label>
-      {p.purchasing ? (
+      {p.module ? (
+        <Operations
+          key={factory + '-' + p.module}
+          page={p.module}
+          token={p.token}
+          factory={factory}
+          tenant={p.tenant}
+        />
+      ) : p.purchasing ? (
         <Purchasing
           key={factory}
           tenant={p.tenant}

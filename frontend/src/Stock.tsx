@@ -21,6 +21,7 @@ type Row = {
   price?: string
 }
 type Event = {
+  customer?: string
   supplier_name?: string
   document?: string
   received?: string
@@ -50,6 +51,7 @@ const fmt = (v: string | number) =>
 const tl = (v: string | number) =>
   Number(v).toLocaleString('tr-TR', { style: 'currency', currency: 'TRY' })
 const names: Record<string, string> = {
+  shipment: 'Müşteri sevkiyatı',
   delivery: 'Satın alma teslimatı',
   receive: 'Hammadde girişi',
   warehouse: 'Yeni depo',
@@ -240,6 +242,7 @@ export default function Stock(p: Scope) {
           names[h.action],
           h.number,
           h.document,
+          h.customer,
           h.supplier_name,
           h.reason,
           h.note,
@@ -450,9 +453,9 @@ export default function Stock(p: Scope) {
                   {d.write && <span>{tl(i.value || 0)}</span>}
                 </div>
               ))}
-              {h.supplier_name && (
+              {(h.customer || h.supplier_name) && (
                 <p>
-                  {h.supplier_name} ·{' '}
+                  {h.customer || h.supplier_name} ·{' '}
                   {h.received?.split('-').reverse().join('.')} · Belge{' '}
                   {h.document} ·{' '}
                   {Number(h.price).toLocaleString('tr-TR', {

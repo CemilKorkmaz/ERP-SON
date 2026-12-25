@@ -118,8 +118,12 @@ def inventory(tenant:str,factory:str,user:UserContext=Depends(current_user)):
         history = []
         for at,body in db.execute(text("""select recorded_at,body from mes_pilot.stock
            where tenant_id=:t and factory_id=:f
-           and body->>'action' not in ('supplier','order','close')
+           and (not (body ? 'ops') or body->>'action'='shipment') and body->>'action' not in ('supplier','order','close')
            order by recorded_at desc limit 200"""),{"t":tenant,"f":factory}):
+            ops = body.pop("ops", None)
+            summary = body.pop("summary", None)
+            if ops and admin:
+                body.update(document=ops["document"], received=ops["day"], price=ops["price"], customer=summary["name"])
             purchase = body.pop("purchase", None)
             if purchase and admin:
                 body.update(document=purchase["document"], received=purchase["received"], price=purchase["price"])
@@ -148,6 +152,10 @@ def move(tenant:str,factory:str,cmd:Movement,user:UserContext=Depends(current_us
             check(prev.actor==user.subject and cmd.model_dump(mode="json",exclude={"request_id"}) ==
                   {k:v for k,v in prev.body.items() if k!="lines"},"İşlem numarası kullanımda.")
             return {"duplicate":True}
+        if cmd.kind=="finished" and cmd.action=="issue":
+            from .operations import read
+            decision = read(db,tenant,factory)["latest"].get((cmd.material,cmd.lot))
+            check(not decision or decision["verdict"]=="pass","Bu parti kalite kontrolünde bloke edildi.")
         event = manual(*balances(db,tenant,factory),cmd)
         append(db,params,event)
         db.commit()
