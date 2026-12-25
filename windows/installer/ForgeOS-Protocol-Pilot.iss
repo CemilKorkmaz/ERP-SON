@@ -1,7 +1,7 @@
 ﻿[Setup]
 AppId=ForgeOS.Protocol.Pilot
 AppName=ForgeOS Gateway Protokol Pilotu
-AppVersion=1.0.0-pilot.2
+AppVersion=1.0.0-pilot.3
 DefaultDirName={localappdata}\Programs\ForgeOS Protocol Pilot
 DisableDirPage=yes
 DisableProgramGroupPage=yes
@@ -15,22 +15,32 @@ OutputBaseFilename=ForgeOS-Protocol-Pilot-Setup
 Compression=lzma2/fast
 WizardStyle=modern
 
+[Tasks]
+Name: "autopilot"; Description: "Windows oturumu açıldığında simülatörü ve Gateway'i başlat"; Check: StartupAvailable
+
 [Files]
+Source: "..\..\dist\ForgeOS-Pilot\*"; DestDir: "{app}\Pilot"; Flags: recursesubdirs ignoreversion
 Source: "..\..\dist\ForgeOS-Gateway\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 
 [Icons]
-Name: "{userprograms}\ForgeOS Protokol Pilotu"; Filename: "{app}\ForgeOS-Gateway.exe"; Parameters: "run --config ""{app}\profiles\{code:Protocol}\config.json"""; Check: not WizardSilent
+Name: "{userprograms}\ForgeOS Protokol Pilotu"; Filename: "{app}\Pilot\ForgeOS-Pilot.exe"; Parameters: "{code:Protocol}"; Check: not WizardSilent
+Name: "{userstartup}\ForgeOS Yerel Pilot"; Filename: "{app}\Pilot\ForgeOS-Pilot.exe"; Parameters: "{code:Protocol}"; Tasks: autopilot; Check: not WizardSilent
 
 [Code]
 var
   Page: TInputOptionWizardPage;
+
+function StartupAvailable: Boolean;
+begin
+  Result := not WizardSilent and not FileExists(ExpandConstant('{userstartup}\ForgeOS Bulut Pilotu.lnk'));
+end;
 
 procedure InitializeWizard;
 var
   Choice: String;
 begin
   Page := CreateInputOptionPage(wpWelcome, 'Bağlantı protokolü', 'Yerel simülatörü seçin',
-    'Yalnızca 127.0.0.1 kullanılır. API portu 18000. Kurulum Gateway başlatmaz. Her protokolün kuyruğu ayrıdır.', True, False);
+    'Yalnızca 127.0.0.1 kullanılır. API portu 18000. Seçilen simülatör ve Gateway birlikte çalışır. Ölçümler bu bilgisayarda saklanır. Her protokolün kuyruğu ayrıdır.', True, False);
   Page.Add('OPC UA  (4840)');
   Page.Add('Modbus TCP  (15020)');
   Page.Add('Siemens S7  (11102)');
@@ -57,6 +67,8 @@ var
   Code: Integer;
 begin
   if Step <> ssPostInstall then Exit;
+  if not WizardSilent and not WizardIsTaskSelected('autopilot') then
+    DeleteFile(ExpandConstant('{userstartup}\ForgeOS Yerel Pilot.lnk'));
   Profile := ExpandConstant('{app}\profiles\') + Protocol('') + '\config.json';
   if FileExists(Profile) then Args := 'check-config'
   else Args := 'init-demo --api-port 18000 --protocol ' + Protocol('');

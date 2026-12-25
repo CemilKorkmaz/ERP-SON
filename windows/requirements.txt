@@ -5,3 +5,4 @@ paho-mqtt==2.1.0
 tzdata==2024.2
 pyinstaller==6.11.1
 -r ../gateway/requirements-field.txt
+psutil==7.1.3
