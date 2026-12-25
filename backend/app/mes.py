@@ -90,6 +90,8 @@ def ledger(db, tenant, factory):
             item.update(data["plan"])
         if action == "entry":
             item["entries"].append({**data["entry"], "at": stamp})
+        if action == "cancel" and data.get("archived") is True and not item["entries"]:
+            item["archived"] = True
         item["history"].append({"at": stamp, "action": action})
     return orders
 
@@ -134,7 +136,7 @@ def list_orders(tenant: str, factory: str, user: UserContext = Depends(current_u
     can_write = permit(user, tenant, factory)
     with SessionLocal() as db:
         scope(db, tenant, factory)
-        return {"write": can_write, "orders": list(ledger(db, tenant, factory).values())}
+        return {"write": can_write, "orders": [o for o in ledger(db, tenant, factory).values() if not o.get("archived")]}
 
 
 @router.post("/{tenant}/{factory}")

@@ -14,3 +14,6 @@
 .sim-control-row{flex-wrap:wrap}
 .sim-control-row>.sim-alarm-actions{display:flex;flex-wrap:wrap;gap:6px;flex-basis:100%}
 .sim-alarm-actions .button[aria-pressed=true]{color:#ffba91;border-color:#e17949;background:#492820}
+/* Hide visual rails only. Keep touch, keyboard and wheel scrolling. */
+html,body,body *{scrollbar-width:none!important}
+html::-webkit-scrollbar,body::-webkit-scrollbar,body *::-webkit-scrollbar{display:none!important;width:0!important;height:0!important}
