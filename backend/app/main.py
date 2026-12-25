@@ -1537,13 +1537,16 @@ def accept_invited_membership(tenant_id: str, user: UserContext = Depends(curren
 def machines(user: UserContext = Depends(current_user)) -> list[dict[str, Any]]:
     if not user.tenant_ids and not user.platform_admin: return []
     with SessionLocal() as db:
-        query = select(MachineLatestValue)
+        query = select(MachineLatestValue, Machine.name).outerjoin(Machine, (
+            (Machine.id == MachineLatestValue.machine_id)
+            & (Machine.tenant_id == MachineLatestValue.tenant_id)
+            & (Machine.factory_id == MachineLatestValue.factory_id)))
         if not user.platform_admin: query = query.where(MachineLatestValue.tenant_id.in_(user.tenant_ids))
-        rows = db.scalars(query.order_by(MachineLatestValue.timestamp.desc())).all()
+        rows = db.execute(query.order_by(MachineLatestValue.timestamp.desc())).all()
         result=[]
-        for r in rows:
+        for r, machine_name in rows:
             if not user.can_access_factory(r.tenant_id, r.factory_id): continue
-            result.append({"machine_id":r.machine_id,"factory_id":r.factory_id,"tenant_id":r.tenant_id,
+            result.append({"machine_name":machine_name,"message_id":r.message_id,"machine_id":r.machine_id,"factory_id":r.factory_id,"tenant_id":r.tenant_id,
                 "gateway_id":r.gateway_id,"timestamp":_utc_iso(r.timestamp),"source":r.source,
                 "quality":r.quality,"values":r.values_json})
         return result
