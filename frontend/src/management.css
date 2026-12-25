@@ -1,0 +1,491 @@
+.mg {
+  --edge: #2a3b48;
+  --dim: #9dafbc;
+  --jade: #55debc;
+  background:
+    radial-gradient(ellipse at 60% 0, #172a32, transparent 60%), #0d161f;
+  min-height: 100dvh;
+  font-family: 'Segoe UI', Arial, sans-serif;
+  color: #f0f6fb;
+  font-size: 15px;
+  line-height: 1.45;
+}
+.mg a,
+.mg-back {
+  color: inherit;
+  text-decoration: none;
+}
+.mg :is(button, a, input, select, summary):focus-visible,
+.mg-back:focus-visible {
+  outline: 3px solid #82ebd2;
+  outline-offset: 3px;
+}
+.mg button,
+.mg select,
+.mg input {
+  font: inherit;
+  color: inherit;
+  border: 1px solid var(--edge);
+  background: #162431;
+  padding: 10px;
+  border-radius: 10px;
+}
+.mg button,
+.mg a,
+.mg summary {
+  touch-action: manipulation;
+}
+.mg button:not(:disabled):hover,
+.mg a:hover {
+  background: #203845;
+  border-color: #427067;
+}
+.mg aside {
+  position: fixed;
+  inset: 0 auto 0 0;
+  width: 224px;
+  border-right: 1px solid var(--edge);
+  padding: 26px 16px;
+  background: #101c26;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+.mg-brand,
+.mg-company,
+.mg nav a,
+.mg-title,
+.mg-heading,
+.mg-user,
+.mg-modules a,
+.mg-unit > div,
+.mg-future span,
+.mg-tools,
+.mg-tools label,
+.mg-person label,
+.mg header,
+.mg-back {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.mg-brand {
+  letter-spacing: 1px;
+  font-size: 19px;
+  margin: 0 10px;
+}
+.mg-brand svg,
+.mg-brand span,
+.mg-green,
+.mg-fac svg,
+.mg-modules svg:first-child,
+.mg-user svg {
+  color: var(--jade);
+}
+.mg small {
+  color: var(--dim);
+  letter-spacing: 1.5px;
+  font-size: 10px;
+  font-weight: 700;
+}
+.mg aside > small {
+  margin: 40px 13px 12px;
+}
+.mg nav a {
+  padding: 13px;
+  border-radius: 10px;
+  font-weight: 600;
+  color: #b0c1cd;
+  margin-bottom: 4px;
+}
+.mg nav a[aria-current] {
+  background: #143b39;
+  color: var(--jade);
+}
+.mg-foot {
+  margin-top: auto;
+  padding: 28px 14px 0;
+  color: var(--dim);
+  font-size: 13px;
+}
+.mg-foot svg {
+  vertical-align: middle;
+  color: var(--jade);
+  margin-right: 6px;
+}
+.mg main {
+  margin-left: 224px;
+}
+.mg header {
+  height: 68px;
+  border-bottom: 1px solid var(--edge);
+  padding: 0 4%;
+  font-weight: 600;
+}
+.mg header .mg-brand,
+.mg-bottom {
+  display: none;
+}
+.mg-company {
+  margin-right: auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.mg-company select {
+  min-width: 0;
+}
+.mg-role,
+.mg-user > span {
+  font-size: 13px;
+  color: var(--jade);
+  background: #133834;
+  padding: 5px 10px;
+  border-radius: 16px;
+}
+.mg header button,
+.mg-heading button {
+  display: grid;
+  place-items: center;
+  min-height: 42px;
+  min-width: 42px;
+}
+.mg-wrap {
+  max-width: 1320px;
+  padding: 32px 4% 65px;
+  margin: auto;
+}
+.mg-title,
+.mg-heading,
+.mg-time {
+  justify-content: space-between;
+}
+.mg-heading {
+  margin-bottom: 24px;
+}
+.mg-title {
+  margin: 30px 0 14px;
+}
+.mg h1,
+.mg h2,
+.mg p {
+  margin: 0;
+}
+.mg h1 {
+  font-size: clamp(25px, 3vw, 34px);
+  letter-spacing: -0.9px;
+}
+.mg h2 {
+  font-size: 19px;
+  letter-spacing: -0.4px;
+}
+.mg p,
+.mg-title span,
+.mg-time,
+.mg-future {
+  color: var(--dim);
+  font-size: 13px;
+}
+.mg-title .mg-green,
+.mg-unit.good .mg-time span,
+.mg-person summary,
+.mg-fac b {
+  color: var(--jade);
+}
+.mg-grid,
+.mg-stats,
+.mg-modules,
+.mg-future,
+.mg-rights {
+  display: grid;
+  gap: 15px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.mg-stats,
+.mg-future {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.mg .mg-box,
+.mg-stats a,
+.mg-modules a {
+  border: 1px solid var(--edge);
+  border-radius: 16px;
+  background: #16232f;
+  text-align: left;
+  padding: 21px;
+  overflow-wrap: anywhere;
+}
+.mg-stats a {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 8px 10px;
+  align-items: center;
+  font-size: 14px;
+  color: #bfd0db;
+}
+.mg-stats svg {
+  color: var(--jade);
+}
+.mg-stats a:nth-child(2) svg,
+.mg-unit svg:first-child {
+  color: #ffac65;
+}
+.mg-stats a:nth-child(3) svg {
+  color: #ffc861;
+}
+.mg-stats b {
+  grid-column: 1/-1;
+  font-size: 25px;
+  color: white;
+}
+.mg .mg-unit {
+  background:
+    radial-gradient(ellipse at 95% 0%, #213e41, transparent 72%), #16232e;
+}
+.mg-unit svg:last-child,
+.mg-modules svg:last-child {
+  margin-left: auto;
+  color: var(--dim);
+}
+.mg-unit p {
+  margin: 4px 0 0 30px;
+}
+.mg-temp {
+  font-size: clamp(30px, 3vw, 44px);
+  letter-spacing: -1.4px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  margin: 18px 0;
+}
+.mg-temp span {
+  font-size: 20px;
+  color: #a3b3c4;
+  align-self: flex-start;
+  margin-top: 6px;
+}
+.mg-time {
+  border-top: 1px solid #30404b;
+  padding-top: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.mg-time span {
+  color: #ffc861;
+}
+.mg-modules,
+.mg-rights {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.mg-modules a {
+  gap: 16px;
+}
+.mg-future span {
+  border: 1px dashed #344550;
+  padding: 14px;
+  border-radius: 12px;
+}
+.mg-fac h2,
+.mg-person,
+.mg-rights,
+.mg-person details {
+  margin-top: 16px;
+}
+.mg-fac p {
+  margin: 8px 0 20px;
+}
+.mg-tools label {
+  flex: 1;
+}
+.mg-tools input {
+  width: 100%;
+}
+.mg-user > span {
+  margin-left: auto;
+}
+.mg-user svg {
+  flex-shrink: 0;
+}
+.mg-rights,
+.mg-person details {
+  padding-top: 15px;
+  border-top: 1px solid var(--edge);
+}
+.mg-rights b {
+  display: block;
+  margin-top: 4px;
+  font-size: 14px;
+}
+.mg-person summary {
+  cursor: pointer;
+  padding: 7px 0;
+  font-weight: 600;
+}
+.mg-person fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+.mg-person label {
+  padding: 9px 0;
+  flex-wrap: wrap;
+}
+.mg-person input {
+  accent-color: #21c7a4;
+  width: 20px;
+  height: 20px;
+}
+.mg-person button {
+  background: #4ad7b4;
+  color: #062b28;
+  font-weight: 700;
+  margin: 10px 0;
+}
+.mg-person button:hover:not(:disabled) {
+  background: #78eacf;
+}
+.mg-back {
+  font-size: 13px;
+  color: #51dbb9;
+  padding: 9px;
+  margin-right: 5px;
+  white-space: nowrap;
+  display: inline-flex;
+}
+@media (max-width: 1100px) {
+  .mg aside {
+    width: 190px;
+  }
+  .mg main {
+    margin-left: 190px;
+  }
+  .mg-stats,
+  .mg-future {
+    grid-template-columns: 1fr 1fr;
+  }
+  .mg-grid {
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  }
+  .mg .mg-box {
+    padding: 16px;
+  }
+}
+@media (max-width: 850px) {
+  .mg aside {
+    display: none;
+  }
+  .mg main {
+    margin: 0;
+  }
+  .mg-wrap {
+    padding: 20px 16px calc(100px + env(safe-area-inset-bottom));
+  }
+  .mg header {
+    height: 60px;
+  }
+  .mg header .mg-brand {
+    display: flex;
+    font-size: 15px;
+    margin: 0 auto 0 0;
+    gap: 5px;
+  }
+  .mg-company {
+    font-size: 12px;
+    margin: 0;
+    max-width: 48%;
+  }
+  .mg-company svg,
+  .mg-brand small,
+  .mg-role {
+    display: none;
+  }
+  .mg-bottom {
+    position: fixed;
+    z-index: 6;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    background: #101c26;
+    border-top: 1px solid var(--edge);
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
+  }
+  .mg .mg-bottom a {
+    margin: 0;
+    padding: 9px 0;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+  }
+  .mg-stats,
+  .mg-modules,
+  .mg-grid,
+  .mg-future {
+    gap: 10px;
+  }
+  .mg-stats a,
+  .mg-modules a {
+    padding: 14px;
+    font-size: 13px;
+  }
+  .mg-stats b {
+    font-size: 21px;
+  }
+  .mg h2 {
+    font-size: 17px;
+  }
+  .mg-title span {
+    font-size: 12px;
+  }
+  .mg-tools input,
+  .mg select {
+    font-size: 16px;
+  }
+  .mg-back {
+    padding: 6px 3px;
+    font-size: 12px;
+    gap: 4px;
+  }
+}
+@media (max-width: 550px) {
+  .mg-grid,
+  .mg-modules,
+  .mg-rights {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mg-temp {
+    margin: 6px 0;
+    font-size: 31px;
+  }
+  .mg-time {
+    padding-top: 7px;
+  }
+  .mg-tools {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mg-user {
+    flex-wrap: wrap;
+  }
+  .mg-user > span {
+    margin: 0;
+  }
+  .mg-user div {
+    min-width: 0;
+  }
+  .mg-title {
+    flex-wrap: wrap;
+  }
+  .mg-stats a {
+    gap: 6px;
+    padding: 12px;
+  }
+  .mg-future span {
+    padding: 12px;
+  }
+  .mg header .mg-brand svg {
+    display: none;
+  }
+  .mg .mg-unit {
+    padding: 14px;
+  }
+}

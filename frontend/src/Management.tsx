@@ -1,0 +1,602 @@
+import React, { useEffect, useState } from 'react'
+import {
+  Activity,
+  ArrowUpRight,
+  Bell,
+  Building2,
+  ChevronRight,
+  Factory,
+  Flame,
+  LayoutGrid,
+  LogOut,
+  Radio,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  UsersRound,
+  Warehouse,
+  Wrench,
+  ChartNoAxesCombined,
+  ClipboardList,
+} from 'lucide-react'
+import './management.css'
+
+type Unit = {
+  source: string
+  machine_name?: string
+  machine_id: string
+  tenant_id?: string
+  factory_id: string
+  timestamp: string
+  quality: string
+  values: Record<string, unknown>
+}
+type Plan = { role: string; factories: string[] }
+type Person = Plan & {
+  id: string
+  name: string
+  email: string
+  status: string
+  editable: boolean
+  draft: Plan | null
+}
+type Facility = { id: string; name: string; active: boolean }
+type Directory = {
+  admin: boolean
+  me: string
+  company: string
+  people: Person[]
+  factories: Facility[]
+  roles: string[]
+}
+type Props = {
+  token: string
+  page: string
+  machines: Unit[]
+  alarms: any[]
+  available: boolean
+  online: boolean
+  stream: boolean
+  fresh: (m: Unit) => boolean
+  exit: () => void
+  open: (factory: string, machine?: string) => void
+}
+const labels: Record<string, string> = {
+  tenant_admin: 'Şirket yöneticisi',
+  company_admin: 'Şirket yöneticisi',
+  owner: 'Şirket sahibi',
+  viewer: 'İzleyici',
+  operator: 'Operatör',
+  maintenance: 'Bakım',
+  automation_engineer: 'Otomasyon mühendisi',
+  production_manager: 'Üretim sorumlusu',
+  factory_manager: 'Fabrika yöneticisi',
+}
+const statuses: Record<string, string> = {
+  active: 'Aktif',
+  invited: 'Davet edildi',
+  inactive: 'Pasif',
+  suspended: 'Askıda',
+}
+const nav = [
+  ['home', 'Ana panel', LayoutGrid],
+  ['overview', 'Operasyon', Activity],
+  ['facilities', 'Fabrikalar', Building2],
+  ['access', 'Yetkiler', ShieldCheck],
+] as const
+const clock = (s: string) =>
+  new Date(s).toLocaleTimeString('tr-TR', { timeZone: 'Europe/Istanbul' })
+const role = (code: string) => labels[code] || code
+function Brand() {
+  return (
+    <div className="mg-brand">
+      <Factory size={23} />
+      <strong>
+        FORGE<span>OS</span>
+      </strong>
+      <small>ERP</small>
+    </div>
+  )
+}
+
+export function Management(p: Props) {
+  const [companies, setCompanies] = useState<{ id: string; name: string }[]>([])
+  const [tenant, select] = useState('')
+  const [data, set] = useState<Directory>()
+  const [error, fail] = useState(false)
+  const [rev, reload] = useState(0)
+  useEffect(() => {
+    let active = true
+    const read = async (path: string) => {
+      const res = await fetch(path, {
+        headers: { Authorization: 'Bearer ' + p.token },
+        cache: 'no-store',
+      })
+      if (!res.ok) throw Error()
+      return res.json()
+    }
+    fail(false)
+    set(undefined)
+    void (async () => {
+      const list = (await read('/api/tenants')).filter((t: any) => t.is_active)
+      if (!active) return
+      setCompanies(list)
+      if (!list.length) throw Error()
+      if (!list.some((t: any) => t.id === tenant)) {
+        select(list[0].id)
+        return
+      }
+      const result = await read('/api/management/' + tenant)
+      if (active) set(result)
+    })().catch(() => {
+      if (active) fail(true)
+    })
+    return () => {
+      active = false
+    }
+  }, [tenant, p.token, rev, p.page])
+  const me = data?.people.find((x) => x.id === data.me)
+  const units = p.machines
+    .filter((m) => m.tenant_id === tenant)
+    .sort(
+      (a, b) =>
+        Number(p.fresh(b)) - Number(p.fresh(a)) ||
+        (a.machine_name || a.machine_id).localeCompare(
+          b.machine_name || b.machine_id,
+          'tr',
+          { numeric: true },
+        ),
+    )
+  const alerts = p.alarms.filter(
+    (a) => a.tenant_id === tenant && a.status === 'active',
+  )
+  const fresh = units.filter(p.fresh)
+  const title =
+    p.page === 'facilities'
+      ? 'Fabrikalar'
+      : p.page === 'access'
+        ? data?.admin
+          ? 'Kullanıcılar ve yetkiler'
+          : 'Erişim bilgilerim'
+        : 'Yönetim paneli'
+  const link = (id: string, label: string, Icon: typeof Factory) => (
+    <a
+      key={id}
+      href={'#' + id}
+      aria-current={p.page === id ? 'page' : undefined}
+    >
+      <Icon size={19} />
+      {label}
+    </a>
+  )
+  return (
+    <section className="mg">
+      <aside>
+        <Brand />
+        <small>ÇALIŞMA ALANI</small>
+        <nav>{nav.map(([k, l, I]) => link(k, l, I))}</nav>
+        <small>İZLEME</small>
+        <nav>
+          {link('events', 'Alarmlar', Bell)}
+          {link('gateways', 'Gateway', Radio)}
+        </nav>
+        <div className="mg-foot">
+          <ShieldCheck size={19} /> Test ortamı
+          <br />
+          Sanal fabrikalar
+        </div>
+      </aside>
+      <main>
+        <header>
+          <Brand />
+          <div className="mg-company">
+            <Building2 size={18} />
+            {companies.length > 1 ? (
+              <select
+                aria-label="Şirket seç"
+                value={tenant}
+                onChange={(e) => {
+                  set(undefined)
+                  select(e.target.value)
+                }}
+              >
+                {companies.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              data?.company || 'ForgeOS'
+            )}
+          </div>
+          <span className="mg-role">{me ? role(me.role) : ''}</span>
+          <button onClick={p.exit} aria-label="Çıkış yap" title="Çıkış yap">
+            <LogOut size={19} />
+          </button>
+        </header>
+        <div className="mg-wrap">
+          <div className="mg-heading">
+            <div>
+              <small>FORGEOS ERP &nbsp; / &nbsp; TEST ORTAMI</small>
+              <h1>{title}</h1>
+            </div>
+            <button
+              aria-label="Yönetim bilgilerini yenile"
+              onClick={() => reload(rev + 1)}
+            >
+              <RefreshCw size={17} />
+            </button>
+          </div>
+          {error ? (
+            <div className="mg-box">
+              Yönetim bilgileri alınamadı.{' '}
+              <a href="#overview">Operasyonu aç ↗</a>
+            </div>
+          ) : !data ? (
+            <div role="status">Yetkiler kontrol ediliyor…</div>
+          ) : p.page === 'access' ? (
+            <Access key={tenant} data={data} tenant={tenant} token={p.token} />
+          ) : p.page === 'facilities' ? (
+            <div className="mg-grid">
+              {data.factories.map((f) => {
+                const list = units.filter((m) => m.factory_id === f.id)
+                return (
+                  <button
+                    className="mg-box mg-fac"
+                    key={f.id}
+                    disabled={!list.length}
+                    onClick={() => p.open(f.id)}
+                  >
+                    <Building2 />
+                    <h2>{f.name}</h2>
+                    <p>
+                      {f.active ? 'Aktif' : 'Pasif'} · {list.length} makine
+                    </p>
+                    {list.length ? (
+                      <b>
+                        {list.filter(p.fresh).length} güncel ölçüm · İzlemeye
+                        git ↗
+                      </b>
+                    ) : (
+                      'Ölçüm bulunamadı'
+                    )}
+                  </button>
+                )
+              })}
+              {!data.factories.length && <p>Atanmış fabrika yok.</p>}
+            </div>
+          ) : (
+            <>
+              <div className="mg-stats">
+                {(
+                  [
+                    [
+                      'Fabrikalar',
+                      data.factories.length,
+                      'facilities',
+                      Building2,
+                    ],
+                    [
+                      'Güncel fırın',
+                      fresh.length + ' / ' + units.length,
+                      'machines',
+                      Flame,
+                    ],
+                    [
+                      'Aktif alarm',
+                      p.available ? alerts.length : '—',
+                      'events',
+                      Bell,
+                    ],
+                    [
+                      data.admin ? 'Kullanıcılar' : 'Yetkilerim',
+                      data.admin
+                        ? data.people.length
+                        : me
+                          ? role(me.role)
+                          : '—',
+                      'access',
+                      UsersRound,
+                    ],
+                  ] as const
+                ).map(([label, value, target, I]) => (
+                  <a key={target} href={'#' + target}>
+                    <I size={20} />
+                    <span>{label}</span>
+                    <b>{value}</b>
+                  </a>
+                ))}
+              </div>
+              <div className="mg-title">
+                <h2>Fırın sıcaklıkları</h2>
+                <span className={p.stream ? 'mg-green' : ''}>
+                  ●{' '}
+                  {p.stream
+                    ? 'Canlı bağlantı'
+                    : p.online
+                      ? 'Periyodik okuma'
+                      : 'Bağlantı yok'}
+                </span>
+              </div>
+              <div className="mg-grid">
+                {units.map((m) => {
+                  const good = p.fresh(m),
+                    v = m.values?.temperature_actual
+                  return (
+                    <button
+                      key={m.machine_id}
+                      className={'mg-box mg-unit ' + (good ? 'good' : '')}
+                      onClick={() => p.open(m.factory_id, m.machine_id)}
+                    >
+                      <div>
+                        <Flame size={20} />
+                        <strong>{m.machine_name || m.machine_id}</strong>
+                        <ArrowUpRight size={18} />
+                      </div>
+                      <p>
+                        {
+                          data.factories.find((f) => f.id === m.factory_id)
+                            ?.name
+                        }
+                      </p>
+                      <div className="mg-temp">
+                        {typeof v === 'number' && m.quality === 'GOOD'
+                          ? v.toLocaleString('tr-TR', {
+                              minimumFractionDigits: 1,
+                              maximumFractionDigits: 1,
+                            })
+                          : '—'}
+                        <span> °C</span>
+                      </div>
+                      <div className="mg-time">
+                        <span>
+                          {good
+                            ? '● Güncel'
+                            : m.quality === 'GOOD'
+                              ? 'Eski ölçüm'
+                              : 'Geçersiz ölçüm'}
+                        </span>
+                        <time>{clock(m.timestamp)}</time>
+                      </div>
+                    </button>
+                  )
+                })}
+              </div>
+              {!units.length && <p>Görüntülenebilir ölçüm yok.</p>}
+              <div className="mg-title">
+                <h2>Modüller</h2>
+              </div>
+              <div className="mg-modules">
+                {(
+                  [
+                    ['overview', 'Operasyon', 'Grafikler ve geçmiş', Activity],
+                    ['events', 'Alarmlar', 'Son olaylar', Bell],
+                    ['gateways', 'Gateway', 'Bağlantı ve kuyruk', Radio],
+                    [
+                      'access',
+                      'Yetkilendirme',
+                      data.admin ? 'Kullanıcılar ve roller' : 'Kendi erişimim',
+                      ShieldCheck,
+                    ],
+                  ] as const
+                ).map(([href, name, desc, I]) => (
+                  <a key={href} href={'#' + href}>
+                    <I />
+                    <div>
+                      <strong>{name}</strong>
+                      <p>{desc}</p>
+                    </div>
+                    <ChevronRight size={17} />
+                  </a>
+                ))}
+              </div>
+              <div className="mg-title">
+                <h2>Planlanan modüller</h2>
+              </div>
+              <div className="mg-future">
+                {(
+                  [
+                    ['Üretim', ClipboardList],
+                    ['Bakım', Wrench],
+                    ['Stok', Warehouse],
+                    ['Raporlama', ChartNoAxesCombined],
+                  ] as const
+                ).map(([name, I]) => (
+                  <span key={name}>
+                    <I size={17} />
+                    {name}
+                  </span>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+      </main>
+      <nav className="mg-bottom">{nav.map(([k, l, I]) => link(k, l, I))}</nav>
+    </section>
+  )
+}
+
+function Access({
+  data,
+  token,
+  tenant,
+}: {
+  data: Directory
+  token: string
+  tenant: string
+}) {
+  const [q, search] = useState(''),
+    [filter, choose] = useState('')
+  const list = data.people.filter(
+    (m) =>
+      (!filter || filter === m.role) &&
+      [m.name, m.email]
+        .join(' ')
+        .toLocaleLowerCase('tr')
+        .includes(q.toLocaleLowerCase('tr').trim()),
+  )
+  return (
+    <>
+      {data.admin ? (
+        <div className="mg-tools">
+          <label>
+            <Search size={18} />
+            <input
+              value={q}
+              onChange={(e) => search(e.target.value)}
+              placeholder="Ad veya e-posta ara"
+              aria-label="Kullanıcı ara"
+            />
+          </label>
+          <select
+            aria-label="Rol filtresi"
+            value={filter}
+            onChange={(e) => choose(e.target.value)}
+          >
+            <option value="">Tüm roller</option>
+            {Array.from(new Set(data.people.map((m) => m.role))).map((r) => (
+              <option key={r} value={r}>
+                {role(r)}
+              </option>
+            ))}
+          </select>
+        </div>
+      ) : (
+        <p>
+          Yalnızca kendi hesabınızı görebilirsiniz. Rol ve fabrika atamalarını
+          şirket yöneticiniz yönetir.
+        </p>
+      )}
+      {!list.length && <p>Kullanıcı bulunamadı.</p>}
+      {list.map((m) => (
+        <PersonRow key={m.id} m={m} token={token} tenant={tenant} data={data} />
+      ))}
+    </>
+  )
+}
+function PersonRow({
+  m,
+  token,
+  tenant,
+  data,
+}: {
+  m: Person
+  token: string
+  tenant: string
+  data: Directory
+}) {
+  const [plan, edit] = useState<Plan>(
+    m.draft || { role: m.role, factories: m.factories },
+  )
+  const [saved, save] = useState(!!m.draft),
+    [result, msg] = useState(''),
+    [busy, wait] = useState(false)
+  function change(d: Plan) {
+    edit(d)
+    msg('')
+  }
+  async function submit(e: React.FormEvent) {
+    e.preventDefault()
+    wait(true)
+    try {
+      const res = await fetch('/api/management/' + tenant + '/draft', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer ' + token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          member: m.id,
+          role: plan.role,
+          factories: plan.factories,
+        }),
+      })
+      if (!res.ok) throw Error()
+      save(true)
+      msg('Taslak kaydedildi. Geçerli erişim değişmedi.')
+    } catch {
+      msg('Taslak kaydedilemedi. Yetkinizi ve bağlantıyı kontrol edin.')
+    } finally {
+      wait(false)
+    }
+  }
+  return (
+    <article className="mg-box mg-person">
+      <div className="mg-user">
+        <UsersRound />
+        <div>
+          <strong>{m.name || m.email}</strong>
+          <p>{m.email}</p>
+        </div>
+        <span>{statuses[m.status] || m.status}</span>
+      </div>
+      <div className="mg-rights">
+        <div>
+          <small>GEÇERLİ ROL</small>
+          <b>{role(m.role)}</b>
+        </div>
+        <div>
+          <small>ERİŞİLEBİLEN FABRİKALAR</small>
+          <b>
+            {data.factories
+              .filter((f) => m.factories.includes(f.id))
+              .map((f) => f.name)
+              .join(' · ') || 'Yok'}
+          </b>
+        </div>
+      </div>
+      {m.editable && (
+        <details>
+          <summary>
+            {saved ? 'Yetki taslağını düzenle' : 'Yetki taslağı oluştur'}
+          </summary>
+          <form onSubmit={submit}>
+            <p>
+              Taslak yalnızca sizin için kaydedilir. Bu pilotta rol ve erişim
+              değişiklikleri uygulanmaz.
+            </p>
+            <fieldset disabled={busy}>
+              <label>
+                Önerilen rol{' '}
+                <select
+                  value={plan.role}
+                  onChange={(e) => change({ ...plan, role: e.target.value })}
+                >
+                  {data.roles.map((r) => (
+                    <option key={r} value={r}>
+                      {role(r)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <div>Önerilen fabrika erişimi</div>
+              {data.factories
+                .filter((f) => f.active)
+                .map((f) => (
+                  <label key={f.id}>
+                    <input
+                      type="checkbox"
+                      checked={plan.factories.includes(f.id)}
+                      onChange={(e) =>
+                        change({
+                          ...plan,
+                          factories: e.target.checked
+                            ? [...plan.factories, f.id]
+                            : plan.factories.filter((id) => id !== f.id),
+                        })
+                      }
+                    />
+                    {f.name}
+                  </label>
+                ))}
+              <button>{busy ? 'Kaydediliyor…' : 'Taslağı kaydet'}</button>
+            </fieldset>
+            <span role="status">{result}</span>
+          </form>
+        </details>
+      )}
+    </article>
+  )
+}

@@ -6,7 +6,7 @@ COPY frontend/src ./src
 COPY frontend/index.html frontend/tsconfig*.json frontend/vite.config.ts ./
 ARG VITE_SUPABASE_URL
 ARG VITE_SUPABASE_PUBLISHABLE_KEY
-ENV VITE_APP_ENV=cloud VITE_SIM_CONTROL_ENABLED=false
+ENV VITE_ERP_MANAGEMENT=true VITE_APP_ENV=cloud VITE_SIM_CONTROL_ENABLED=false
 RUN case "$VITE_SUPABASE_PUBLISHABLE_KEY" in sb_publishable_?*) ;; *) exit 1 ;; esac &&     test -n "$VITE_SUPABASE_URL" && printf '%s' "$VITE_SUPABASE_URL" > /panel-origin && npm run build
 
 FROM python:3.11-slim

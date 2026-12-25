@@ -43,6 +43,9 @@ if os.getenv("SUPABASE_JWT_AUDIENCE", "authenticated") != "authenticated":
 os.environ.update(APP_ENV="production", MQTT_INGESTION_ENABLED="false", SIM_CONTROL_ENABLED="false",
                   ERPSON_DB_POOL_SIZE="3", ERPSON_DB_MAX_OVERFLOW="0")
 from .main import app
+from .management import router
+
+app.include_router(router)
 
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=[urlsplit(origin).hostname])
 allowed = {"/api/gateway/verify", "/api/gateway/heartbeat", "/api/telemetry/ingest/batch"}
@@ -57,6 +60,10 @@ async def pilot_surface(request: Request, call_next):
         permitted = path in reads or path in ("/", "/index.html") or path.startswith("/assets/")
     else:
         permitted = request.method == "POST" and path in allowed
+    if request.method == "GET" and re.fullmatch(r"/api/management/[a-zA-Z0-9-]{1,36}", path):
+        permitted = True
+    if request.method == "POST" and re.fullmatch(r"/api/management/[a-zA-Z0-9-]{1,36}/draft", path):
+        permitted = True
     if not permitted:
         return Response(status_code=404)
     response = await call_next(request)
