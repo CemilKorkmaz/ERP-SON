@@ -1,3 +1,4 @@
+import Mes from './Mes'
 import React, { useEffect, useState } from 'react'
 import {
   Activity,
@@ -81,12 +82,29 @@ const statuses: Record<string, string> = {
 const nav = [
   ['home', 'Ana panel', LayoutGrid],
   ['overview', 'Operasyon', Activity],
+  ['mes', 'Üretim', ClipboardList],
   ['facilities', 'Fabrikalar', Building2],
   ['access', 'Yetkiler', ShieldCheck],
 ] as const
 const clock = (s: string) =>
   new Date(s).toLocaleTimeString('tr-TR', { timeZone: 'Europe/Istanbul' })
 const role = (code: string) => labels[code] || code
+export function OperationNav() {
+  return (
+    <nav className="mg-bottom op-bottom">
+      {nav.map(([k, l, I]) => (
+        <a
+          key={k}
+          href={'#' + k}
+          aria-current={k === 'overview' ? 'page' : undefined}
+        >
+          <I size={19} />
+          {l}
+        </a>
+      ))}
+    </nav>
+  )
+}
 function Brand() {
   return (
     <div className="mg-brand">
@@ -152,13 +170,15 @@ export function Management(p: Props) {
   )
   const fresh = units.filter(p.fresh)
   const title =
-    p.page === 'facilities'
-      ? 'Fabrikalar'
-      : p.page === 'access'
-        ? data?.admin
-          ? 'Kullanıcılar ve yetkiler'
-          : 'Erişim bilgilerim'
-        : 'Yönetim paneli'
+    p.page === 'mes'
+      ? 'Üretim yönetimi'
+      : p.page === 'facilities'
+        ? 'Fabrikalar'
+        : p.page === 'access'
+          ? data?.admin
+            ? 'Kullanıcılar ve yetkiler'
+            : 'Erişim bilgilerim'
+          : 'Yönetim paneli'
   const link = (id: string, label: string, Icon: typeof Factory) => (
     <a
       key={id}
@@ -235,6 +255,14 @@ export function Management(p: Props) {
             </div>
           ) : !data ? (
             <div role="status">Yetkiler kontrol ediliyor…</div>
+          ) : p.page === 'mes' ? (
+            <Mes
+              key={tenant}
+              tenant={tenant}
+              token={p.token}
+              units={units}
+              factories={data.factories}
+            />
           ) : p.page === 'access' ? (
             <Access key={tenant} data={data} tenant={tenant} token={p.token} />
           ) : p.page === 'facilities' ? (
@@ -370,6 +398,12 @@ export function Management(p: Props) {
               <div className="mg-modules">
                 {(
                   [
+                    [
+                      'mes',
+                      'Üretim yönetimi',
+                      'İş emirleri, vardiyalar ve fire',
+                      ClipboardList,
+                    ],
                     ['overview', 'Operasyon', 'Grafikler ve geçmiş', Activity],
                     ['events', 'Alarmlar', 'Son olaylar', Bell],
                     ['gateways', 'Gateway', 'Bağlantı ve kuyruk', Radio],
@@ -397,7 +431,6 @@ export function Management(p: Props) {
               <div className="mg-future">
                 {(
                   [
-                    ['Üretim', ClipboardList],
                     ['Bakım', Wrench],
                     ['Stok', Warehouse],
                     ['Raporlama', ChartNoAxesCombined],

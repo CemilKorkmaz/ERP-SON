@@ -1,0 +1,294 @@
+.mg .mes {
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.mes label {
+  display: grid;
+  gap: 6px;
+  color: #c2d3df;
+  min-width: 0;
+  font-size: 13px;
+}
+.mg .mes :is(select, input) {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  background: #0f1d29;
+  font-size: 16px;
+  color: #f3faff;
+  box-sizing: border-box;
+  color-scheme: dark;
+}
+.mes-factory {
+  max-width: 360px;
+}
+.mes-row,
+.mes-tabs,
+.mes-actions,
+.mes button,
+.mes-line,
+.mes-filters {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.mes-row {
+  justify-content: space-between;
+  margin: 10px 0;
+}
+.mes-toolbar {
+  justify-content: flex-end;
+  margin: 16px 0;
+  color: #abc1cf;
+}
+.mes-toolbar span {
+  margin-right: auto;
+}
+.mg .mes button {
+  min-height: 43px;
+  justify-content: center;
+  font-size: 14px;
+}
+.mg .mes button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.mg .mes .mes-go,
+.mg .mes .mes-go:hover:not(:disabled) {
+  background: #55debc;
+  color: #0b2928;
+  font-weight: 700;
+}
+.mg .mes .mes-go:hover:not(:disabled) {
+  background: #84f0d4;
+}
+.mes-tabs {
+  gap: 6px;
+  padding: 6px;
+  background: #0e1922;
+  border-radius: 14px;
+}
+.mg .mes-tabs button {
+  background: transparent;
+  border: none;
+  color: #a9bcc9;
+  flex: 1 1 auto;
+}
+.mg .mes-tabs button[aria-pressed='true'] {
+  color: #66edc5;
+  background: #143d3b;
+}
+.mes-filters {
+  margin: 16px 0 20px;
+  align-items: flex-end;
+}
+.mes-filters label {
+  flex: 1 1 155px;
+}
+.mes-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(325px, 100%), 1fr));
+  gap: 14px;
+  align-items: start;
+}
+.mes .mes-order {
+  min-width: 0;
+}
+.mes h3 {
+  font-size: 18px;
+  margin: 10px 0;
+}
+.mes-badge {
+  background: #1f3d57;
+  color: #a8d8ff;
+  border-radius: 20px;
+  padding: 5px 10px;
+  font-size: 12px;
+}
+.mes-badge.running {
+  background: #133e37;
+  color: #55debc;
+}
+.mes-badge.paused {
+  color: #ffbf7d;
+  background: #533a21;
+}
+.mes-badge.cancelled,
+.mes-badge.finished {
+  background: #30414e;
+  color: #c1cfda;
+}
+.mes progress {
+  accent-color: #55debc;
+  width: 100%;
+  height: 10px;
+  display: block;
+}
+.mes-actions {
+  margin: 14px 0;
+}
+.mg .mes-actions button {
+  flex: 1 1 auto;
+  border-color: #394f60;
+  font-size: 13px;
+}
+.mes summary {
+  cursor: pointer;
+  color: #82e4ce;
+  padding: 13px 0;
+}
+.mes details p {
+  padding: 6px 0;
+  border-top: 1px solid #283b49;
+}
+.mes-nums,
+.mes-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.mes-nums {
+  margin: 14px 0;
+}
+.mes-nums div {
+  padding: 12px;
+  background: #10202c;
+  border-radius: 10px;
+}
+.mes-nums span {
+  display: block;
+  color: #9ab0be;
+  font-size: 12px;
+}
+.mes-nums b {
+  display: block;
+  margin-top: 3px;
+  font-variant-numeric: tabular-nums;
+}
+.mes-nums div:nth-child(2) b,
+.mg .mes-ok,
+.mes-heat strong {
+  color: #55debc;
+}
+.mes-nums div:nth-child(3) b {
+  color: #ffaf78;
+}
+.mes .mes-line,
+.mes .mes-report,
+.mes .mes-heat {
+  margin: 12px 0;
+}
+.mes .mes-line {
+  border-top: 1px solid #2b4050;
+  justify-content: space-between;
+  padding-top: 14px;
+}
+.mg .mes-empty {
+  text-align: center;
+  padding: 40px 20px;
+}
+.mes-empty svg {
+  color: #55debc;
+  margin-bottom: 12px;
+}
+.mg .mes p {
+  margin: 7px 0 11px;
+}
+.mg .mes [role='alert'] {
+  color: #ffb1a4;
+  background: #482b2e;
+  border-radius: 8px;
+  padding: 12px;
+}
+.mes dialog {
+  width: min(490px, 95vw);
+  max-height: 92dvh;
+  overflow: auto;
+  margin: auto;
+  border: 1px solid #42576a;
+  border-radius: 18px;
+  background: #162633;
+  color: white;
+  padding: 20px;
+  box-sizing: border-box;
+}
+.mes dialog::backdrop {
+  background: #050c14c9;
+}
+.mes form {
+  display: grid;
+  gap: 14px;
+}
+.mes form .mes-row {
+  margin: 0;
+}
+.mes form .mes-go {
+  width: 100%;
+  min-height: 48px;
+}
+.mg .mg-future {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+@media (min-width: 850px) {
+  .mes > .mes-nums,
+  .mes-report > .mes-nums {
+    grid-template-columns: repeat(4, 1fr);
+  }
+}
+@media (max-width: 850px) {
+  .mg-bottom,
+  .mg .mg-bottom {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .mg .mg-bottom a,
+  .op-bottom a {
+    font-size: clamp(10px, 2.75vw, 12px);
+    gap: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+    text-decoration: none;
+    margin: 0;
+    border-radius: 10px;
+    padding: 9px 0;
+    font-weight: 600;
+    color: #b0c1cd;
+    font-family: 'Segoe UI', sans-serif;
+  }
+  .op-bottom a[aria-current] {
+    color: #55debc;
+    background: #143b39;
+  }
+  .shell:has(.op-bottom) .main {
+    padding-bottom: calc(85px + env(safe-area-inset-bottom));
+  }
+  .mg .mg-future {
+    grid-template-columns: 1fr 1fr;
+  }
+  .mg .mes-tabs button {
+    font-size: 13px;
+    padding: 8px;
+    gap: 6px;
+  }
+  .mes-filters label {
+    flex-basis: 128px;
+  }
+  .mes-line {
+    display: grid;
+    gap: 6px;
+  }
+  .mes dialog {
+    padding: 15px;
+  }
+}
+body:has(.mg) {min-width:0}
+.mes-pair label{align-content:end}
+.mes form,.mes form>*{min-width:0}
+.mes input[type="datetime-local"]{max-width:100%}
+@media(max-width:350px){
+.mes-pair{grid-template-columns:minmax(0,1fr)}
+.mg .mes-toolbar{font-size:12px}
+.mg .mes-tabs button{font-size:12px}
+}
