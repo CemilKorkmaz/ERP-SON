@@ -168,6 +168,32 @@ class TelemetryIn(BaseModel):
         if value.utcoffset() is None: raise ValueError("timestamp must include a timezone")
         return value.astimezone(timezone.utc)
 
+# Optional display scope. This never changes write permissions or stored history.
+def _pilot_display():
+    raw = os.getenv("ERPSON_PILOT_DISPLAY")
+    if not raw:
+        return None
+    tenant, factory, ids = json.loads(raw)
+    if not (isinstance(ids, list) and ids and all(isinstance(v, str) and v for v in [tenant, factory, *ids])):
+        raise RuntimeError("Invalid pilot display scope")
+    return tenant, factory, frozenset(ids)
+
+
+_pilot = _pilot_display()
+
+
+def _display_query(query, model):
+    if not _pilot:
+        return query
+    tenant, factory, ids = _pilot
+    return query.where((model.tenant_id != tenant) | (model.factory_id != factory) | model.machine_id.in_(ids))
+
+
+def _display_sample(row):
+    return (not _pilot or row.get("tenant_id") != _pilot[0] or row.get("factory_id") != _pilot[1]
+            or row.get("machine_id") in _pilot[2])
+
+
 class Hub:
     """Bounded best-effort UI fanout; database ACK never waits on browser socket writes."""
     def __init__(self) -> None:
@@ -212,9 +238,9 @@ class Hub:
             clients = []
             for ws, user in tuple(self.clients.items()):
                 if isinstance(data, list):
-                    scoped = [item for item in data if user.can_access_factory(item.get("tenant_id", ""), item.get("factory_id", ""))]
+                    scoped = [item for item in data if _display_sample(item) and user.can_access_factory(item.get("tenant_id", ""), item.get("factory_id", ""))]
                     if scoped: clients.append((ws, {**payload, "data": scoped}))
-                elif user.can_access_factory(data.get("tenant_id", ""), data.get("factory_id", "")):
+                elif _display_sample(data) and user.can_access_factory(data.get("tenant_id", ""), data.get("factory_id", "")):
                     clients.append((ws, payload))
             async def send(ws: WebSocket, message: dict[str, Any]):
                 await asyncio.wait_for(ws.send_json(message), timeout=1.0)
@@ -1542,6 +1568,7 @@ def machines(user: UserContext = Depends(current_user)) -> list[dict[str, Any]]:
             & (Machine.tenant_id == MachineLatestValue.tenant_id)
             & (Machine.factory_id == MachineLatestValue.factory_id)))
         if not user.platform_admin: query = query.where(MachineLatestValue.tenant_id.in_(user.tenant_ids))
+        query = _display_query(query, MachineLatestValue)
         rows = db.execute(query.order_by(MachineLatestValue.timestamp.desc())).all()
         result=[]
         for r, machine_name in rows:
@@ -1600,6 +1627,8 @@ def alarms(user: UserContext = Depends(current_user), machine_id: str | None = Q
     _validate_history_window(start_at, end_at)
     with SessionLocal() as db:
         query=select(AlarmEvent)
+        if machine_id is None:
+            query = _display_query(query, AlarmEvent)
         if machine_id is not None:
             machine = db.get(Machine, machine_id)
             if not machine or not user.can_access_factory(machine.tenant_id, machine.factory_id):
