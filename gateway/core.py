@@ -2208,9 +2208,14 @@ def create_delivery(config: dict[str, Any], store: StoreAndForward, token: str |
 async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
                      metrics: GatewayMetrics | None = None,
                      stop_event=None, *, configure_client=None, poll_complete=None) -> None:
-    """Poll OPC UA until quiesced, then close the client with an explicit finite timeout."""
+    """Poll the configured reader until quiesced, then close the client with an explicit finite timeout."""
     import asyncio
-    from asyncua import Client
+    protocol = config.get("input_protocol", "opcua")
+    if protocol != "opcua":
+        from gateway.field_reader import Reader, validate
+        validate(config, configure_client is not None)
+    else:
+        from asyncua import Client
     endpoint = config["endpoint"]
     tenant_id, factory_id, gateway_id = config["tenant_id"], config["factory_id"], config["gateway_id"]
     interval = float(config.get("poll_interval_seconds", 2))
@@ -2230,7 +2235,8 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
             pass
 
     while not stopping():
-        client = Client(url=endpoint, timeout=float(config.get("timeout_seconds", 5)))
+        client = (Client(url=endpoint, timeout=float(config.get("timeout_seconds", 5)))
+                  if protocol == "opcua" else Reader(config))
         connected = False
         try:
             if configure_client is not None:
@@ -2255,6 +2261,10 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
                     for tag in machine["tags"]:
                         if stopping(): break
                         try:
+                            if protocol != "opcua":
+                                values[tag["name"]] = await asyncio.to_thread(client.read, tag)
+                                read_any = True
+                                continue
                             dv = await client.get_node(tag["node_id"]).read_data_value()
                             values[tag["name"]] = dv.Value.Value
                             read_any = True
@@ -2309,7 +2319,7 @@ async def poll_opcua(config: dict[str, Any], store: StoreAndForward,
             base = float(config.get("reconnect_delay_seconds", 1))
             delay = min(float(config.get("reconnect_max_seconds", 60)), base * (2 ** min(reconnect_attempt - 1, 8)))
             jittered = min(float(config.get("reconnect_max_seconds", 60)), delay * (0.8 + (uuid.uuid4().int % 4000) / 10000))
-            print(f"OPC UA unavailable ({type(exc).__name__}); retry in {jittered:.1f}s")
+            print(f"{protocol if protocol != 'opcua' else 'OPC UA'} unavailable ({type(exc).__name__}); retry in {jittered:.1f}s")
             await sleep_or_stop(jittered)
         finally:
             if connected:
@@ -2346,6 +2356,9 @@ def run_http_gateway(config_path: str, *, stop_requested: Callable[[], bool] | N
         format="%(asctime)s %(levelname)s %(message)s",stream=sys.stdout,force=True)
     config=(json.loads(Path(config_path).read_text(encoding="utf-8")) if config_override is None else config_override)
     transport=config.get("transport","http")
+    if config.get("input_protocol", "opcua") != "opcua":
+        from gateway.field_reader import validate
+        validate(config, secure_http_context is not None or configure_client is not None)
     if secure_http_context is not None or configure_client is not None:
         if (transport != "http" or secure_http_context is None or configure_client is None
                 or not gateway_token or not config["backend_url"].startswith("https://")):
