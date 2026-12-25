@@ -117,9 +117,14 @@ def inventory(tenant:str,factory:str,user:UserContext=Depends(current_user)):
             items.append(item)
         history = []
         for at,body in db.execute(text("""select recorded_at,body from mes_pilot.stock
-           where tenant_id=:t and factory_id=:f order by recorded_at desc limit 200"""),{"t":tenant,"f":factory}):
+           where tenant_id=:t and factory_id=:f
+           and body->>'action' not in ('supplier','order','close')
+           order by recorded_at desc limit 200"""),{"t":tenant,"f":factory}):
+            purchase = body.pop("purchase", None)
+            if purchase and admin:
+                body.update(document=purchase["document"], received=purchase["received"], price=purchase["price"])
             if not admin:
-                for k in ("loss","price","note"):
+                for k in ("loss","price","note","supplier_name"):
                     body.pop(k,None)
                 for x in body["lines"]:
                     x.pop("value",None)

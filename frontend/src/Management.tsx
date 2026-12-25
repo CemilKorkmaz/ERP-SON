@@ -16,6 +16,7 @@ import {
   ShieldCheck,
   UsersRound,
   Warehouse,
+  ShoppingCart,
   Wrench,
   ChartNoAxesCombined,
   ClipboardList,
@@ -84,9 +85,19 @@ const nav = [
   ['overview', 'Operasyon', Activity],
   ['mes', 'Üretim', ClipboardList],
   ['stock', 'Stok', Warehouse],
+  ['purchases', 'Satın alma', ShoppingCart],
   ['facilities', 'Fabrikalar', Building2],
   ['access', 'Yetkiler', ShieldCheck],
 ] as const
+const compact: Record<string, string> = {
+  home: 'Ana',
+  overview: 'İzleme',
+  mes: 'Üretim',
+  stock: 'Stok',
+  purchases: 'Alım',
+  facilities: 'Tesis',
+  access: 'Yetki',
+}
 const clock = (s: string) =>
   new Date(s).toLocaleTimeString('tr-TR', { timeZone: 'Europe/Istanbul' })
 const role = (code: string) => labels[code] || code
@@ -100,7 +111,7 @@ export function OperationNav() {
           aria-current={k === 'overview' ? 'page' : undefined}
         >
           <I size={19} />
-          {l}
+          {compact[k]}
         </a>
       ))}
     </nav>
@@ -171,17 +182,19 @@ export function Management(p: Props) {
   )
   const fresh = units.filter(p.fresh)
   const title =
-    p.page === 'stock'
-      ? 'Stok ve depo'
-      : p.page === 'mes'
-        ? 'Üretim yönetimi'
-        : p.page === 'facilities'
-          ? 'Fabrikalar'
-          : p.page === 'access'
-            ? data?.admin
-              ? 'Kullanıcılar ve yetkiler'
-              : 'Erişim bilgilerim'
-            : 'Yönetim paneli'
+    p.page === 'purchases'
+      ? 'Satın alma ve tedarikçiler'
+      : p.page === 'stock'
+        ? 'Stok ve depo'
+        : p.page === 'mes'
+          ? 'Üretim yönetimi'
+          : p.page === 'facilities'
+            ? 'Fabrikalar'
+            : p.page === 'access'
+              ? data?.admin
+                ? 'Kullanıcılar ve yetkiler'
+                : 'Erişim bilgilerim'
+              : 'Yönetim paneli'
   const link = (id: string, label: string, Icon: typeof Factory) => (
     <a
       key={id}
@@ -258,9 +271,12 @@ export function Management(p: Props) {
             </div>
           ) : !data ? (
             <div role="status">Yetkiler kontrol ediliyor…</div>
-          ) : p.page === 'mes' || p.page === 'stock' ? (
+          ) : p.page === 'mes' ||
+            p.page === 'stock' ||
+            p.page === 'purchases' ? (
             <Mes
               stock={p.page === 'stock'}
+              purchasing={p.page === 'purchases'}
               key={tenant}
               tenant={tenant}
               token={p.token}
@@ -414,6 +430,12 @@ export function Management(p: Props) {
                       'Hammadde, mamul ve maliyet',
                       Warehouse,
                     ],
+                    [
+                      'purchases',
+                      'Satın alma',
+                      'Tedarikçiler, teslimat ve fiyatlar',
+                      ShoppingCart,
+                    ],
                     ['overview', 'Operasyon', 'Grafikler ve geçmiş', Activity],
                     ['events', 'Alarmlar', 'Son olaylar', Bell],
                     ['gateways', 'Gateway', 'Bağlantı ve kuyruk', Radio],
@@ -456,7 +478,9 @@ export function Management(p: Props) {
           )}
         </div>
       </main>
-      <nav className="mg-bottom">{nav.map(([k, l, I]) => link(k, l, I))}</nav>
+      <nav className="mg-bottom">
+        {nav.map(([k, l, I]) => link(k, compact[k], I))}
+      </nav>
     </section>
   )
 }

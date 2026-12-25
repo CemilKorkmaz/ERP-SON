@@ -1,3 +1,4 @@
+import Purchasing from './Purchasing'
 import Stock, { PickMaterial } from './Stock'
 import React, { useState, useEffect, useRef } from 'react'
 import {
@@ -47,6 +48,7 @@ type Order = {
 }
 type Props = {
   stock?: boolean
+  purchasing?: boolean
   token: string
   tenant: string
   units: Unit[]
@@ -135,7 +137,14 @@ export default function Mes(p: Props) {
           ))}
         </select>
       </label>
-      {p.stock ? (
+      {p.purchasing ? (
+        <Purchasing
+          key={factory}
+          tenant={p.tenant}
+          factory={factory}
+          token={p.token}
+        />
+      ) : p.stock ? (
         <Stock
           key={factory}
           factory={factory}
@@ -441,10 +450,7 @@ function Workspace({
       <div className="mes-filters">
         <label>
           Fırın
-          <select
-            value={machine}
-            onChange={(e) => select(e.target.value)}
-          >
+          <select value={machine} onChange={(e) => select(e.target.value)}>
             <option value="">Tüm fırınlar</option>
             {units.map((m) => (
               <option key={m.machine_id} value={m.machine_id}>

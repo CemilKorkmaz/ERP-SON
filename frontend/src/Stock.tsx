@@ -21,6 +21,10 @@ type Row = {
   price?: string
 }
 type Event = {
+  supplier_name?: string
+  document?: string
+  received?: string
+  price?: string
   action: string
   at: string
   number?: string
@@ -46,6 +50,7 @@ const fmt = (v: string | number) =>
 const tl = (v: string | number) =>
   Number(v).toLocaleString('tr-TR', { style: 'currency', currency: 'TRY' })
 const names: Record<string, string> = {
+  delivery: 'Satın alma teslimatı',
   receive: 'Hammadde girişi',
   warehouse: 'Yeni depo',
   transfer: 'Depolar arası transfer',
@@ -234,6 +239,8 @@ export default function Stock(p: Scope) {
         [
           names[h.action],
           h.number,
+          h.document,
+          h.supplier_name,
           h.reason,
           h.note,
           ...h.lines.map(label),
@@ -443,6 +450,17 @@ export default function Stock(p: Scope) {
                   {d.write && <span>{tl(i.value || 0)}</span>}
                 </div>
               ))}
+              {h.supplier_name && (
+                <p>
+                  {h.supplier_name} ·{' '}
+                  {h.received?.split('-').reverse().join('.')} · Belge{' '}
+                  {h.document} ·{' '}
+                  {Number(h.price).toLocaleString('tr-TR', {
+                    maximumFractionDigits: 4,
+                  })}{' '}
+                  TL/kg
+                </p>
+              )}
               {h.note && <p>{h.note}</p>}
               {h.scrap && (
                 <p>
@@ -459,7 +477,12 @@ export default function Stock(p: Scope) {
         Fire maliyeti, kullanılan lotun o depodaki ağırlıklı ortalama malzeme
         fiyatına göre hesaplanır.
       </p>
-      <a href="#mes">Üretime git ↗</a>
+      <a href="#mes">Üretime git ↗</a>{' '}
+      {d.write && (
+        <a style={{ marginLeft: 16 }} href="#purchases">
+          Satın alma ↗
+        </a>
+      )}
       {form && (
         <dialog
           ref={ref}
@@ -490,6 +513,10 @@ export default function Stock(p: Scope) {
               <>
                 {act === 'receive' ? (
                   <>
+                    <p>
+                      Satın alma teslimatları zaten stoğa işlenir. Buradan
+                      ikinci kez girmeyin.
+                    </p>
                     <label>
                       Depo
                       <select name="depot" defaultValue={depot || 'Hammadde'}>

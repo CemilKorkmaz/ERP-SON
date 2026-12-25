@@ -1,0 +1,72 @@
+.buy .mes-row > a {
+  margin-right: auto;
+  color: var(--jade);
+}
+.buy .mes-nums {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.buy .mes-nums b {
+  font-size: clamp(16px, 1.5vw, 21px);
+}
+.buy .mes-nums > div {
+  border: 1px solid #314453;
+}
+.buy .mes-nums > div:last-child b {
+  color: var(--jade);
+}
+.buy .mes-filters label {
+  flex-basis: 140px;
+}
+.buy .mes-filters label:first-child {
+  flex-basis: 180px;
+}
+.buy .mes-grid article {
+  min-width: 0;
+}
+.buy .mes-grid h2 {
+  font-size: 18px;
+}
+.buy .mes-grid progress {
+  margin-top: 15px;
+}
+.buy .mes-grid b {
+  font-variant-numeric: tabular-nums;
+}
+.mg .buy .buy-active {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.mg .buy .buy-active input {
+  width: 20px;
+  min-height: 20px;
+  accent-color: var(--jade);
+}
+.mg .buy .mes-empty button {
+  margin: auto;
+}
+@media (max-width: 850px) {
+  .buy .mes-nums,
+  .buy .mes-tabs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .buy .mes-nums div {
+    padding: 10px;
+  }
+  .mg .buy .mes-filters label {
+    flex-basis: 130px;
+  }
+  .mg .buy .mes-filters label:first-child {
+    flex-basis: 100%;
+  }
+  body .mg .mg-bottom,
+  body .mg-bottom.op-bottom {
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+  }
+  body .mg .mg-bottom a,
+  body .mg-bottom.op-bottom a {
+    font-size: clamp(10px, 2.7vw, 12px);
+    letter-spacing: -0.25px;
+  }
+}
